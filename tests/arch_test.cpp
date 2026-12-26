@@ -11107,9 +11107,18 @@ TEST(qwen35_fp8_dflash2_head_128_drafter_declares_no_prologue_fold) {
         CHECK_EQ(count_op(b, "add_rmsnorm"), 2 * 2);
     }
     {
+        /* Trunk FP8 KV maps drafter KV to i8, which supports the head_dim 128 prologue fold. */
         RadBuilder b;
         RadBuildCtx ctx = spec_ctx(0, 1, 7);
         ctx.kv_dtype = RAD_F8E4M3;
+        REQUIRE_EQ(qwen35_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_folds_128(b), 4);
+    }
+    {
+        /* Unsupported drafter KV dtype (f16) falls back cleanly with 0 prologue folds. */
+        RadBuilder b;
+        RadBuildCtx ctx = spec_ctx(0, 1, 7);
+        ctx.kv_dtype = RAD_F16;
         REQUIRE_EQ(qwen35_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
         CHECK_EQ(count_folds_128(b), 0);
     }

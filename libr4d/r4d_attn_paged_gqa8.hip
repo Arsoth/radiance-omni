@@ -137,7 +137,7 @@ static int g8_prefill_launch(const R4DArgs* a, hipStream_t s) {
     if (a->head_dim != HEAD_DIM || a->block_size != G8_BLOCK_SIZE) return -1;
     if (a->q_heads / a->kv_heads != G8_GQA) return -2;
     constexpr int BQ = G8_P_BQ;
-    constexpr bool CAN_SPLIT = HEAD_DIM == 256 || (HEAD_DIM == 128 && R4D_ATTN_H128_SPLIT);
+    constexpr bool CAN_SPLIT = HEAD_DIM == 256 || HEAD_DIM == 128;
     /* The rotated int4/int6 cache takes the split form even at one segment, so its merge
      * un-rotates the rows without spilling the prefill epilogue. For windowed rotated launches
      * (WIN == 1 && a->window > 0), only splits == 1 takes O_PSPLIT (multi-split windowed prefill
@@ -313,7 +313,10 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
     if (a->head_dim != HEAD_DIM || a->block_size != G8_BLOCK_SIZE) return -1;
     if (a->q_heads / a->kv_heads != G8_GQA) return -2;
     const int rows = a->q_len * G8_GQA;
-    if (rows > G8_MAX_DECODE_ROWS) return -4;
+    constexpr int MAX_ROWS = (HEAD_DIM == 128 && G8_GQA == 8)
+                           ? (G8_MAX_DECODE_ROWS > 128 ? G8_MAX_DECODE_ROWS : 128)
+                           : G8_MAX_DECODE_ROWS;
+    if (rows > MAX_ROWS) return -4;
     const int nw = (rows + 15) / 16;
     int splits = r4d_decode_splits(a, G8_D_TILE);
 
@@ -354,16 +357,17 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
     else if (nw == 1) G8_LAUNCH(1, O_V8);
     else if (nw == 2) G8_LAUNCH(2, 0);
     else if (nw == 3) G8_LAUNCH(3, 0);
-#if G8_MAX_DECODE_ROWS > 128
-    /* Nine to sixteen waves take sixteen (e.g. DFlash2 block_size=16 at gqa=16); a wave past
-     * the last query row computes a copy of it and stores nothing. */
-    else if (nw > 8)  G8_LAUNCH(16, 0);
-#endif
-#if G8_MAX_DECODE_ROWS > 64
-    /* Five to eight waves take eight; a wave past the last query row computes a copy of it and
-     * stores nothing. */
-    else if (nw > 4)  G8_LAUNCH(8, 0);
-#endif
+    else if constexpr (MAX_ROWS > 128) {
+        if      (nw > 8) G8_LAUNCH(16, 0);
+        else if (nw > 4) G8_LAUNCH(8, 0);
+        else             G8_LAUNCH(4, 0);
+    }
+    else if constexpr (MAX_ROWS > 64) {
+        /* Five to eight waves take eight; a wave past the last query row computes a copy of it and
+         * stores nothing. */
+        if (nw > 4) G8_LAUNCH(8, 0);
+        else        G8_LAUNCH(4, 0);
+    }
     else              G8_LAUNCH(4, 0);
 #undef G8_LAUNCH
 #undef G8_LAUNCH_K
@@ -525,7 +529,6 @@ extern "C" int GQ_SYM(r4d_rad_attn_prefill_h256_gqa, _bf16)(const RadArgs* a, Ra
 }
 #endif
 #if R4D_ATTN_H128
-#if R4D_ATTN_H128_SPLIT
 #define G8_H128_HOOK_(g, b, suf) r4d_attn_prefill_h128_gqa##g##_bs##b##suf
 #define G8_H128_HOOK(g, b, suf)  G8_H128_HOOK_(g, b, suf)
 extern "C" int G8_H128_HOOK(R4D_ATTN_GQA, G8_BLOCK_SIZE, _splits)(int q_len, int total_q, int num_seqs,
@@ -544,14 +547,11 @@ extern "C" int64_t GQ_SYM(r4d_rad_attn_prefill_h128_gqa, _scratch)(const RadArgs
 extern "C" int64_t GQ_SYM(r4d_rad_attn_prefill_h128_gqa, _i8_scratch)(const RadArgs* a) {
     return r4d_prefill_scratch(a, 128, 2 * 128 + 4, G8_P_BQ, G8_P_TILE);
 }
-#endif
 extern "C" int GQ_SYM(r4d_rad_attn_prefill_h128_gqa, _bf16)(const RadArgs* a, RadStream s) {
     R4DArgs r;
     const int rc = fill_paged(a, &r, 128);
     if (rc != RAD_OK) return rc;
-#if R4D_ATTN_H128_SPLIT
     r.splits = r4d_prefill_splits(a, &r, G8_P_BQ, G8_P_TILE);
-#endif
     return g8_prefill_launch<128, G8_P_OPT_128, 1>(&r, (hipStream_t)s);
 }
 #endif
@@ -650,7 +650,7 @@ static int g8_decode_common(const RadArgs* a, R4DArgs* r, int head_dim, long lon
     return RAD_OK;
 }
 
-#if R4D_ATTN_H256
+#if R4D_ATTN_H256 || (R4D_ATTN_H128 && R4D_ATTN_GQA == 16)
 /* ---- attn_paged_gate_quant: attn_paged's eight operands, then the gate, codes and scales.
  * The gate is a [T, n_head, head_dim] column view of the [q|gate] projection; its (token, head)
  * rows are one pitch apart only if the view narrowed the last axis alone. */
@@ -703,6 +703,9 @@ static int g8_gate_quant_args(const RadArgs* a, const R4DArgs& r, R4DGateQuant* 
     gq->rot  = rot ? 1 : 0;
     return RAD_OK;
 }
+#endif
+
+#if R4D_ATTN_H256
 
 /* bf16-cache decode, plain and with the gate and quantiser in the merge (`_gq` E4M3 or int8 codes,
  * `_ghq` rotated int8 codes for an out projection stored rotated). */
@@ -748,9 +751,7 @@ extern "C" int GQ_SYM(r4d_rad_attn_prefill_h128_gqa, _i8)(const RadArgs* a, RadS
     R4DArgs r;
     const int rc = fill_paged_row(a, &r, 128, 2 * 128 + 4);
     if (rc != RAD_OK) return rc;
-#if R4D_ATTN_H128_SPLIT
     r.splits = r4d_prefill_splits(a, &r, G8_P_BQ, G8_P_TILE);
-#endif
     return g8_prefill_launch<128, G8_P_OPT_128 | O_KVI8, 0>(&r, (hipStream_t)s);
 }
 extern "C" int64_t GQ_SYM(r4d_rad_attn_decode_h128_gqa, _i8_scratch)(const RadArgs* a) {
@@ -762,6 +763,26 @@ extern "C" int GQ_SYM(r4d_rad_attn_decode_h128_gqa, _i8)(const RadArgs* a, RadSt
     if (rc != RAD_OK) return rc;
     return g8_decode_launch<128, 0, O_KVI8>(&r, stream);
 }
+#if R4D_ATTN_GQA == 16
+extern "C" int GQ_SYM(r4d_rad_attn_decode_ghq_h128_gqa, _bf16)(const RadArgs* a, RadStream stream) {
+    R4DArgs r;
+    const int rc = g8_decode_common(a, &r, 128);
+    if (rc != RAD_OK) return rc;
+    R4DGateQuant gq{};
+    const int gc = g8_gate_quant_args(a, r, &gq, true);
+    if (gc != RAD_OK) return gc;
+    return g8_decode_launch<128, 1>(&r, stream, &gq);
+}
+extern "C" int GQ_SYM(r4d_rad_attn_decode_ghq_h128_gqa, _i8)(const RadArgs* a, RadStream stream) {
+    R4DArgs r;
+    const int rc = g8_decode_common(a, &r, 128, 2 * 128 + 4);
+    if (rc != RAD_OK) return rc;
+    R4DGateQuant gq{};
+    const int gc = g8_gate_quant_args(a, r, &gq, true);
+    if (gc != RAD_OK) return gc;
+    return g8_decode_launch<128, 0, O_KVI8>(&r, stream, &gq);
+}
+#endif
 #if R4D_ATTN_H128_ROT
 /* ---- the rotated int4 and int6 caches at head_dim 128: row bytes 132 (i4r) and 196 (i6r),
  * serving full (window=0) and sliding (window>0 when R4D_ATTN_H128_ROT_WIN=1) layers. */

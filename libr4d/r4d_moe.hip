@@ -3225,9 +3225,12 @@ long long r4d_moe_blockmap_cap(long long T, long long n_expert, long long fm) {
 }
 long long r4d_moe_blockmap_bytes(long long cap) { return r4d_blockmap_bytes(cap); }
 int r4d_moe_blockmap_emit(RadStream s, const int32_t* off, uint32_t n_expert, uint32_t T,
-                          uint32_t fm, uint32_t cap, uint32_t* map) {
-    return R4D_EMIT(s, moe_blockmap_kernel<R4dUnchained>, dim3(1), dim3(256), 0, off, n_expert, T, fm,
-                    cap, map);
+                          uint32_t fm, uint32_t cap, uint32_t* map, bool chain) {
+    return chain
+        ? R4D_EMIT(s, moe_blockmap_kernel<r4dchain>, dim3(1), dim3(256), 0, off, n_expert, T, fm,
+                   cap, map)
+        : R4D_EMIT(s, moe_blockmap_kernel<R4dUnchained>, dim3(1), dim3(256), 0, off, n_expert, T, fm,
+                   cap, map);
 }
 bool r4d_moe_in_decode_band(long long T, long long n_expert) {
     return r4d_moe_decode_band(T, n_expert);

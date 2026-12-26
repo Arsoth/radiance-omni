@@ -380,7 +380,7 @@ void r4d_ar_oneshot_4rank_exact(long peer_scratch0, long peer_scratch1, long pee
                                 long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
                                 long inp, long out, long n_elem, long dtype, long rank,
                                 long stream, long nblocks, long nthreads, long drain, long acq,
-                                long pub, long gate, long gate_ctr);
+                                long pub, long gate, long gate_ctr, long chain = 0);
 // The two wide releases' extra pair at four ranks: `gate` is the engine's link word (0 when this
 // launch holds nothing -- the host mailbox, a recorded pass, or a width the row does not release),
 // `gate_ctr` the block counter beside the sequence counters (r4d_ar_seq.h). The 3- and 8-rank
@@ -402,7 +402,8 @@ void r4d_ar_oneshot_8rank_exact(long peer_scratch0, long peer_scratch1, long pee
                                 long peer_flags5, long peer_flags6, long my_scratch,
                                 long my_flags, long seq_ctrs, long slot_stride16, long inp,
                                 long out, long n_elem, long dtype, long rank, long stream,
-                                long nblocks, long nthreads, long drain, long acq, long pub);
+                                long nblocks, long nthreads, long drain, long acq, long pub,
+                                long chain = 0);
 // r4d_ar_hc_write at four ranks: the 4-rank exact one-shot of `y` [M][n] bf16, in place, with
 // hc_write as its epilogue, byte-identical to that all-reduce then hc_write. Buffers, peer order,
 // flag values and slots match r4d_ar_oneshot_4rank_exact, so the two (and the two-shots) may share
@@ -493,6 +494,22 @@ void r4d_ar_twoshot_8rank_exact(long peer_scratch0, long peer_scratch1, long pee
                                 long nblocks, long nthreads, long drain, long acq, long pub,
                                 const int* shard_weights, long pieces, long timeline,
                                 long form);
+extern "C" void r4d_ar_twoshot_8rank_exact_c(
+    long peer_scratch0, long peer_scratch1, long peer_scratch2, long peer_scratch3,
+    long peer_scratch4, long peer_scratch5, long peer_scratch6, long peer_flags0,
+    long peer_flags1, long peer_flags2, long peer_flags3, long peer_flags4, long peer_flags5,
+    long peer_flags6, long my_scratch, long my_flags, long seq_ctrs, long slot_stride16,
+    long inp, long out, long n_elem, long dtype, long rank, long stream, long nblocks,
+    long nthreads, long drain, long acq, long pub, const int* shard_weights, long pieces,
+    long timeline, long form, long chain);
+int r4d_ar_twoshot_8rank_coded_ok(long n_elem, long dtype, const int* shard_weights,
+                                  long slot_stride16);
+void r4d_ar_twoshot_8rank_exact_coded(const long* peer_scratch, const long* peer_flags,
+                                      long my_scratch, long my_flags, long seq_ctrs,
+                                      long slot_stride16, long inp, long out, long n_elem,
+                                      long rank, long stream, long nblocks, long nthreads,
+                                      long drain, long acq, long pub, const int* shard_weights,
+                                      long pieces, long chain = 0);
 // `form` is R4D_AR8_FORM_* (r4d_ar_shards.h), the same on every rank: lockstep, ring or split,
 // all with the same bits. `timeline`, a diagnostic, is 0 or a device buffer of
 // nblocks * R4D_AR_TL_WORDS int64 that every block fills with wall-clock stamps (r4d_ar_wide.h):
@@ -788,8 +805,37 @@ int  r4d_ar_rmsnorm_had_quant_i8g(long peer_scratch, long my_scratch, long peer_
                                   int r_ld, int y_ld, int q_ld, int s_ld, long stream,
                                   int nblocks, int nthreads, int drain, int acq, int wire,
                                   long loc_pack, long loc_scale_off, long stage = 0,
-                                  int group = 128, int chain = 0, long wp = 0,
+                                  int group = 128, int chain = 0, long gate = 0,
+                                  long gate_ctr = 0, int coded = 0, long wp = 0,
                                   float post_eps = -1.0f);
+int  r4d_ar_rmsnorm_had_quant_i8g_4rank(long peer_scratch0, long peer_scratch1,
+                                        long peer_scratch2, long peer_flags0, long peer_flags1,
+                                        long peer_flags2, long my_scratch, long my_flags,
+                                        long seq_ctrs, long slot_stride16, long x, long res,
+                                        long w, long y, long q, long s, int M, int n, float eps,
+                                        float wadd, int w_f32, int r_ld, int y_ld, int q_ld,
+                                        int s_ld, int rank, long stream, int nblocks, int drain,
+                                        int acq, int pub, long gate, long gate_ctr,
+                                        int group = 256, int chain = 0);
+int  r4d_ar_rmsnorm_post_had_quant_i8g_2rank(long peer_scratch, long my_scratch, long peer_flags,
+                                             long my_flags, long seq_ctrs, long slot_stride16,
+                                             long x, long res, long w, long wp, long y, long q,
+                                             long s, int M, int n, float eps, float post_eps,
+                                             float wadd, int w_f32, int r_ld, int y_ld, int q_ld,
+                                             int s_ld, long stream, int nblocks, int nthreads,
+                                             int drain, int acq, long stage = 0, int group = 256,
+                                             int chain = 0);
+int  r4d_ar_rmsnorm_post_had_quant_i8g_4rank(long peer_scratch0, long peer_scratch1,
+                                             long peer_scratch2, long peer_flags0,
+                                             long peer_flags1, long peer_flags2, long my_scratch,
+                                             long my_flags, long seq_ctrs, long slot_stride16,
+                                             long x, long res, long w, long wp, long y, long q,
+                                             long s, int M, int n, float eps, float post_eps,
+                                             float wadd, int w_f32, int r_ld, int y_ld, int q_ld,
+                                             int s_ld, int rank, long stream, int nblocks,
+                                             int drain, int acq, int pub, long gate, long gate_ctr,
+                                             long tail_ctr, int tail_nbt, int group = 256,
+                                             int chain = 0, int sp = 0);
 int  r4d_ar_gather_rmsnorm_had_quant_i8g(long peer_scratch, long my_scratch, long peer_flags,
                                          long my_flags, long seq_ctrs, long slot_stride16,
                                          long ye, long ew, long sorted_or_inv, long w,

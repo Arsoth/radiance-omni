@@ -37,6 +37,9 @@ inline RadChatFormat make_muse_chat_format(const char* plugin_name) {
     x.content_open = "to=user<|message|>";
     x.section_open = "<atem:function_calls>";
     x.section_close = "</atem:function_calls>";
+    /* Each call is its own assistant message on the tool's channel. */
+    x.call_channel_open = "to=";
+    x.call_channel_close = "<|message|>";
     x.call_open = "<atem:invoke ";
     x.name_prefix = "name=\"";
     x.name_suffix = "\">";

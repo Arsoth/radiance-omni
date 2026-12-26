@@ -320,7 +320,7 @@ static const RadConstraint cQkvNormRopeH128[] = {
     C_EQ("head_dim", 128), C_IN("dtype", "bf16"),
 };
 static const RadConstraint cQkvNormRopeKv[] = {
-    C_GE("head_dim", 256), C_LE("head_dim", 512), C_DIV("head_dim", 256), C_IN("dtype", "bf16"),
+    C_GE("head_dim", 128), C_LE("head_dim", 512), C_DIV("head_dim", 128), C_IN("dtype", "bf16"),
     C_GE("block_size", 1), C_IN("kv_dtype", "fp8_e4m3"),
 };
 static const RadConstraint cQkvNormRopeKvBf16[] = {
@@ -350,6 +350,13 @@ static const RadConstraint cRouterSigmoidGroup[] = { C_GE("M", 1),        C_LE("
                                                      C_GE("top_k", 1),    C_LE("top_k", 32),
                                                      C_GE("n_group", 1),  C_LE("n_group", 32),
                                                      C_IN("dtype", "f32") };
+static const RadConstraint cRouterSigmoidGroupScatter[] = {
+    C_GE("M", 1),        C_LE("M", 1024),
+    C_GE("n_expert", 1), C_LE("n_expert", 512),
+    C_GE("top_k", 1),    C_LE("top_k", 32),
+    C_GE("n_group", 1),  C_LE("n_group", 32),
+    C_IN("dtype", "f32")
+};
 static const RadConstraint cRouterSigmoidScatter[] = { C_GE("M", 1),        C_LE("M", 1024),
                                                        C_GE("n_expert", 1), C_LE("n_expert", 512),
                                                        C_GE("top_k", 1),    C_LE("top_k", 32),
@@ -1973,6 +1980,12 @@ ROW_DEV_NOTUNE("router_sigmoid_group_topk_f32", "router_sigmoid_group_topk", "mo
     "f32 logits, bias and weights; i32 ids",
     GEN_PRIO_ONLY, cRouterSigmoidGroup, gen_rad_router_sigmoid_group_topk, nullptr, nullptr, nullptr, gen_shape_router_sigmoid_group_topk),
 
+ROW_DEV_NOTUNE("router_sigmoid_group_topk_scatter_f32", "router_sigmoid_group_topk_scatter", "moe",
+    "group-limited sigmoid correction-bias routing, the stable counting sort and the ungated shared gate in one launch",
+    "experts <=512, groups <=32, top_k<=32, M*top_k<=1024",
+    "f32 logits, bias and weights; i32 ids, sorted slots, offsets and counts; bf16 gate",
+    GEN_PRIO_ONLY, cRouterSigmoidGroupScatter, gen_rad_router_sigmoid_group_topk_scatter, nullptr, nullptr, nullptr, gen_shape_router_sigmoid_group_topk_scatter, nullptr, gen_fuse_router_sigmoid_group_topk_scatter),
+
 ROW_DEV_NOTUNE("router_sigmoid_topk_f32", "router_sigmoid_topk", "moe",
     "sigmoid correction-bias routing",
     "single group, experts <=512, top_k<=32",
@@ -2352,6 +2365,8 @@ extern "C" int rad_kernel_chain(int i) {
         "qkv_norm_rope_bf16",
         "qkv_norm_rope_h128_bf16",
         "qkv_norm_rope_kv_store_bf16",
+        "qkv_norm_rope_kv_store_fp8",
+        "qkv_norm_rope_kv_store_h128_bf16",
         "qkv_norm_rope_kv_store_i8",
         "rmsnorm_bf16",
         "rmsnorm_p_bf16",
@@ -2359,6 +2374,7 @@ extern "C" int rad_kernel_chain(int i) {
         "rope_table_f32",
         "router_ernie_topk_f32",
         "router_ernie_topk_scatter_f32",
+        "router_sigmoid_group_topk_scatter_f32",
         "router_sigmoid_topk_f32",
         "router_sigmoid_topk_scatter_f32",
         "sigmoid_bf16",

@@ -29,6 +29,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <vector>
@@ -165,6 +166,8 @@ struct RadBuilder {
     /* What rad_weight_encoding answers: the first entry whose key the source name contains. Empty
      * means no model, so every weight is plain in its declared dtype. */
     std::vector<std::pair<std::string, RadEncoding>> encs;
+    /* As rad-convert: rad_weight_encoding answers RAD_E_NOTFOUND for a name with no map yet. */
+    bool encs_after_map = false;
     std::map<std::string, std::vector<int64_t>> shapes;  /* optional unsharded shapes by exact name */
 
     const RecOp* op_of(rad_op h) const { return h ? &ops[h - 1] : nullptr; }
@@ -229,6 +232,11 @@ extern "C" int rad_video_long(RadBuilder*, int64_t, int32_t, int32_t) {
 
 extern "C" int rad_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out, int64_t* shape,
                                    uint32_t* rank) {
+    if (b->encs_after_map && source) {
+        bool mapped = false;
+        for (const RecMap& mp : b->maps) mapped = mapped || mp.declared == source;
+        if (!mapped) return RAD_E_NOTFOUND;
+    }
     for (const auto& [key, e] : b->encs) {
         if (!source || !std::strstr(source, key.c_str())) continue;
         *out = e;
@@ -762,11 +770,43 @@ static rad_buf fake_buf_of(const void* p, size_t n_bufs) {
     return h >= 1 && h <= n_bufs ? (rad_buf)h : 0;
 }
 /* Pinned host memory a plugin fills itself (qwen4exp_fp8's piece bounds, the calibration tap's
- * staging), as host memory; nothing else is handed out. */
-extern "C" void* rad_dev_alloc(int64_t bytes, int kind) {
-    return kind == RAD_MEM_HOST_PINNED && bytes > 0 ? std::calloc(1, (size_t)bytes) : nullptr;
+ * staging), as host memory; nothing else is handed out. Tracked so process-lifetime staging
+ * pools (calib_staging) are reclaimed cleanly at test exit under LeakSanitizer. */
+namespace rad_fake {
+static bool g_pinned_torn_down = false;
+struct PinnedLedger {
+    std::mutex mu;
+    std::set<void*> live;
+    ~PinnedLedger() {
+        std::lock_guard<std::mutex> lk(mu);
+        for (void* p : live) std::free(p);
+        live.clear();
+        g_pinned_torn_down = true;
+    }
+};
+inline PinnedLedger& pinned_ledger() {
+    static PinnedLedger g;
+    return g;
 }
-extern "C" void  rad_dev_free(void* p, int kind) { if (kind == RAD_MEM_HOST_PINNED) std::free(p); }
+}  /* namespace rad_fake */
+extern "C" void* rad_dev_alloc(int64_t bytes, int kind) {
+    if (kind != RAD_MEM_HOST_PINNED || bytes <= 0) return nullptr;
+    void* p = std::calloc(1, (size_t)bytes);
+    if (p && !rad_fake::g_pinned_torn_down) {
+        auto& g = rad_fake::pinned_ledger();
+        std::lock_guard<std::mutex> lk(g.mu);
+        g.live.insert(p);
+    }
+    return p;
+}
+extern "C" void  rad_dev_free(void* p, int kind) {
+    if (kind != RAD_MEM_HOST_PINNED || !p) return;
+    if (rad_fake::g_pinned_torn_down) return;
+    auto& g = rad_fake::pinned_ledger();
+    std::lock_guard<std::mutex> lk(g.mu);
+    g.live.erase(p);
+    std::free(p);
+}
 /* The device copies: nothing is copied. One into a buffer on a step's stream is recorded as a
  * write of that buffer before the next issue (RadCtx::copies). */
 extern "C" int rad_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream s) {

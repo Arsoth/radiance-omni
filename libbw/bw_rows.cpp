@@ -979,8 +979,8 @@ static const RadConstraint cActMul[] = {
     { "dtype", RAD_C_IN, 0, "bf16,f16,f32" },
 };
 static const RadConstraint cFloatCast[] = {
-    { "from", RAD_C_IN, 0, "bf16,f16,f32,fp8_e4m3" },
-    { "to",   RAD_C_IN, 0, "bf16,f16,f32,fp8_e4m3" },
+    { "from", RAD_C_IN, 0, "bf16,f16,f32,fp8_e4m3,i32" },
+    { "to",   RAD_C_IN, 0, "bf16,f16,f32,fp8_e4m3,i32" },
 };
 static const RadConstraint cGemmDense[] = {
     { "dtype", RAD_C_IN, 0, "bf16,f16,f32" },
