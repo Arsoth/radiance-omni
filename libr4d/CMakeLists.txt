@@ -52,6 +52,7 @@ set(R4D_UNITS
   # A DFlash2 drafter's sliding window at head_dim 128, 8 queries per KV head (Qwen4-35B-A3B's,
   # 16 over 2), windowed decode and prefill.
   "r4d_attn_paged_h128_gqa8w|"
+  "r4d_attn_paged_h128_gqa3|"
   # Ripple-65B (80/8 heads): head_dim 128, 10 queries per KV head, windowed & global WMMA prefill.
   "r4d_attn_paged_h128_gqa10w|"
   # One query head per KV head at 128 wide: plain MHA, the Unlimited-OCR decoder (10 over 10).
@@ -147,7 +148,6 @@ set(R4D_UNITS
   "r4d_ar_oneshot_2rank_exact|"
   "r4d_ar_wres_write|"
   "r4d_ar_wres_i8g|"
-  "r4d_ar_gather_i8g|"
   "r4d_ar_oneshot_2rank_wht6|"
   "r4d_ar_oneshot_Nrank_exact|"
   "r4d_ar_twoshot_Nrank_exact|"

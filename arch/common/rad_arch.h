@@ -957,6 +957,9 @@ struct Geom {
     /* --kv-host-tokens (RadBuildCtx::kv_host_tokens), 0 when not set: the streamed group's id
      * space is this in whole blocks when that is under max_seqs x max_ctx (kv_resolve_declare). */
     int64_t kv_host_tokens = 0;
+    /* The layers the streamed group binds, as far as the architecture can count them before it
+     * binds them; 0 when it does not say. */
+    int64_t kv_stream_layers = 0;
     int     max_spec   = 0;
     /* Most rows the sampler can want in one step: one per sequence, or one per draft position per
      * sequence at a speculative verify. Bounds the logits buffer (at a 248K vocab, 63 MiB rather
@@ -1636,7 +1639,9 @@ inline rad_op kv_resolve_declare(RadBuilder* b, const Geom& g, rad_kvgroup kv, r
     if (bs <= 0 || bbytes <= 0 || blocks <= 0) return 0;
     const int64_t ring  = g.kv_resident > 0 ? (g.kv_resident + bs - 1) / bs : 0;
     const int64_t step  = g.max_seqs * (1 + (g.max_spec > 0 ? g.max_spec : 0)) * sel_pitch;
-    const int64_t want  = ring > 0 && step > ring ? step : ring;
+    int64_t want        = ring > 0 && step > ring ? step : ring;
+    if (want > 0 && g.kv_stream_layers > 0 && blocks / g.kv_stream_layers > want)
+        want = blocks / g.kv_stream_layers;
     const int64_t slots = want > 0 && want < blocks ? want : blocks;
     const rad_op op = RAD_OP(b, "kv_resolve",
                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("blocks", blocks),
@@ -1758,9 +1763,13 @@ inline bool rope_mixed(const RadBatch* b) { return b->rope_pos && b->rope_mixed;
 /* A rotary op declared with the geometry's YaRN or Llama 3 coefficients appended. Without either
  * the parameters are passed unchanged, so op identities and tune keys do not change. */
 inline rad_op decl_rotary(RadBuilder* b, const Geom& g, const char* name,
-                          const RadParam* params, int n, const rad_weight* weights, int nw) {
-    if (g.yarn.factor == 0.0f && g.llama3.factor == 0.0f)
-        return rad_decl_op(b, name, params, n, weights, nw);
+                          const RadParam* params, int n, const rad_weight* weights, int nw,
+                          bool optional = false) {
+    auto emit = [&](const RadParam* p, int np) {
+        return optional ? rad_decl_op_opt(b, name, p, np, weights, nw)
+                        : rad_decl_op(b, name, p, np, weights, nw);
+    };
+    if (g.yarn.factor == 0.0f && g.llama3.factor == 0.0f) return emit(params, n);
     std::vector<RadParam> p(params, params + n);
     if (g.yarn.factor != 0.0f) {
         p.push_back(RAD_F64("yarn_factor", g.yarn.factor));
@@ -1774,7 +1783,7 @@ inline rad_op decl_rotary(RadBuilder* b, const Geom& g, const char* name,
         p.push_back(RAD_F64("llama3_high", g.llama3.high));
         p.push_back(RAD_F64("llama3_orig", g.llama3.orig));
     }
-    return rad_decl_op(b, name, p.data(), (int)p.size(), weights, nw);
+    return emit(p.data(), (int)p.size());
 }
 inline rad_op decl_rotary_opt(RadBuilder* b, const Geom& g, const char* name,
                               const RadParam* params, int n, const rad_weight* weights, int nw) {
@@ -2114,19 +2123,24 @@ inline int drafter_geom(Geom& dg, const Geom& target, const RadModelMeta* meta, 
  * rows are at the trunk's geometry only, and the drafter's few layers hold little of the pool. */
 inline int drafter_kv_group(RadBuilder* b, Names& nm, const RadBuildCtx* ctx, Geom& dg,
                             int64_t window, int base_layer, rad_kvgroup* out,
-                            uint32_t kv_dtype_override = 0) {
+                            uint32_t kv_dtype_override = 0, uint32_t layer_mask = 0,
+                            const char* group_name = "kv_draft") {
     RadKVGroupDecl d{};
     d.kind      = window > 0 ? RAD_KV_WINDOW : RAD_KV_FULL;
     d.dtype     = kv_dtype_override
                       ? kv_dtype_override
-                      : ((ctx && rad_kvr_is_rot_kv((uint32_t)ctx->kv_dtype))
+                      : ((ctx && (rad_kvr_is_rot_kv((uint32_t)ctx->kv_dtype) ||
+                                  ctx->kv_dtype == RAD_F8E4M3))
                              ? (uint32_t)RAD_I8 : rad_kv_cache_dtype(ctx, RAD_BF16));
     d.window    = window;
     d.n_head_kv = dg.n_head_kv;
     d.head_dim  = dg.head_dim;
-    *out = rad_decl_kv_group(b, nm.f("kv_draft"), &d);
-    for (int64_t l = 0; l < dg.n_layer; ++l)
-        RAD_ARCH_TRY(rad_bind_layer_kv(b, base_layer + (int)l, *out));
+    *out = rad_decl_kv_group(b, nm.f("%s", group_name), &d);
+    for (int64_t l = 0; l < dg.n_layer; ++l) {
+        if (layer_mask && l >= 32) return RAD_E_INVAL;
+        if (!layer_mask || ((layer_mask >> l) & 1u))
+            RAD_ARCH_TRY(rad_bind_layer_kv(b, base_layer + (int)l, *out));
+    }
     dg.kv_dtype = rad_dtype_name(d.dtype);
     return RAD_OK;
 }
