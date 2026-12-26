@@ -28,6 +28,8 @@ NATIVE_MODE=0
 ALLOW_UNVERIFIED=0
 PURGE_DATA_DIR=0
 ROLLBACK=0
+STAGE_ONLY=0
+ACTIVATE_STAGED=0
 FORCE=0
 UNINSTALL=0
 RUN_DOCTOR=1
@@ -50,6 +52,8 @@ Options:
   --bin-dir <dir>         Destination bin directory (default: ~/.local/bin or $RADIANCE_OMNI_BIN_DIR)
   --data-dir <dir>        Native install root (default: ~/.local/share/radiance-omni)
   --from-dir <path>       Install CLI offline from a local checkout/directory
+  --stage                 Stage verified native tarball into `releases/<ver>` + `current.next` without swapping `current`
+  --activate-staged       Atomically promote staged `current.next` -> `current` (recording `previous` for rollback)
   --rollback              Atomically roll back native `current` symlink to `previous`
   --force                 Allow overwriting non-managed user binaries in --bin-dir
   --uninstall             Remove managed binaries/symlinks and cached manifest (keeps models)
@@ -173,7 +177,7 @@ validate_sha256_hex() {
 validate_install_ver_name() {
   v="$1"
   case "$v" in
-    ""|"."|".."|"current"|"previous"|*/*|*[!A-Za-z0-9._-]*)
+    ""|"."|".."|"current"|"previous"|"current.next"|"releases"|*/*|*[!A-Za-z0-9._-]*)
       err "unsafe or reserved bundle version name: '${v}'"
       exit 1
       ;;
@@ -183,6 +187,97 @@ validate_install_ver_name() {
       exit 1
       ;;
   esac
+}
+
+is_safe_managed_rel_gen() {
+  g="$1"
+  case "$g" in
+    releases/*)
+      sub="${g#releases/}"
+      case "$sub" in
+        ""|"."|".."|"current"|"previous"|"current.next"|"releases"|*/*|*[!A-Za-z0-9._-]*) return 1 ;;
+        [A-Za-z0-9]*) return 0 ;;
+        *) return 1 ;;
+      esac
+      ;;
+    ""|"."|".."|"current"|"previous"|"current.next"|"releases"|*/*|*[!A-Za-z0-9._-]*)
+      return 1
+      ;;
+    [A-Za-z0-9]*)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+verify_safe_data_subpath() {
+  rel="$1"
+  is_safe_managed_rel_gen "$rel" || return 1
+  case "$rel" in
+    releases/*)
+      [ ! -L "${DATA_DIR}/releases" ] || return 1
+      ;;
+  esac
+  cand="${DATA_DIR}/${rel}"
+  [ ! -L "$cand" ] && [ -d "$cand" ] || return 1
+  base_real="$(cd -- "$DATA_DIR" 2>/dev/null && pwd -P)" || return 1
+  cand_real="$(cd -- "$cand" 2>/dev/null && pwd -P)" || return 1
+  case "$cand_real" in
+    "${base_real}/"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+verify_extracted_bundle_tree() {
+  inner="$1"
+  inner_real="$(cd -- "$inner" 2>/dev/null && pwd -P)" || return 1
+  # Reject symlinked bin/ directory
+  if [ -L "${inner}/bin" ]; then
+    err "refusing symlinked bin/ directory in tarball"
+    return 1
+  fi
+  # Reject any special device or FIFO node inside the extracted bundle
+  bad_node="$(find "$inner" \( -type b -o -type c -o -type p \) -print -quit 2>/dev/null || true)"
+  if [ -n "$bad_node" ]; then
+    err "refusing special device/FIFO node in tarball: ${bad_node}"
+    return 1
+  fi
+  # Every managed entrypoint must be a regular non-symlink file
+  for b in $MANAGED_BINS; do
+    bp="${inner}/bin/${b}"
+    if [ -L "$bp" ]; then
+      err "refusing symlinked managed binary in tarball: bin/${b}"
+      return 1
+    fi
+  done
+  # Every symlink inside the bundle must stay strictly within $inner (zero globbing / word-splitting!)
+  if ! find "$inner" -type l -exec sh -c '
+    inner_real="$1"
+    shift
+    for sym in "$@"; do
+      sym_parent="$(dirname -- "$sym")"
+      sym_target="$(readlink -- "$sym" 2>/dev/null || true)"
+      case "$sym_target" in
+        /*|"")
+          printf "radiance-omni install: error: refusing escaping symlink in tarball: %s -> %s\n" "$sym" "$sym_target" >&2
+          exit 1
+          ;;
+      esac
+      resolved="$(readlink -m -- "${sym_parent}/${sym_target}" 2>/dev/null || true)"
+      case "$resolved" in
+        "${inner_real}"|"${inner_real}/"*) ;;
+        *)
+          printf "radiance-omni install: error: refusing escaping symlink in tarball: %s -> %s\n" "$sym" "$sym_target" >&2
+          exit 1
+          ;;
+      esac
+    done
+  ' sh "$inner_real" {} +; then
+    return 1
+  fi
+  return 0
 }
 
 is_managed_bin_target() {
@@ -325,6 +420,15 @@ while [ "$#" -gt 0 ]; do
       PURGE_DATA_DIR=1
       shift
       ;;
+    --stage)
+      STAGE_ONLY=1
+      NATIVE_MODE=1
+      shift
+      ;;
+    --activate-staged)
+      ACTIVATE_STAGED=1
+      shift
+      ;;
     --rollback)
       ROLLBACK=1
       shift
@@ -353,6 +457,12 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+ACTION_COUNT=$((STAGE_ONLY + ACTIVATE_STAGED + ROLLBACK + UNINSTALL))
+if [ "$ACTION_COUNT" -gt 1 ]; then
+  err "options --stage, --activate-staged, --rollback, and --uninstall are mutually exclusive"
+  exit 1
+fi
+
 if [ -z "$BIN_DIR" ]; then
   if [ -z "${HOME:-}" ]; then
     err "HOME is unset and neither --bin-dir nor RADIANCE_OMNI_BIN_DIR was provided"
@@ -366,7 +476,13 @@ if [ -z "$DATA_DIR" ]; then
   if [ -n "${XDG_DATA_HOME:-}" ]; then
     DATA_DIR="$(normalize_dir "${XDG_DATA_HOME}")/radiance-omni"
   elif [ -n "${HOME:-}" ]; then
-    DATA_DIR="$(normalize_dir "${HOME}")/.local/share/radiance-omni"
+    OPT_LOCAL="$(normalize_dir "${HOME}")/.local/opt/radiance-omni"
+    XDG_LOCAL="$(normalize_dir "${HOME}")/.local/share/radiance-omni"
+    if [ -d "$OPT_LOCAL" ] && [ ! -d "$XDG_LOCAL" ]; then
+      DATA_DIR="$OPT_LOCAL"
+    else
+      DATA_DIR="$XDG_LOCAL"
+    fi
   else
     DATA_DIR="${TMPDIR:-/tmp}/radiance-omni-data-$(id -u)"
   fi
@@ -384,6 +500,72 @@ fi
 
 TARGET_BIN="${BIN_DIR}/radiance-omni"
 MANIFEST_CACHE="${CACHE_BASE}/omni_manifest.json"
+MANIFEST_V2_CACHE="${CACHE_BASE}/manifest.json"
+UPDATE_STATE_CACHE="${CACHE_BASE}/update_state.json"
+
+# ------------------------------------------------------------------ --activate-staged
+if [ "$ACTIVATE_STAGED" -eq 1 ]; then
+  if [ ! -L "${DATA_DIR}/current.next" ]; then
+    err "no staged native update found at ${DATA_DIR}/current.next"
+    exit 1
+  fi
+  NEXT_TARGET="$(readlink "${DATA_DIR}/current.next")"
+  if ! verify_safe_data_subpath "$NEXT_TARGET"; then
+    err "unsafe or escaping staged symlink target: '${NEXT_TARGET}'"
+    exit 1
+  fi
+  if [ -L "${DATA_DIR}/${NEXT_TARGET}/bin" ] || [ -L "${DATA_DIR}/${NEXT_TARGET}/bin/radiance" ] || [ ! -f "${DATA_DIR}/${NEXT_TARGET}/bin/radiance" ] || [ ! -x "${DATA_DIR}/${NEXT_TARGET}/bin/radiance" ]; then
+    err "staged target '${NEXT_TARGET}' does not contain regular executable bin/radiance"
+    exit 1
+  fi
+  mkdir -p -- "$BIN_DIR"
+  preflight_link_bins "${DATA_DIR}/${NEXT_TARGET}"
+  OLD_CURRENT=""
+  if [ -L "${DATA_DIR}/current" ]; then
+    OLD_CURRENT="$(readlink "${DATA_DIR}/current" || true)"
+  fi
+  if [ -n "$OLD_CURRENT" ] && [ "$OLD_CURRENT" != "$NEXT_TARGET" ] && verify_safe_data_subpath "$OLD_CURRENT"; then
+    TMP_PREV="${DATA_DIR}/.previous.tmp.$$"
+    rm -f -- "$TMP_PREV"
+    ln -s "$OLD_CURRENT" "$TMP_PREV"
+    mv -Tf -- "$TMP_PREV" "${DATA_DIR}/previous"
+  fi
+  TMP_CUR="${DATA_DIR}/.current.tmp.$$"
+  rm -f -- "$TMP_CUR"
+  ln -s "$NEXT_TARGET" "$TMP_CUR"
+  mv -Tf -- "$TMP_CUR" "${DATA_DIR}/current"
+  rm -f -- "${DATA_DIR}/current.next"
+  for b in $MANAGED_BINS; do
+    if [ ! -L "${DATA_DIR}/current/bin/${b}" ] && [ -x "${DATA_DIR}/current/bin/${b}" ]; then
+      safe_link_bin "$b" "${DATA_DIR}/current/bin/${b}" "${BIN_DIR}/${b}"
+    fi
+  done
+  MANAGED_MARKER="${DATA_DIR}/.radiance-omni-managed"
+  if [ -f "$MANAGED_MARKER" ]; then
+    CUR_NOW="$(readlink "${DATA_DIR}/current" 2>/dev/null || true)"
+    PREV_NOW="$(readlink "${DATA_DIR}/previous" 2>/dev/null || true)"
+    TMP_MARKER="${DATA_DIR}/.radiance-omni-managed.tmp.$$"
+    printf 'managed-by=radiance-omni-installer\n' > "$TMP_MARKER"
+    while IFS= read -r mline; do
+      case "$mline" in
+        gen=*)
+          bn="${mline#gen=}"
+          if ! is_safe_managed_rel_gen "$bn"; then
+            continue
+          fi
+          if [ "$bn" = "$CUR_NOW" ] || [ "$bn" = "$PREV_NOW" ]; then
+            printf 'gen=%s\n' "$bn" >> "$TMP_MARKER"
+          elif verify_safe_data_subpath "$bn"; then
+            rm -rf -- "${DATA_DIR}/${bn}"
+          fi
+          ;;
+      esac
+    done < "$MANAGED_MARKER"
+    mv -f -- "$TMP_MARKER" "$MANAGED_MARKER"
+  fi
+  say "Activated staged native bundle: ${DATA_DIR}/current -> ${NEXT_TARGET}"
+  exit 0
+fi
 
 # ------------------------------------------------------------------ --rollback
 if [ "$ROLLBACK" -eq 1 ]; then
@@ -392,14 +574,68 @@ if [ "$ROLLBACK" -eq 1 ]; then
     exit 1
   fi
   PREV_TARGET="$(readlink "${DATA_DIR}/previous")"
-  if [ ! -d "${DATA_DIR}/${PREV_TARGET}" ] && [ ! -d "$PREV_TARGET" ]; then
-    err "rollback target '${PREV_TARGET}' does not exist"
+  if ! verify_safe_data_subpath "$PREV_TARGET"; then
+    err "unsafe or missing rollback target: '${PREV_TARGET}'"
     exit 1
+  fi
+  if [ -L "${DATA_DIR}/${PREV_TARGET}/bin" ] || [ -L "${DATA_DIR}/${PREV_TARGET}/bin/radiance" ] || [ ! -f "${DATA_DIR}/${PREV_TARGET}/bin/radiance" ] || [ ! -x "${DATA_DIR}/${PREV_TARGET}/bin/radiance" ]; then
+    err "rollback target '${PREV_TARGET}' does not contain regular executable bin/radiance"
+    exit 1
+  fi
+  OLD_CURRENT=""
+  if [ -L "${DATA_DIR}/current" ]; then
+    OLD_CURRENT="$(readlink "${DATA_DIR}/current" || true)"
   fi
   TMP_CUR="${DATA_DIR}/.current.rollback.$$"
   rm -f -- "$TMP_CUR"
   ln -s "$PREV_TARGET" "$TMP_CUR"
   mv -Tf -- "$TMP_CUR" "${DATA_DIR}/current"
+  if [ -n "$OLD_CURRENT" ] && [ "$OLD_CURRENT" != "$PREV_TARGET" ] && verify_safe_data_subpath "$OLD_CURRENT"; then
+    TMP_PREV="${DATA_DIR}/.previous.rollback.$$"
+    rm -f -- "$TMP_PREV"
+    ln -s "$OLD_CURRENT" "$TMP_PREV"
+    mv -Tf -- "$TMP_PREV" "${DATA_DIR}/previous"
+  fi
+  [ -L "${DATA_DIR}/current.next" ] && rm -f -- "${DATA_DIR}/current.next"
+  # Best-effort: clear staged_version & record rolled_back_from in update_state.json (creating it if absent) so rollback stays sticky.
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$UPDATE_STATE_CACHE" "$DATA_DIR" "${OLD_CURRENT:-}" "${PREV_TARGET}" <<'PY' 2>/dev/null || true
+import json, os, re, sys
+from pathlib import Path
+
+spath, data_dir, old_rel, prev_rel = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+def read_ver(d: Path) -> str:
+    vf = d / "VERSION"
+    if vf.is_file():
+        lines = [l.strip() for l in vf.read_text(encoding="utf-8", errors="replace").splitlines() if l.strip()]
+        if lines:
+            return lines[0].lstrip("vV")
+    m = re.search(r"v?(\d+\.\d+\.\d+)", d.name)
+    return m.group(1) if m else ""
+
+try:
+    st = {}
+    if spath.is_file():
+        loaded = json.loads(spath.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            st = loaded
+    st.pop("staged_version", None)
+    st.pop("staged_target", None)
+    st.pop("staged_sha256", None)
+    pv = read_ver(data_dir / prev_rel) if prev_rel else ""
+    ov = read_ver(data_dir / old_rel) if old_rel else ""
+    if pv:
+        st["installed_engine_semver"] = pv
+    if ov and ov != pv:
+        st["rolled_back_from"] = ov
+    spath.parent.mkdir(parents=True, exist_ok=True)
+    tmp = spath.parent / f".update_state.tmp.{os.getpid()}"
+    tmp.write_text(json.dumps(st, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, spath)
+except Exception:
+    pass
+PY
+  fi
   say "Rolled back ${DATA_DIR}/current -> ${PREV_TARGET}"
   exit 0
 fi
@@ -432,23 +668,20 @@ if [ "$UNINSTALL" -eq 1 ]; then
   if [ -d "$DATA_DIR" ]; then
     if [ -f "$MANAGED_MARKER" ]; then
       # Remove ONLY managed symlinks and generation directories explicitly recorded in the manifest!
-      for sym in current previous; do
+      for sym in current previous current.next; do
         [ -L "${DATA_DIR}/${sym}" ] && rm -f -- "${DATA_DIR}/${sym}"
       done
       while IFS= read -r mline; do
         case "$mline" in
           gen=*)
             gname="${mline#gen=}"
-            case "$gname" in
-              ""|"."|".."|"current"|"previous"|*/*) continue ;;
-            esac
-            d="${DATA_DIR}/${gname}"
-            if [ ! -L "$d" ] && [ -d "$d" ]; then
-              rm -rf -- "$d"
+            if verify_safe_data_subpath "$gname"; then
+              rm -rf -- "${DATA_DIR}/${gname}"
             fi
             ;;
         esac
       done < "$MANAGED_MARKER"
+      [ ! -L "${DATA_DIR}/releases" ] && rmdir -- "${DATA_DIR}/releases" 2>/dev/null || true
       rm -f -- "$MANAGED_MARKER"
       rmdir -- "$DATA_DIR" 2>/dev/null || true
       say "Removed managed native bundle files from ${DATA_DIR}"
@@ -461,11 +694,13 @@ if [ "$UNINSTALL" -eq 1 ]; then
       say "Note: leaving ${DATA_DIR} untouched (not marked as installer-managed; pass --purge-data-dir to force)."
     fi
   fi
-  if [ -f "$MANIFEST_CACHE" ]; then
-    rm -f -- "$MANIFEST_CACHE"
-    say "Removed cached manifest ${MANIFEST_CACHE}"
-    removed=1
-  fi
+  for cf in "$MANIFEST_CACHE" "$MANIFEST_V2_CACHE" "$UPDATE_STATE_CACHE"; do
+    if [ -f "$cf" ]; then
+      rm -f -- "$cf"
+      say "Removed cached file ${cf}"
+      removed=1
+    fi
+  done
   if [ "$removed" -eq 0 ]; then
     say "Nothing to uninstall in ${BIN_DIR}."
   else
@@ -579,12 +814,13 @@ if [ "$NATIVE_MODE" -eq 1 ]; then
   STAGE_DIR="$(mktemp -d "${DATA_DIR}/.stage.$$.XXXXXX")"
   tar --no-same-owner --no-same-permissions -I "$ZSTD_DECOMP" -xf "$ARCHIVE_LOCAL" -C "$STAGE_DIR"
 
-  TOP_COUNT="$(find "$STAGE_DIR" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')"
-  if [ "$TOP_COUNT" -ne 1 ]; then
-    err "expected exactly 1 top-level directory inside tarball, found ${TOP_COUNT}"
+  TOP_ALL_COUNT="$(find "$STAGE_DIR" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')"
+  TOP_DIR_COUNT="$(find "$STAGE_DIR" -mindepth 1 -maxdepth 1 -type d ! -type l | wc -l | tr -d ' ')"
+  if [ "$TOP_ALL_COUNT" -ne 1 ] || [ "$TOP_DIR_COUNT" -ne 1 ]; then
+    err "expected exactly 1 top-level directory inside tarball (no sibling files/symlinks), found ${TOP_ALL_COUNT} entries (${TOP_DIR_COUNT} dirs)"
     exit 1
   fi
-  INNER_DIR="$(find "$STAGE_DIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+  INNER_DIR="$(find "$STAGE_DIR" -mindepth 1 -maxdepth 1 -type d ! -type l | head -n 1)"
   INNER_NAME="$(basename "$INNER_DIR")"
   case "$INNER_NAME" in
     radiance-omni-*)
@@ -596,13 +832,14 @@ if [ "$NATIVE_MODE" -eq 1 ]; then
       ;;
   esac
   validate_install_ver_name "$INSTALL_VER_NAME"
+  verify_extracted_bundle_tree "$INNER_DIR" || exit 1
 
   # Pre-flight validate ALL BIN_DIR destinations BEFORE mutating DATA_DIR/current!
   preflight_link_bins "$INNER_DIR"
 
   # Pre-activation smoke checks inside staging directory BEFORE swapping `current`.
-  if [ ! -x "${INNER_DIR}/bin/radiance" ]; then
-    err "staged bundle missing executable bin/radiance"
+  if [ -L "${INNER_DIR}/bin/radiance" ] || [ ! -f "${INNER_DIR}/bin/radiance" ] || [ ! -x "${INNER_DIR}/bin/radiance" ]; then
+    err "staged bundle missing regular executable bin/radiance"
     exit 1
   fi
   env -u RADIANCE_HOME LD_LIBRARY_PATH="" "${INNER_DIR}/bin/radiance" --help >/dev/null
@@ -618,11 +855,23 @@ if [ "$NATIVE_MODE" -eq 1 ]; then
   if [ -L "${DATA_DIR}/current" ]; then
     OLD_CURRENT="$(readlink "${DATA_DIR}/current" || true)"
   fi
-  TARGET_VER_NAME="$INSTALL_VER_NAME"
-  if [ -e "${DATA_DIR}/${TARGET_VER_NAME}" ]; then
-    TARGET_VER_NAME="${INSTALL_VER_NAME}.gen.$$"
+  if [ "$STAGE_ONLY" -eq 1 ]; then
+    if [ -L "${DATA_DIR}/releases" ]; then
+      err "refusing to stage through symlinked ${DATA_DIR}/releases"
+      exit 1
+    fi
+    mkdir -p -- "${DATA_DIR}/releases"
+    TARGET_REL_NAME="releases/${INSTALL_VER_NAME}"
+    if [ -e "${DATA_DIR}/${TARGET_REL_NAME}" ] || [ -L "${DATA_DIR}/${TARGET_REL_NAME}" ]; then
+      TARGET_REL_NAME="releases/${INSTALL_VER_NAME}.gen.$$"
+    fi
+  else
+    TARGET_REL_NAME="$INSTALL_VER_NAME"
+    if [ -e "${DATA_DIR}/${TARGET_REL_NAME}" ] || [ -L "${DATA_DIR}/${TARGET_REL_NAME}" ]; then
+      TARGET_REL_NAME="${INSTALL_VER_NAME}.gen.$$"
+    fi
   fi
-  DEST_VER_DIR="${DATA_DIR}/${TARGET_VER_NAME}"
+  DEST_VER_DIR="${DATA_DIR}/${TARGET_REL_NAME}"
   mv -- "$INNER_DIR" "$DEST_VER_DIR"
   rm -rf -- "$STAGE_DIR"
   STAGE_DIR=""
@@ -633,12 +882,22 @@ if [ "$NATIVE_MODE" -eq 1 ]; then
   if [ ! -f "$MANAGED_MARKER" ]; then
     printf 'managed-by=radiance-omni-installer\n' > "$MANAGED_MARKER"
   fi
-  if ! grep -Fxq "gen=${TARGET_VER_NAME}" "$MANAGED_MARKER" 2>/dev/null; then
-    printf 'gen=%s\n' "$TARGET_VER_NAME" >> "$MANAGED_MARKER"
+  if ! grep -Fxq "gen=${TARGET_REL_NAME}" "$MANAGED_MARKER" 2>/dev/null; then
+    printf 'gen=%s\n' "$TARGET_REL_NAME" >> "$MANAGED_MARKER"
+  fi
+
+  if [ "$STAGE_ONLY" -eq 1 ]; then
+    TMP_NEXT="${DATA_DIR}/.current.next.tmp.$$"
+    rm -f -- "$TMP_NEXT"
+    ln -s "$TARGET_REL_NAME" "$TMP_NEXT"
+    mv -Tf -- "$TMP_NEXT" "${DATA_DIR}/current.next"
+    say "Staged native Radiance Omni bundle to ${DEST_VER_DIR}"
+    say "Pending symlink: ${DATA_DIR}/current.next -> ${TARGET_REL_NAME} (activates on next launch or --activate-staged)"
+    exit 0
   fi
 
   # Record previous version for instant --rollback (whenever a prior current existed).
-  if [ -n "$OLD_CURRENT" ] && [ "$OLD_CURRENT" != "$TARGET_VER_NAME" ]; then
+  if [ -n "$OLD_CURRENT" ] && [ "$OLD_CURRENT" != "$TARGET_REL_NAME" ]; then
     TMP_PREV="${DATA_DIR}/.previous.tmp.$$"
     rm -f -- "$TMP_PREV"
     ln -s "$OLD_CURRENT" "$TMP_PREV"
@@ -648,8 +907,10 @@ if [ "$NATIVE_MODE" -eq 1 ]; then
   # Atomic `current` symlink swap via temp symlink + mv -Tf.
   TMP_CUR="${DATA_DIR}/.current.tmp.$$"
   rm -f -- "$TMP_CUR"
-  ln -s "$TARGET_VER_NAME" "$TMP_CUR"
+  ln -s "$TARGET_REL_NAME" "$TMP_CUR"
   mv -Tf -- "$TMP_CUR" "${DATA_DIR}/current"
+  # Clear any older pending `current.next` so an explicit install is never silently downgraded on next launch.
+  [ -L "${DATA_DIR}/current.next" ] && rm -f -- "${DATA_DIR}/current.next"
 
   # Link ALL managed user-facing entrypoints into BIN_DIR (parity with .deb /usr/bin/*).
   for b in $MANAGED_BINS; do
@@ -658,25 +919,23 @@ if [ "$NATIVE_MODE" -eq 1 ]; then
     fi
   done
 
-  # Clean up obsolete installer-owned generations beyond {current, previous} and compact marker.
+  # Clean up obsolete installer-owned generations beyond {current, previous, current.next} and compact marker.
   CUR_NOW="$(readlink "${DATA_DIR}/current" 2>/dev/null || true)"
   PREV_NOW="$(readlink "${DATA_DIR}/previous" 2>/dev/null || true)"
+  NEXT_NOW="$(readlink "${DATA_DIR}/current.next" 2>/dev/null || true)"
   TMP_MARKER="${DATA_DIR}/.radiance-omni-managed.tmp.$$"
   printf 'managed-by=radiance-omni-installer\n' > "$TMP_MARKER"
   while IFS= read -r mline; do
     case "$mline" in
       gen=*)
         bn="${mline#gen=}"
-        case "$bn" in
-          ""|"."|".."|"current"|"previous"|*/*) continue ;;
-        esac
-        if [ "$bn" = "$CUR_NOW" ] || [ "$bn" = "$PREV_NOW" ]; then
+        if ! is_safe_managed_rel_gen "$bn"; then
+          continue
+        fi
+        if [ "$bn" = "$CUR_NOW" ] || [ "$bn" = "$PREV_NOW" ] || [ "$bn" = "$NEXT_NOW" ]; then
           printf 'gen=%s\n' "$bn" >> "$TMP_MARKER"
-        else
-          d="${DATA_DIR}/${bn}"
-          if [ ! -L "$d" ] && [ -d "$d" ]; then
-            rm -rf -- "$d"
-          fi
+        elif verify_safe_data_subpath "$bn"; then
+          rm -rf -- "${DATA_DIR}/${bn}"
         fi
         ;;
     esac
@@ -684,7 +943,7 @@ if [ "$NATIVE_MODE" -eq 1 ]; then
   mv -f -- "$TMP_MARKER" "$MANAGED_MARKER"
 
   say "Installed native Radiance Omni bundle to ${DEST_VER_DIR}"
-  say "Active symlink: ${DATA_DIR}/current -> ${TARGET_VER_NAME}"
+  say "Active symlink: ${DATA_DIR}/current -> ${TARGET_REL_NAME}"
 
   case ":${PATH:-}:" in
     *":${BIN_DIR}:"*) ;;
@@ -813,6 +1072,9 @@ if [ -s "$TMP_MANIFEST" ]; then
     STAGE_MANIFEST="$(mktemp "${CACHE_BASE}/.omni_manifest.tmp.XXXXXX")"
     cp -- "$TMP_MANIFEST" "$STAGE_MANIFEST"
     mv -f -- "$STAGE_MANIFEST" "$MANIFEST_CACHE"
+    STAGE_MANIFEST="$(mktemp "${CACHE_BASE}/.manifest.tmp.XXXXXX")"
+    cp -- "$TMP_MANIFEST" "$STAGE_MANIFEST"
+    mv -f -- "$STAGE_MANIFEST" "$MANIFEST_V2_CACHE"
     STAGE_MANIFEST=""
   fi
 fi

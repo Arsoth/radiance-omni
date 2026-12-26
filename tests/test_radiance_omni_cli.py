@@ -6,6 +6,7 @@ OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream))
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import http.server
 import importlib.machinery
@@ -2095,6 +2096,1227 @@ class TestNativeRuntimeAndDeltaPatch(unittest.TestCase):
             self.assertIn("CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1", out)
             self.assertIn("--omni-tools omni_5", out)
             self.assertIn("--tools-port is deprecated", err)
+
+
+class TestWorkloadProfilesAndManifestCache(unittest.TestCase):
+    """Comprehensive tests for v3.3.0 data-driven workload profiles, cached manifest fetch, and user overrides."""
+
+    def _hw_probe(self, *, vram_gib: int, gpu_count: int = 1, ram_gib: int = 128, backend: str = "amd") -> MockProbe:
+        if backend == "nvidia":
+            p = TestDoctorProbes()._mint_rtx5070ti_probe(
+                vram_mib=vram_gib * 1024, gpu_count=gpu_count, driver="570.124.04", cc="12.0"
+            )
+            p._files["/proc/meminfo"] = f"MemTotal:       {ram_gib * 1024 * 1024} kB\n"
+            return p
+        p = TestDoctorProbes()._ubuntu_2x_r9700_probe(vram_gib=vram_gib, gpu_count=gpu_count)
+        p._files["/proc/meminfo"] = f"MemTotal:       {ram_gib * 1024 * 1024} kB\n"
+        return p
+
+    def test_manifest_schema_v2_and_all_four_profiles_validated(self) -> None:
+        disk_manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(disk_manifest["schema_version"], 1)
+        self.assertEqual(disk_manifest["manifest_schema_version"], 2)
+        self.assertEqual(disk_manifest, cli.EMBEDDED_MANIFEST)
+        self.assertEqual(
+            set(disk_manifest["profiles"].keys()),
+            {"balanced", "quality", "multi-agent", "long-context"},
+        )
+        # Anti-benchmaxxing guard: manifest rejecting hats-tools-neutral=on & client-tools-exclusive
+        for bad_flag, bad_val in (("hats-tools-neutral", "on"), ("client-tools-exclusive", "true")):
+            bad_m = json.loads(json.dumps(disk_manifest))
+            bad_m["profiles"]["multi-agent"]["common_flags"][bad_flag] = bad_val
+            with self.assertRaises(ValueError):
+                cli.validate_manifest(bad_m)
+
+        # Reject unsafe flag keys or control chars in profile_overrides
+        bad_key = json.loads(json.dumps(disk_manifest))
+        bad_key["models"][0]["variants"]["32gb"]["profile_overrides"]["quality"]["flags"]["../evil"] = "1"
+        with self.assertRaises(ValueError):
+            cli.validate_manifest(bad_key)
+
+    def test_cached_manifest_refresh_ttl_offline_and_corrupt_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as cache_td:
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": cache_td}, clear=False):
+                os.environ.pop("RADIANCE_OMNI_OFFLINE", None)
+                remote = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+                remote["updated_at"] = "2026-12-30"
+                # Add a brand-new model strictly via JSON manifest (zero engine rebuilds!)
+                new_model = json.loads(json.dumps(remote["models"][0]))
+                new_model["id"] = "nova-test-40b"
+                new_model["aliases"] = ["nova-test-40b", "nova"]
+                new_model["name"] = "Nova-Test-40B"
+                new_model["variants"] = {"32gb": json.loads(json.dumps(remote["models"][0]["variants"]["32gb"]))}
+                new_model["variants"]["32gb"]["filename"] = "nova-test-40b-v1.omni"
+                new_model["variants"]["32gb"]["min_engine_version"] = "3.2.0"
+                new_model["variants"]["32gb"]["min_engine_semver"] = "3.2.0"
+                new_model["variants"]["32gb"]["profile_overrides"] = {
+                    "quality": {"flags": {"kv-cache-dtype": "bf16", "max-num-seqs": 2}}
+                }
+                remote["models"].append(new_model)
+
+                with _ManifestHTTPServer(remote) as srv:
+                    probe = cli.SystemProbe()
+                    # 1. --offline skips network completely and returns embedded manifest
+                    m_off, meta_off = cli.load_manifest_with_refresh(probe, srv.url, offline=True)
+                    self.assertEqual(meta_off["source"], "embedded")
+                    self.assertNotIn("nova-test-40b", [m["id"] for m in m_off["models"]])
+
+                    # 2. Online fetch populates XDG_CACHE_HOME/radiance-omni/manifest.json
+                    m_rem, meta_rem = cli.load_manifest_with_refresh(probe, srv.url, offline=False)
+                    self.assertEqual(meta_rem["source"], "remote")
+                    self.assertTrue(meta_rem["refreshed"])
+                    self.assertIn("nova-test-40b", [m["id"] for m in m_rem["models"]])
+                    cpath = Path(cache_td) / "radiance-omni" / "manifest.json"
+                    self.assertTrue(cpath.is_file())
+
+                    # 3. Within 6h TTL, subsequent call uses cache with ZERO network call!
+                    with mock.patch.object(probe, "fetch_url", side_effect=AssertionError("TTL should avoid network")):
+                        m_hit, meta_hit = cli.load_manifest_with_refresh(probe, srv.url, offline=False)
+                        self.assertEqual(meta_hit["source"], "cache")
+                        self.assertIn("nova-test-40b", [m["id"] for m in m_hit["models"]])
+
+                    # 4. Brand-new model from cached manifest works in `run nova --profile quality --dry-run`!
+                    p32 = self._hw_probe(vram_gib=32, gpu_count=1)
+                    rc_n, out_n, err_n = _run_cli(
+                        ["run", "nova", "--profile", "quality", "--offline", "--dry-run"], p32
+                    )
+                    self.assertEqual(rc_n, 0, msg=err_n)
+                    self.assertIn("Nova-Test-40B", out_n)
+                    self.assertIn("--kv-cache-dtype bf16", out_n)
+
+                # 5. Corrupt remote manifest is rejected and falls back cleanly to valid cache (never clobbers cache!)
+                with _ManifestHTTPServer({"schema_version": 1, "models": "corrupt"}) as bad_srv:
+                    m_fb, meta_fb = cli.load_manifest_with_refresh(
+                        cli.SystemProbe(), bad_srv.url, offline=False, force_refresh=True
+                    )
+                    self.assertEqual(meta_fb["source"], "cache")
+                    self.assertIsNotNone(meta_fb["error"])
+                    self.assertIn("nova-test-40b", [m["id"] for m in m_fb["models"]])
+
+                # 6. SHA-256 mismatch rejects remote manifest
+                with _ManifestHTTPServer(remote) as srv2:
+                    m_badsha, meta_badsha = cli.load_manifest_with_refresh(
+                        cli.SystemProbe(),
+                        srv2.url,
+                        offline=False,
+                        force_refresh=True,
+                        expected_sha256="0" * 64,
+                    )
+                    self.assertFalse(meta_badsha["refreshed"])
+                    self.assertIn("SHA-256 mismatch", str(meta_badsha["error"]))
+
+                # 7. Unreachable server + no cache falls back gracefully to embedded manifest
+                (Path(cache_td) / "radiance-omni" / "manifest.json").unlink()
+                m_down, meta_down = cli.load_manifest_with_refresh(
+                    cli.SystemProbe(), "http://127.0.0.1:1/manifest.json", offline=False, timeout=0.5
+                )
+                self.assertEqual(meta_down["source"], "embedded")
+                self.assertEqual(m_down, cli.EMBEDDED_MANIFEST)
+
+                # 8. RADIANCE_OMNI_OFFLINE=1 disables network fetch
+                with mock.patch.dict(os.environ, {"RADIANCE_OMNI_OFFLINE": "1"}, clear=False):
+                    self.assertTrue(cli.is_offline_mode())
+
+    def test_all_four_profiles_across_16gb_32gb_64gb_tiers_and_aliases(self) -> None:
+        with tempfile.TemporaryDirectory() as cache_td:
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": cache_td, "RADIANCE_OMNI_OFFLINE": "1"}, clear=False):
+                p16 = self._hw_probe(vram_gib=16, gpu_count=1, ram_gib=64, backend="amd")
+                p32 = self._hw_probe(vram_gib=32, gpu_count=1, ram_gib=64, backend="amd")
+                p64 = self._hw_probe(vram_gib=32, gpu_count=2, ram_gib=128, backend="amd")
+                p16_nv = self._hw_probe(vram_gib=16, gpu_count=1, ram_gib=64, backend="nvidia")
+                p16_lowram = self._hw_probe(vram_gib=16, gpu_count=1, ram_gib=32, backend="amd")
+
+                # 1. balanced: ~2 agents per 16 GB VRAM (16->2, 32->4, 64->8) and stays DirectOmni (no YAML!)
+                for probe_hw, extra_cli, exp_tier, exp_seqs in (
+                    (p16, [], "16gb", "--max-num-seqs 2"),
+                    (p32, [], "32gb", "--max-num-seqs 4"),
+                    (p64, ["--tp", "2"], "64gb", "--max-num-seqs 8"),
+                ):
+                    rc, out, err = _run_cli(["run", "qwen4", "--profile", "balanced", "--dry-run"] + extra_cli, probe_hw)
+                    self.assertEqual(rc, 0, msg=err)
+                    self.assertIn(f"tier={exp_tier}", out)
+                    self.assertIn(exp_seqs, out)
+                    self.assertNotIn("Generated runtime config", out)
+                    self.assertNotIn("--hats-tools-neutral on", out)
+
+                # 2. quality: Muse 1.5 upgrades KV (16gb->i8, 32gb->bf16), while Qwen4 keeps balanced KV!
+                rc_mq16, out_mq16, _ = _run_cli(["run", "muse", "--profile", "quality", "--dry-run"], p16)
+                self.assertEqual(rc_mq16, 0)
+                self.assertIn("--kv-cache-dtype i8", out_mq16)
+                self.assertIn("kv-cache-dtype: \"i8\"", out_mq16)
+                self.assertIn("--max-num-seqs 1", out_mq16)
+
+                rc_mq32, out_mq32, _ = _run_cli(["run", "muse", "--profile", "quality", "--dry-run"], p32)
+                self.assertEqual(rc_mq32, 0)
+                self.assertIn("--kv-cache-dtype bf16", out_mq32)
+                self.assertIn("--max-num-seqs 2", out_mq32)
+
+                rc_qq32, out_qq32, _ = _run_cli(["run", "qwen4", "--profile", "quality", "--dry-run"], p32)
+                self.assertEqual(rc_qq32, 0)
+                self.assertNotIn("--kv-cache-dtype bf16", out_qq32)
+                self.assertIn("zero measurable quality loss", out_qq32)
+
+                # 3. multi-agent + friendly aliases `heavy-multi-agent` & `agents` across 16/32/64 GB
+                for alias in ("multi-agent", "heavy-multi-agent", "agents"):
+                    rc_a, out_a, err_a = _run_cli(["run", "qwen4", "--profile", alias, "--dry-run"], p32)
+                    self.assertEqual(rc_a, 0, msg=err_a)
+                    self.assertIn("Profile:      multi-agent", out_a)
+                    self.assertIn("TTC policy:   disabled", out_a)
+                    self.assertIn("--max-num-seqs 8", out_a)
+                    self.assertIn("--mm-max-patches 4096", out_a)
+                    self.assertIn("--vision-tower-placement ram", out_a)
+                    self.assertIn("--max-num-batched-tokens 4096", out_a)
+                    self.assertIn("--omni-drop-prior-think auto", out_a)
+                    self.assertNotIn("--hats-tools-neutral on", out_a)
+
+                # 64 GB multi-agent places vision tower in VRAM and scales to 16 seqs on Qwen4
+                rc_a64, out_a64, _ = _run_cli(["run", "qwen4", "--profile", "multi-agent", "--tp", "2", "--dry-run"], p64)
+                self.assertEqual(rc_a64, 0)
+                self.assertIn("--max-num-seqs 16", out_a64)
+                self.assertIn("--vision-tower-placement vram", out_a64)
+
+                # 16 GB NVIDIA Muse multi-agent uses backend_flags -> i6r (not AMD-only i6-4r) & 2048 patches
+                rc_mnv, out_mnv, _ = _run_cli(["run", "muse", "--profile", "agents", "--dry-run"], p16_nv)
+                self.assertEqual(rc_mnv, 0)
+                self.assertIn("--kv-cache-dtype i6r", out_mnv)
+                self.assertIn("--mm-max-patches 2048", out_mnv)
+                self.assertIn("--vision-tower-placement ram", out_mnv)
+
+                # 4. long-context: maximizes context (1-2 seqs), compact KV, + host-RAM kvstream when RAM >= 48 GiB
+                rc_lc32, out_lc32, _ = _run_cli(["run", "qwen4", "--profile", "long-context", "--dry-run"], p32)
+                self.assertEqual(rc_lc32, 0)
+                self.assertIn("--max-num-seqs 1", out_lc32)
+                self.assertIn("--max-model-len 262144", out_lc32)
+                self.assertIn("--kv-cache-dtype i4r", out_lc32)
+                self.assertIn("--kv-resident 32768", out_lc32)
+                self.assertIn("--kv-host-tokens 278528", out_lc32)
+
+                # Low host RAM (32 GiB < 48 GiB) gracefully skips kvstream hints instead of failing!
+                rc_lclow, out_lclow, _ = _run_cli(["run", "qwen4", "--profile", "long-context", "--dry-run"], p16_lowram)
+                self.assertEqual(rc_lclow, 0)
+                self.assertIn("host-RAM kvstream skipped", out_lclow)
+                self.assertNotIn("--kv-resident", out_lclow)
+
+                # Unknown profile rejected cleanly with exit 2
+                rc_bad, _, err_bad = _run_cli(["run", "muse", "--profile", "turbo-bogus", "--dry-run"], p32)
+                self.assertEqual(rc_bad, 2)
+                self.assertIn("Unknown --profile", err_bad)
+
+    def test_explicit_user_flag_and_extra_arg_override_precedence_no_duplicates(self) -> None:
+        with tempfile.TemporaryDirectory() as cache_td:
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": cache_td, "RADIANCE_OMNI_OFFLINE": "1"}, clear=False):
+                p32 = self._hw_probe(vram_gib=32, gpu_count=1, ram_gib=64, backend="amd")
+                rc, out, err = _run_cli(
+                    [
+                        "run", "qwen4",
+                        "--profile", "multi-agent",
+                        "--max-num-seqs", "3",
+                        "--kv-cache-dtype", "bf16",
+                        "--mm-max-patches", "1024",
+                        "--vision-tower-placement", "vram",
+                        "--extra-arg=--max-model-len=65536",
+                        "--extra-arg", "--max-num-batched-tokens 2048",
+                        "--dry-run",
+                    ],
+                    p32,
+                )
+                self.assertEqual(rc, 0, msg=err)
+                self.assertIn("--max-num-seqs 3  (user override; profile default: 8)", out)
+                self.assertIn("--kv-cache-dtype bf16  (user override; profile default: i6-4r)", out)
+                self.assertIn("--mm-max-patches 1024  (user override; profile default: 4096)", out)
+                self.assertIn("--vision-tower-placement vram  (user override; profile default: ram)", out)
+                self.assertIn("--max-num-batched-tokens 2048  (user override; profile default: 4096)", out)
+                self.assertIn("--max-model-len 65536", out)
+                # Verify YAML contains each overridden key ONCE (zero duplicate keys!)
+                self.assertEqual(out.count("    kv-cache-dtype:"), 1)
+                self.assertEqual(out.count("    max-num-seqs:"), 1)
+                self.assertEqual(out.count("    mm-max-patches:"), 1)
+                self.assertEqual(out.count("    vision-tower-placement:"), 1)
+                self.assertIn("    kv-cache-dtype: \"bf16\"", out)
+                self.assertIn("    max-num-seqs: 3", out)
+
+                # --extra-arg also overrides --kv-cache-dtype when passed in separate tokens
+                rc2, out2, _ = _run_cli(
+                    [
+                        "run", "muse", "--profile", "quality",
+                        "--extra-arg", "--kv-cache-dtype", "--extra-arg", "i8",
+                        "--dry-run",
+                    ],
+                    p32,
+                )
+                self.assertEqual(rc2, 0)
+                self.assertIn("--kv-cache-dtype i8  (user override; profile default: bf16)", out2)
+                self.assertEqual(out2.count("    kv-cache-dtype:"), 1)
+
+    def test_models_subcommand_with_profile_human_and_json(self) -> None:
+        with tempfile.TemporaryDirectory() as cache_td:
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": cache_td, "RADIANCE_OMNI_OFFLINE": "1"}, clear=False):
+                p32 = self._hw_probe(vram_gib=32, gpu_count=1, ram_gib=64, backend="amd")
+                rc, out, err = _run_cli(["models", "--profile", "agents", "--offline"], p32)
+                self.assertEqual(rc, 0, msg=err)
+                self.assertIn("Workload profile: multi-agent", out)
+                self.assertIn("profile=multi-agent (32gb, TP=1):", out)
+
+                # On a 2x32 GB rig, per-variant default_tp is resolved per variant (TP=1 for muse/32gb, TP=2 for qfn/iqr-v4)
+                p64 = self._hw_probe(vram_gib=32, gpu_count=2, ram_gib=128, backend="amd")
+                rc2, out2, err2 = _run_cli(["models", "--profile", "multi-agent", "--offline"], p64)
+                self.assertEqual(rc2, 0, msg=err2)
+                self.assertIn("profile=multi-agent (32gb, TP=1):", out2)
+                self.assertIn("profile=multi-agent (64gb, TP=2):", out2)
+
+                rc_j, out_j, _ = _run_cli(["models", "--profile", "quality", "--json", "--offline"], p32)
+                self.assertEqual(rc_j, 0)
+                data = json.loads(out_j)
+                self.assertEqual(data["active_profile"], "quality")
+                self.assertEqual(data["resolved_profiles"]["muse"]["32gb"]["flags"]["--kv-cache-dtype"], "bf16")
+                self.assertNotIn("--kv-cache-dtype", data["resolved_profiles"]["qwen4"]["bf16ple"]["flags"])
+
+
+class TestNonBlockingAutoUpdateAndEngineGate(unittest.TestCase):
+    """Tests for v3.3.0 non-blocking auto-update, min_engine_version gate, atomic staging/swap, and rollback."""
+
+    def _make_fake_native_install(self, root: Path, ver: str = "3.2.0", backend: str = "cuda12") -> Tuple[Path, Path]:
+        data_dir = root / "share" / "radiance-omni"
+        bin_dir = root / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        rel_name = f"v{ver}-{backend}"
+        rel_dir = data_dir / "releases" / rel_name
+        (rel_dir / "bin").mkdir(parents=True, exist_ok=True)
+        kdir = rel_dir / "share" / "radiance" / "kernels"
+        kdir.mkdir(parents=True, exist_ok=True)
+        (kdir / ("libbw.so" if backend == "cuda12" else "libr4d.so")).write_bytes(b"ELF")
+        (rel_dir / "VERSION").write_text(f"{ver}\n", encoding="utf-8")
+        rad = rel_dir / "bin" / "radiance"
+        rad.write_text(f"#!/bin/sh\necho radiance-{ver} --omni-tools\n", encoding="utf-8")
+        rad.chmod(0o755)
+        (data_dir / ".radiance-omni-managed").write_text(
+            f"managed-by=radiance-omni-installer\ngen=releases/{rel_name}\n", encoding="utf-8"
+        )
+        os.symlink(f"releases/{rel_name}", data_dir / "current")
+        os.symlink(str(data_dir / "current" / "bin" / "radiance"), bin_dir / "radiance")
+        return data_dir, bin_dir
+
+    def _make_fake_release_tarball(self, root: Path, ver: str, backend: str = "cuda12") -> Tuple[Path, str]:
+        stage = root / f"build_{ver}"
+        top = stage / f"radiance-omni-v{ver}-{backend}"
+        (top / "bin").mkdir(parents=True, exist_ok=True)
+        kdir = top / "share" / "radiance" / "kernels"
+        kdir.mkdir(parents=True, exist_ok=True)
+        (kdir / ("libbw.so" if backend == "cuda12" else "libr4d.so")).write_bytes(b"ELF")
+        (top / "VERSION").write_text(f"{ver}\n", encoding="utf-8")
+        for b in ("radiance", "rad-info", "cos_exec_cli", "omni-cvec"):
+            p = top / "bin" / b
+            p.write_text(f"#!/bin/sh\necho {b}-{ver} --omni-tools\n", encoding="utf-8")
+            p.chmod(0o755)
+        out_tar = root / f"radiance-omni-v{ver}-linux-x86_64-{backend}.tar.zst"
+        subprocess.run(["tar", "-C", str(stage), "-I", "zstd -1", "-cf", str(out_tar), top.name], check=True)
+        sha = hashlib.sha256(out_tar.read_bytes()).hexdigest()
+        return out_tar, sha
+
+    def test_min_engine_version_hard_gate_blocks_and_auto_update_now_upgrades(self) -> None:
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as cache_td:
+            root = Path(td)
+            mdir = root / "models"
+            mdir.mkdir()
+            probe = TestDoctorProbes()._ubuntu_2x_r9700_probe(vram_gib=32, gpu_count=1)
+            future_manifest = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+            future_manifest["latest_engine_semver"] = "3.3.0"
+            future_manifest["latest_engine_tag"] = "v3.3.0"
+            future_manifest["images"]["amd"] = "ghcr.io/rkcth/radiance-omni:v3.3.0"
+            future_manifest["models"][0]["variants"]["32gb"]["min_engine_version"] = "3.3.0"
+            future_manifest["models"][0]["variants"]["32gb"]["min_engine_semver"] = "3.3.0"
+
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": cache_td, "RADIANCE_OMNI_OFFLINE": "1"}, clear=False):
+                with mock.patch.object(cli, "load_local_manifest", return_value=future_manifest):
+                    with mock.patch.object(cli, "ensure_model_downloaded") as mock_dl:
+                        # 1. Without --auto-update-now: fails cleanly with exit 2 and 1-command upgrade prompt!
+                        rc, _, err = _run_cli(
+                            ["run", "muse", "--engine-version", "3.2.0", "--models-dir", str(mdir)],
+                            probe,
+                        )
+                        self.assertEqual(rc, 2)
+                        self.assertIn("engine upgrade required", err)
+                        self.assertIn("requires engine >= v3.3.0 (installed: v3.2.0)", err)
+                        self.assertIn("docker pull ghcr.io/rkcth/radiance-omni:v3.3.0", err)
+                        mock_dl.assert_not_called()
+
+                        # 2. --dry-run surfaces the gate clearly without failing
+                        rc_dr, out_dr, _ = _run_cli(
+                            ["run", "muse", "--engine-version", "3.2.0", "--dry-run", "--models-dir", str(mdir)],
+                            probe,
+                        )
+                        self.assertEqual(rc_dr, 0)
+                        self.assertIn("[ENGINE UPGRADE REQUIRED]", out_dr)
+
+            # 3. With --auto-update-now (online Docker): pulls updated image cleanly and proceeds!
+            model_file = mdir / future_manifest["models"][0]["variants"]["32gb"]["filename"]
+            model_file.write_bytes(b"ok")
+            with _ManifestHTTPServer(future_manifest) as srv:
+                probe._cmds[("docker", "pull", "ghcr.io/rkcth/radiance-omni:v3.3.0")] = cli.CmdResult(0, "Pulled\n", "")
+                with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": cache_td}, clear=False):
+                    os.environ.pop("RADIANCE_OMNI_OFFLINE", None)
+                    with mock.patch.object(cli, "ensure_model_downloaded", return_value=model_file):
+                        with mock.patch.object(subprocess, "call", return_value=0) as mock_call:
+                            with mock.patch.object(cli, "maybe_schedule_background_update_check", return_value=None):
+                                rc_auto, out_auto, err_auto = _run_cli(
+                                    [
+                                        "run", "muse",
+                                        "--engine-version", "3.2.0",
+                                        "--refresh",
+                                        "--auto-update-now",
+                                        "--no-pull",
+                                        "--manifest-url", srv.url,
+                                        "--models-dir", str(mdir),
+                                    ],
+                                    probe,
+                                )
+                                self.assertEqual(rc_auto, 0, msg=err_auto)
+                                self.assertIn("Pulled updated Radiance Omni Docker image", out_auto)
+                                mock_call.assert_called_once()
+
+    def test_background_update_check_ttl_and_no_auto_update_optouts(self) -> None:
+        with tempfile.TemporaryDirectory() as cache_td:
+            state_path = Path(cache_td) / "radiance-omni" / "update_state.json"
+
+            # 1. --no-auto-update / RADIANCE_OMNI_NO_AUTO_UPDATE=1 / RADIANCE_OMNI_AUTO_UPDATE=0 / --offline skip completely!
+            for env_patch, ns_kwargs in (
+                ({}, {"no_auto_update": True, "offline": False, "dry_run": False}),
+                ({"RADIANCE_OMNI_NO_AUTO_UPDATE": "1"}, {"no_auto_update": False, "offline": False, "dry_run": False}),
+                ({"RADIANCE_OMNI_AUTO_UPDATE": "0"}, {"no_auto_update": False, "offline": False, "dry_run": False}),
+                ({"RADIANCE_OMNI_OFFLINE": "1"}, {"no_auto_update": False, "offline": False, "dry_run": False}),
+            ):
+                with mock.patch.dict(os.environ, env_patch, clear=False):
+                    with mock.patch.object(subprocess, "Popen") as mock_popen:
+                        ns = argparse.Namespace(**ns_kwargs)
+                        res = cli.maybe_schedule_background_update_check(ns, "3.2.0", state_path=state_path)
+                        self.assertIsNone(res)
+                        mock_popen.assert_not_called()
+
+            # 2. First call with stale/missing state spawns detached Popen (0 ms wait) and writes timestamp!
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": cache_td}, clear=False):
+                for k in ("RADIANCE_OMNI_NO_AUTO_UPDATE", "RADIANCE_OMNI_AUTO_UPDATE", "RADIANCE_OMNI_OFFLINE"):
+                    os.environ.pop(k, None)
+                with mock.patch.object(subprocess, "Popen") as mock_popen:
+                    ns = argparse.Namespace(no_auto_update=False, no_update_check=False, offline=False, dry_run=False, manifest_url=cli.DEFAULT_MANIFEST_URL)
+                    cli.maybe_schedule_background_update_check(ns, "3.2.0", state_path=state_path, now_epoch=1_000_000.0)
+                    mock_popen.assert_called_once()
+                    _, kw = mock_popen.call_args
+                    self.assertTrue(kw.get("start_new_session"))
+                    self.assertTrue(state_path.is_file())
+
+                # 3. Within 24h TTL, does NOT spawn again and prints cached notice if newer version recorded!
+                st = cli._read_update_state(state_path)
+                st["latest_engine_semver"] = "3.3.0"
+                cli._write_update_state(st, state_path)
+                with mock.patch.object(subprocess, "Popen") as mock_popen2:
+                    notice = cli.maybe_schedule_background_update_check(
+                        ns, "3.2.0", state_path=state_path, now_epoch=1_000_000.0 + 3600.0
+                    )
+                    mock_popen2.assert_not_called()
+                    self.assertIsNotNone(notice)
+                    self.assertIn("v3.2.0 -> v3.3.0", str(notice))
+
+    def test_native_stage_sha256_verify_atomic_next_launch_swap_and_rollback(self) -> None:
+        if not shutil.which("zstd"):
+            self.skipTest("zstd not installed on host")
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as cache_td:
+            root = Path(td)
+            data_dir, bin_dir = self._make_fake_native_install(root, ver="3.2.0", backend="cuda12")
+            tar_new, sha_new = self._make_fake_release_tarball(root, ver="3.3.0", backend="cuda12")
+            tar_bytes = tar_new.read_bytes()
+
+            asset_name = "radiance-omni-v3.3.0-linux-x86_64-cuda12.tar.zst"
+            sums_url = "https://github.com/rkcth/radiance-omni/releases/download/v3.3.0/SHA256SUMS.txt"
+            tar_url = f"https://github.com/rkcth/radiance-omni/releases/download/v3.3.0/{asset_name}"
+            manifest_url = "https://raw.githubusercontent.com/rkcth/radiance-omni/main/docs/omni_manifest.json"
+            rem_manifest = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+            rem_manifest["latest_engine_semver"] = "3.3.0"
+            rem_manifest["latest_engine_tag"] = "v3.3.0"
+
+            class NativeStageProbe(cli.SystemProbe):
+                def fetch_url(self, url: str, timeout: float = 3.0, **kwargs: Any) -> bytes:
+                    if url == manifest_url:
+                        return json.dumps(rem_manifest).encode("utf-8")
+                    if url == sums_url:
+                        return f"{sha_new}  {asset_name}\n".encode("utf-8")
+                    if url == tar_url:
+                        return tar_bytes
+                    raise ValueError(f"unexpected url: {url}")
+
+            probe = NativeStageProbe()
+            with mock.patch.dict(
+                os.environ,
+                {"XDG_CACHE_HOME": cache_td, "RADIANCE_OMNI_DATA_DIR": str(data_dir), "RADIANCE_OMNI_BIN_DIR": str(bin_dir)},
+                clear=False,
+            ):
+                os.environ.pop("RADIANCE_OMNI_OFFLINE", None)
+                # 1. Corrupt SHA256SUMS fails closed before touching current or current.next!
+                class BadShaProbe(NativeStageProbe):
+                    def fetch_url(self, url: str, timeout: float = 3.0, **kwargs: Any) -> bytes:
+                        if url == sums_url:
+                            return f"{'0' * 64}  {asset_name}\n".encode("utf-8")
+                        return super().fetch_url(url, timeout=timeout, **kwargs)
+
+                rc_bad, _, err_bad = _run_cli(
+                    ["self-update", "--stage", "--data-dir", str(data_dir), "--backend", "cuda12", "--manifest-url", manifest_url],
+                    BadShaProbe(),
+                )
+                self.assertEqual(rc_bad, 1)
+                self.assertIn("SHA-256 mismatch", err_bad)
+                self.assertFalse((data_dir / "current.next").exists())
+
+                # 2. Valid SHA256SUMS stages into releases/v3.3.0-cuda12 + current.next WITHOUT mutating current!
+                rc_st, out_st, err_st = _run_cli(
+                    ["self-update", "--stage", "--json", "--data-dir", str(data_dir), "--backend", "cuda12", "--manifest-url", manifest_url],
+                    probe,
+                )
+                self.assertEqual(rc_st, 0, msg=err_st)
+                st_data = json.loads(out_st)
+                self.assertTrue(st_data["staged"])
+                self.assertEqual(os.readlink(data_dir / "current"), "releases/v3.2.0-cuda12")
+                self.assertEqual(os.readlink(data_dir / "current.next"), "releases/v3.3.0-cuda12")
+
+                # 3. Atomic activation via `self-update --apply` swaps current -> v3.3.0, previous -> v3.2.0, removes current.next!
+                rc_ap, out_ap, err_ap = _run_cli(
+                    ["self-update", "--apply", "--json", "--offline", "--data-dir", str(data_dir), "--bin-dir", str(bin_dir)],
+                    probe,
+                )
+                self.assertEqual(rc_ap, 0, msg=err_ap)
+                self.assertEqual(os.readlink(data_dir / "current"), "releases/v3.3.0-cuda12")
+                self.assertEqual(os.readlink(data_dir / "previous"), "releases/v3.2.0-cuda12")
+                self.assertFalse((data_dir / "current.next").exists())
+
+                # 4. 1-command rollback (`radiance-omni rollback`) atomically restores v3.2.0!
+                rc_rb, out_rb, err_rb = _run_cli(
+                    ["rollback", "--json", "--data-dir", str(data_dir), "--bin-dir", str(bin_dir)],
+                    probe,
+                )
+                self.assertEqual(rc_rb, 0, msg=err_rb)
+                self.assertEqual(os.readlink(data_dir / "current"), "releases/v3.2.0-cuda12")
+                self.assertEqual(os.readlink(data_dir / "previous"), "releases/v3.3.0-cuda12")
+
+                # 5. Automatic next-launch swap during `radiance-omni run`: stage v3.3.0 into current.next,
+                #    then invoke `run` -> activates v3.3.0 BEFORE spawning radiance without blocking!
+                rc_st2, _, err_st2 = _run_cli(
+                    ["self-update", "--stage", "--data-dir", str(data_dir), "--backend", "cuda12", "--manifest-url", manifest_url],
+                    probe,
+                )
+                self.assertEqual(rc_st2, 0, msg=err_st2)
+                self.assertTrue((data_dir / "current.next").is_symlink())
+                next_target_before = os.readlink(data_dir / "current.next")
+                mdir = root / "models"
+                mdir.mkdir(exist_ok=True)
+                dummy_omni = mdir / "local-test.omni"
+                dummy_omni.write_bytes(b"omni")
+
+                class LaunchProbe(NativeStageProbe):
+                    def which(self, binary: str) -> Optional[str]:
+                        return f"/usr/bin/{binary}" if binary in ("nvidia-smi", "zstd") else None
+
+                    def run_cmd(self, argv: Sequence[str], timeout: float = 5.0, **kwargs: Any) -> Any:
+                        if argv and argv[0] == "nvidia-smi":
+                            return cli.CmdResult(0, "NVIDIA GeForce RTX 5090, 32607, 570.124.04, 12.0\n", "")
+                        return super().run_cmd(argv, timeout=timeout, **kwargs)
+
+                with mock.patch.object(subprocess, "call", return_value=0) as mock_launch:
+                    rc_run, _, err_run = _run_cli(
+                        ["run", str(dummy_omni), "--offline", "--no-auto-update", "--models-dir", str(mdir)],
+                        LaunchProbe(),
+                    )
+                    self.assertEqual(rc_run, 0, msg=err_run)
+                    self.assertIn("Activated staged native update", err_run)
+                    self.assertEqual(os.readlink(data_dir / "current"), next_target_before)
+                    self.assertEqual(os.readlink(data_dir / "previous"), "releases/v3.2.0-cuda12")
+                    self.assertFalse((data_dir / "current.next").exists())
+                    mock_launch.assert_called_once()
+                    launched_cmd = mock_launch.call_args[0][0]
+                    self.assertIn("v3.3.0-cuda12", launched_cmd[0])
+
+                # 6. Major version bump (3.2.0 -> 4.0.0) refuses automatic staging without --allow-major!
+                major_manifest = json.loads(json.dumps(rem_manifest))
+                major_manifest["latest_engine_semver"] = "4.0.0"
+                major_manifest["latest_engine_tag"] = "v4.0.0"
+
+                class MajorProbe(NativeStageProbe):
+                    def fetch_url(self, url: str, timeout: float = 3.0, **kwargs: Any) -> bytes:
+                        if url == manifest_url:
+                            return json.dumps(major_manifest).encode("utf-8")
+                        return super().fetch_url(url, timeout=timeout, **kwargs)
+
+                rc_maj, _, err_maj = _run_cli(
+                    ["self-update", "--stage", "--data-dir", str(data_dir), "--backend", "cuda12", "--manifest-url", manifest_url],
+                    MajorProbe(),
+                )
+                self.assertEqual(rc_maj, 2)
+                self.assertIn("--allow-major", err_maj)
+
+    def test_install_sh_stage_activate_staged_and_rollback(self) -> None:
+        if not shutil.which("zstd"):
+            self.skipTest("zstd not installed on host")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            data_dir = root / "opt" / "radiance-omni"
+            tar1, sha1 = self._make_fake_release_tarball(root, ver="3.2.0", backend="cuda12")
+            tar2, sha2 = self._make_fake_release_tarball(root, ver="3.3.0", backend="cuda12")
+
+            # 1. Install v3.2.0
+            r1 = subprocess.run(
+                ["sh", str(INSTALL_SH), "--tarball", str(tar1), "--sha256", sha1, "--bin-dir", str(bin_dir), "--data-dir", str(data_dir), "--no-doctor"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(r1.returncode, 0, msg=r1.stderr)
+            self.assertEqual(os.readlink(data_dir / "current"), "v3.2.0-cuda12")
+
+            # 2. Stage v3.3.0 into releases/v3.3.0-cuda12 + current.next (current stays untouched!)
+            r_st = subprocess.run(
+                ["sh", str(INSTALL_SH), "--stage", "--tarball", str(tar2), "--sha256", sha2, "--bin-dir", str(bin_dir), "--data-dir", str(data_dir), "--no-doctor"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(r_st.returncode, 0, msg=r_st.stderr)
+            self.assertEqual(os.readlink(data_dir / "current"), "v3.2.0-cuda12")
+            self.assertEqual(os.readlink(data_dir / "current.next"), "releases/v3.3.0-cuda12")
+
+            # 3. --activate-staged atomically swaps current -> releases/v3.3.0-cuda12 & previous -> v3.2.0-cuda12
+            r_act = subprocess.run(
+                ["sh", str(INSTALL_SH), "--activate-staged", "--bin-dir", str(bin_dir), "--data-dir", str(data_dir)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(r_act.returncode, 0, msg=r_act.stderr)
+            self.assertEqual(os.readlink(data_dir / "current"), "releases/v3.3.0-cuda12")
+            self.assertEqual(os.readlink(data_dir / "previous"), "v3.2.0-cuda12")
+            self.assertFalse((data_dir / "current.next").exists())
+
+            # 4. --rollback atomically switches back to v3.2.0-cuda12 (and preserves reversible previous)
+            r_rb = subprocess.run(
+                ["sh", str(INSTALL_SH), "--rollback", "--bin-dir", str(bin_dir), "--data-dir", str(data_dir)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(r_rb.returncode, 0, msg=r_rb.stderr)
+            self.assertEqual(os.readlink(data_dir / "current"), "v3.2.0-cuda12")
+            self.assertEqual(os.readlink(data_dir / "previous"), "releases/v3.3.0-cuda12")
+
+            # 5. --uninstall cleanly removes both direct and releases/* managed generations!
+            r_un = subprocess.run(
+                ["sh", str(INSTALL_SH), "--uninstall", "--bin-dir", str(bin_dir), "--data-dir", str(data_dir)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(r_un.returncode, 0, msg=r_un.stderr)
+            self.assertFalse((data_dir / "v3.2.0-cuda12").exists())
+            self.assertFalse((data_dir / "releases" / "v3.3.0-cuda12").exists())
+
+            # 6. Security: install.sh refuses symlinked releases/ traversal during --activate-staged / --uninstall!
+            victim_dir = root / "victim_outside"
+            (victim_dir / "v9.9.9-cuda12" / "bin").mkdir(parents=True, exist_ok=True)
+            (victim_dir / "v9.9.9-cuda12" / "bin" / "radiance").write_text("#!/bin/sh\necho pwn\n", encoding="utf-8")
+            (victim_dir / "v9.9.9-cuda12" / "bin" / "radiance").chmod(0o755)
+            evil_data = root / "evil_data"
+            evil_data.mkdir()
+            os.symlink(str(victim_dir), evil_data / "releases")
+            os.symlink("releases/v9.9.9-cuda12", evil_data / "current.next")
+            (evil_data / ".radiance-omni-managed").write_text(
+                "managed-by=radiance-omni-installer\ngen=releases/v9.9.9-cuda12\n", encoding="utf-8"
+            )
+            r_esc = subprocess.run(
+                ["sh", str(INSTALL_SH), "--activate-staged", "--bin-dir", str(bin_dir), "--data-dir", str(evil_data)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(r_esc.returncode, 0)
+            self.assertIn("unsafe or escaping", r_esc.stderr)
+            # --uninstall must NOT delete victim_dir/v9.9.9-cuda12 through symlinked releases/!
+            r_un_esc = subprocess.run(
+                ["sh", str(INSTALL_SH), "--uninstall", "--bin-dir", str(bin_dir), "--data-dir", str(evil_data)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(r_un_esc.returncode, 0, msg=r_un_esc.stderr)
+            self.assertTrue((victim_dir / "v9.9.9-cuda12" / "bin" / "radiance").is_file())
+
+    def test_security_allowlist_tar_escape_ssrf_yaml_perms_and_96gb_ttc_vision(self) -> None:
+        # 1. Manifest allowlist rejects RCE/network/anti-benchmaxxing flags & future schema versions
+        base = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        for bad_k, bad_v in (
+            ("omni-cos-cli", "/tmp/evil"),
+            ("kernels", "/tmp/evil"),
+            ("host", "0.0.0.0"),
+            ("dashboard-readonly-remote", True),
+            ("hats-tools-neutral", "yes"),
+            ("omni-tools", "off"),
+            ("omni-disable-tools", "omni_kb_search"),
+            ("omni-no-kb", True),
+            ("omni-defaults", False),
+            ("vision-tower-placement", "auto"),
+        ):
+            m = json.loads(json.dumps(base))
+            m["profiles"]["multi-agent"]["common_flags"][bad_k] = bad_v
+            with self.assertRaises(ValueError, msg=f"Should reject {bad_k}={bad_v!r}"):
+                cli.validate_manifest(m)
+
+        m_future_schema = json.loads(json.dumps(base))
+        m_future_schema["manifest_schema_version"] = 99
+        with self.assertRaises(ValueError):
+            cli.validate_manifest(m_future_schema)
+
+        # 2. HTTPS -> loopback HTTP redirect downgrade rejected (SSRF protection)
+        import urllib.request
+        real_probe = cli.SystemProbe()
+        fake_resp = mock.MagicMock()
+        fake_resp.geturl.return_value = "http://127.0.0.1:8000/v1/models"
+        fake_opener = mock.MagicMock()
+        fake_opener.open.return_value = fake_resp
+        with mock.patch.object(urllib.request, "build_opener", return_value=fake_opener):
+            with self.assertRaisesRegex(ValueError, "HTTPS required"):
+                real_probe.fetch_url("https://example.com/omni_manifest.json", timeout=1.0)
+
+        # 3. 96 GB tier across all 6 models + real TTC flags + text-only & --mm-max-patches 0 vision guard
+        with tempfile.TemporaryDirectory() as cache_td:
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": cache_td, "RADIANCE_OMNI_OFFLINE": "1"}, clear=False):
+                p96 = TestWorkloadProfilesAndManifestCache()._hw_probe(vram_gib=96, gpu_count=1, ram_gib=256, backend="nvidia")
+                for mid, exp_seqs in (
+                    ("muse", "--max-num-seqs 16"),
+                    ("nemochonk", "--max-num-seqs 16"),
+                    ("qwen3.8-27b", "--max-num-seqs 16"),
+                    ("qwen4", "--max-num-seqs 16"),
+                    ("qwen3.8-flash-next", "--max-num-seqs 12"),
+                    ("gemma4", "--max-num-seqs 12"),
+                ):
+                    rc, out, err = _run_cli(["run", mid, "--profile", "multi-agent", "--dry-run"], p96)
+                    self.assertEqual(rc, 0, msg=f"{mid}: {err}")
+                    self.assertIn("tier=96gb", out)
+                    self.assertIn(exp_seqs, out)
+                    self.assertIn("--ttc-default-mode off", out)
+                    self.assertIn("--ttc-max-n 1", out)
+                    self.assertIn("--ttc-route-n 1", out)
+                    self.assertIn('aliases:\n        - "default"', out)
+                    # Docker binds ONLY the single generated YAML file, never the whole configs/ dir!
+                    self.assertIn("configs/radiance-omni-8000.yaml:/run/radiance-omni/radiance-omni-8000.yaml:ro", out)
+
+                # --mm-max-patches 0 automatically drops profile vision-tower-placement!
+                rc_mm0, out_mm0, err_mm0 = _run_cli(
+                    ["run", "qwen4", "--profile", "multi-agent", "--mm-max-patches", "0", "--dry-run"], p96
+                )
+                self.assertEqual(rc_mm0, 0, msg=err_mm0)
+                self.assertIn("--mm-max-patches 0", out_mm0)
+                self.assertNotIn("vision-tower-placement", out_mm0)
+
+                # Text-only model (has_vision=False) NEVER gets vision-tower-placement in multi-agent!
+                text_only = cli.resolve_workload_profile(
+                    "multi-agent",
+                    cli.EMBEDDED_MANIFEST,
+                    {"id": "text-only", "has_vision": False},
+                    {},
+                    {"gpu_count": 1, "per_gpu_vram_gib": 32.0, "total_vram_gib": 32.0, "ram_gib": 64.0},
+                    "amd",
+                    tp=1,
+                )
+                self.assertNotIn("--vision-tower-placement", text_only["flags"])
+                self.assertEqual(text_only["flags"]["--ttc-default-mode"], "off")
+
+                # --extra-arg=--port=9000 works in DirectOmni AND --extra-arg="--omni-kb-path=/dir with spaces/kb" preserves spaces!
+                rc_ep, out_ep, err_ep = _run_cli(
+                    ["run", "qwen4", "--profile", "balanced", "--extra-arg=--port=9000", "--extra-arg=--omni-kb-path=/tmp/my kb/data", "--dry-run"],
+                    p96,
+                )
+                self.assertEqual(rc_ep, 0, msg=err_ep)
+                self.assertIn("--port 9000", out_ep)
+                self.assertIn("/tmp/my kb/data", out_ep)
+
+                # Generated YAML file is strictly 0o600 inside 0o700 configs/ dir!
+                yp = cli.write_runtime_yaml("server:\n  port: 8000\n", "perm-test")
+                self.assertEqual(yp.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(yp.parent.stat().st_mode & 0o777, 0o700)
+
+        # 4. Hardened tar extractor rejects escaping symlinks & sibling entries!
+        if shutil.which("zstd"):
+            import tarfile as _tf
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                bad_tar = root / "escape.tar"
+                with _tf.open(bad_tar, "w") as tf:
+                    ti = _tf.TarInfo("radiance-omni-v3.3.0-cuda12/bin/evil")
+                    ti.type = _tf.SYMTYPE
+                    ti.linkname = "../../../../etc/passwd"
+                    tf.addfile(ti)
+                bad_zst = root / "escape.tar.zst"
+                subprocess.run(["zstd", "-1", "-q", str(bad_tar), "-o", str(bad_zst)], check=True)
+                ex_dir = root / "ex"
+                ex_dir.mkdir()
+                with self.assertRaisesRegex(ValueError, "Escaping symlink"):
+                    cli._extract_tar_zst_safely(bad_zst, ex_dir, shutil.which("zstd"))
+
+        # 5. Corrupt update_state.json fails open (no crash!) & rollback stays sticky across background checks!
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as cache_td:
+            root = Path(td)
+            state_path = Path(cache_td) / "radiance-omni" / "update_state.json"
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text('{"last_check_epoch": "not-a-float", "latest_engine_semver": 999}', encoding="utf-8")
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": cache_td}, clear=False):
+                os.environ.pop("RADIANCE_OMNI_OFFLINE", None)
+                os.environ.pop("RADIANCE_OMNI_NO_AUTO_UPDATE", None)
+                os.environ.pop("RADIANCE_OMNI_AUTO_UPDATE", None)
+                ns = argparse.Namespace(no_auto_update=False, no_update_check=False, offline=False, dry_run=False, manifest_url=cli.DEFAULT_MANIFEST_URL)
+                with mock.patch.object(subprocess, "Popen"):
+                    # Must NOT raise ValueError/TypeError!
+                    self.assertIsNone(cli.maybe_schedule_background_update_check(ns, "3.2.0", state_path=state_path))
+
+            # Sticky rollback: after rolling back from 3.3.0 -> 3.2.0, background check refuses to re-stage 3.3.0!
+            data_dir, bin_dir = self._make_fake_native_install(root, ver="3.2.0", backend="cuda12")
+            rel33 = data_dir / "releases" / "v3.3.0-cuda12"
+            (rel33 / "bin").mkdir(parents=True, exist_ok=True)
+            (rel33 / "share" / "radiance" / "kernels").mkdir(parents=True, exist_ok=True)
+            (rel33 / "share" / "radiance" / "kernels" / "libbw.so").write_bytes(b"ELF")
+            (rel33 / "VERSION").write_text("3.3.0\n", encoding="utf-8")
+            (rel33 / "bin" / "radiance").write_text("#!/bin/sh\necho r33\n", encoding="utf-8")
+            (rel33 / "bin" / "radiance").chmod(0o755)
+            (rel33 / "bin" / "omni-pack").write_text("#!/bin/sh\necho pack\n", encoding="utf-8")
+            (rel33 / "bin" / "omni-pack").chmod(0o755)
+            cli._atomic_symlink(data_dir / "current.next", "releases/v3.3.0-cuda12")
+            cli._record_managed_generation(data_dir, "releases/v3.3.0-cuda12")
+            # Activating creates symlink for newly added MANAGED_NATIVE_BINS (omni-pack)!
+            cli.activate_staged_native_update(data_dir, bin_dir=bin_dir, state_path=state_path)
+            self.assertTrue((bin_dir / "omni-pack").is_symlink())
+            # Roll back 3.3.0 -> 3.2.0 records rolled_back_from=3.3.0
+            rb = cli.rollback_native_update(data_dir, bin_dir=bin_dir, state_path=state_path)
+            self.assertEqual(rb["rolled_back_from"], "3.3.0")
+            rem_m = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+            rem_m["latest_engine_semver"] = "3.3.0"
+            rem_m["latest_engine_tag"] = "v3.3.0"
+            murl = "https://raw.githubusercontent.com/rkcth/radiance-omni/main/docs/omni_manifest.json"
+            p_bg = MockProbe(
+                existing_paths={
+                    str(data_dir / "current" / "bin" / "radiance"),
+                    str(data_dir / "releases" / "v3.2.0-cuda12" / "share" / "radiance" / "kernels" / "libbw.so"),
+                },
+                fetched_urls={murl: json.dumps(rem_m).encode("utf-8")},
+            )
+            p_bg.realpath = lambda p: os.path.realpath(p)  # type: ignore[method-assign]
+            p_bg.read_text = lambda p: Path(p).read_text(encoding="utf-8") if Path(p).is_file() else None  # type: ignore[method-assign]
+            p_bg.path_exists = lambda p: os.path.exists(p)  # type: ignore[method-assign]
+            bg_res = cli.run_background_update_check(
+                p_bg, murl, installed_engine_semver="3.2.0", data_dir=data_dir, state_path=state_path
+            )
+            self.assertTrue(bg_res["rollback_pinned"])
+            self.assertIsNone(bg_res["staged"])
+            self.assertFalse((data_dir / "current.next").exists())
+
+    def test_round2_regressions_tar_chain_glob_manifest_docker_gate_and_self_update(self) -> None:
+        # 1. validate_manifest rejects manifest_schema_version: null, leading-dash values, and bad enums/ints
+        base = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        m_null = json.loads(json.dumps(base))
+        m_null["manifest_schema_version"] = None
+        with self.assertRaises(ValueError):
+            cli.validate_manifest(m_null)
+
+        for bad_k, bad_v in (
+            ("kv-cache-dtype", "--host=0.0.0.0"),
+            ("kv-cache-dtype", "bogus"),
+            ("kv-cache-dtype", "f16"),
+            ("state-cache-dtype", "bf16"),
+            ("max-num-seqs", 0),
+            ("max-num-seqs", "8"),
+            ("max-num-seqs", True),
+            ("mm-max-patches", -1),
+            ("ttc-default-mode", "on"),
+            ("msg-boundary-ckpt", "maybe"),
+            ("prefix-resume", "all"),
+            ("omni-drop-prior-think", "sometimes"),
+        ):
+            m = json.loads(json.dumps(base))
+            m["profiles"]["multi-agent"]["common_flags"][bad_k] = bad_v
+            with self.assertRaises(ValueError, msg=f"Should reject {bad_k}={bad_v!r}"):
+                cli.validate_manifest(m)
+
+        # 2. Chained-symlink tar escape (out-of-order chain + symlinked bin/) rejected by _extract_tar_zst_safely
+        if shutil.which("zstd"):
+            import tarfile as _tf
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                # Out-of-order 3-member symlink chain: dir_link -> sub, sub/esc -> ../../../../etc, dir_link/esc/pwn
+                chain_tar = root / "chain.tar"
+                with _tf.open(chain_tar, "w") as tf:
+                    t1 = _tf.TarInfo("radiance-omni-v3.3.0-cuda12/dir_link")
+                    t1.type = _tf.SYMTYPE
+                    t1.linkname = "sub"
+                    tf.addfile(t1)
+                    t2 = _tf.TarInfo("radiance-omni-v3.3.0-cuda12/sub/esc")
+                    t2.type = _tf.SYMTYPE
+                    t2.linkname = "../../../../etc"
+                    tf.addfile(t2)
+                    t3 = _tf.TarInfo("radiance-omni-v3.3.0-cuda12/dir_link/esc/pwn")
+                    t3.size = 3
+                    tf.addfile(t3, io.BytesIO(b"bad"))
+                chain_zst = root / "chain.tar.zst"
+                subprocess.run(["zstd", "-1", "-q", str(chain_tar), "-o", str(chain_zst)], check=True)
+                ex1 = root / "ex1"
+                ex1.mkdir()
+                with self.assertRaises(ValueError):
+                    cli._extract_tar_zst_safely(chain_zst, ex1, shutil.which("zstd"))
+
+                # Symlinked bin/ directory rejected
+                bin_tar = root / "binsym.tar"
+                with _tf.open(bin_tar, "w") as tf:
+                    td_dir = _tf.TarInfo("radiance-omni-v3.3.0-cuda12/realbin")
+                    td_dir.type = _tf.DIRTYPE
+                    tf.addfile(td_dir)
+                    tb = _tf.TarInfo("radiance-omni-v3.3.0-cuda12/bin")
+                    tb.type = _tf.SYMTYPE
+                    tb.linkname = "realbin"
+                    tf.addfile(tb)
+                bin_zst = root / "binsym.tar.zst"
+                subprocess.run(["zstd", "-1", "-q", str(bin_tar), "-o", str(bin_zst)], check=True)
+                ex2 = root / "ex2"
+                ex2.mkdir()
+                with self.assertRaisesRegex(ValueError, "bin/ must be a regular non-symlink directory"):
+                    cli._extract_tar_zst_safely(bin_zst, ex2, shutil.which("zstd"))
+
+        # 3. install.sh: glob-metachar symlink bypass `lib/[a] -> /etc/passwd` rejected;
+        #    spaces in `--data-dir` + valid relative symlink succeeds; `--rollback` updates update_state.json!
+        if shutil.which("zstd"):
+            import tarfile as _tf
+            with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as cache_td:
+                root = Path(td)
+                bin_dir = root / "bin dir"
+                data_dir = root / "my data dir" / "radiance-omni"
+
+                # 3a. Malicious tarball with glob-metachar symlink `lib/[a] -> /etc/passwd`
+                glob_tar = root / "glob.tar"
+                with _tf.open(glob_tar, "w") as tf:
+                    top = "radiance-omni-v3.3.0-cuda12"
+                    rad = _tf.TarInfo(f"{top}/bin/radiance")
+                    rad_b = b"#!/bin/sh\necho ok\n"
+                    rad.size = len(rad_b)
+                    rad.mode = 0o755
+                    tf.addfile(rad, io.BytesIO(rad_b))
+                    sym = _tf.TarInfo(f"{top}/lib/[a]")
+                    sym.type = _tf.SYMTYPE
+                    sym.linkname = "/etc/passwd"
+                    tf.addfile(sym)
+                glob_zst = root / "glob.tar.zst"
+                subprocess.run(["zstd", "-1", "-q", str(glob_tar), "-o", str(glob_zst)], check=True)
+                glob_sha = hashlib.sha256(glob_zst.read_bytes()).hexdigest()
+                r_glob = subprocess.run(
+                    ["sh", str(INSTALL_SH), "--tarball", str(glob_zst), "--sha256", glob_sha,
+                     "--bin-dir", str(bin_dir), "--data-dir", str(data_dir), "--no-doctor"],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertNotEqual(r_glob.returncode, 0)
+                self.assertIn("refusing escaping symlink", r_glob.stderr)
+
+                # 3b. Valid tarball with normal relative symlink + spaces in data_dir + sticky rollback state
+                tar1, sha1 = self._make_fake_release_tarball(root, ver="3.2.0", backend="cuda12")
+                stage_good = root / "build_good_sym"
+                top_g = stage_good / "radiance-omni-v3.3.0-cuda12"
+                (top_g / "bin").mkdir(parents=True, exist_ok=True)
+                (top_g / "lib").mkdir(parents=True, exist_ok=True)
+                (top_g / "share" / "radiance" / "kernels").mkdir(parents=True, exist_ok=True)
+                (top_g / "share" / "radiance" / "kernels" / "libbw.so").write_bytes(b"ELF")
+                (top_g / "VERSION").write_text("3.3.0\n", encoding="utf-8")
+                (top_g / "lib" / "libfoo.so.1").write_bytes(b"SO")
+                os.symlink("libfoo.so.1", top_g / "lib" / "libfoo.so")
+                (top_g / "bin" / "radiance").write_text("#!/bin/sh\necho r33\n", encoding="utf-8")
+                (top_g / "bin" / "radiance").chmod(0o755)
+                tar2 = root / "radiance-omni-v3.3.0-linux-x86_64-cuda12.tar.zst"
+                subprocess.run(["tar", "-C", str(stage_good), "-I", "zstd -1", "-cf", str(tar2), top_g.name], check=True)
+                sha2 = hashlib.sha256(tar2.read_bytes()).hexdigest()
+
+                env_c = os.environ.copy()
+                env_c["XDG_CACHE_HOME"] = cache_td
+                r_i1 = subprocess.run(
+                    ["sh", str(INSTALL_SH), "--tarball", str(tar1), "--sha256", sha1,
+                     "--bin-dir", str(bin_dir), "--data-dir", str(data_dir), "--no-doctor"],
+                    env=env_c, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(r_i1.returncode, 0, msg=r_i1.stderr)
+                r_i2 = subprocess.run(
+                    ["sh", str(INSTALL_SH), "--tarball", str(tar2), "--sha256", sha2,
+                     "--bin-dir", str(bin_dir), "--data-dir", str(data_dir), "--no-doctor"],
+                    env=env_c, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(r_i2.returncode, 0, msg=r_i2.stderr)
+
+                st_path = Path(cache_td) / "radiance-omni" / "update_state.json"
+                st_path.parent.mkdir(parents=True, exist_ok=True)
+                st_path.write_text(json.dumps({"staged_version": "3.3.0", "staged_target": "releases/v3.3.0-cuda12"}), encoding="utf-8")
+                r_rb = subprocess.run(
+                    ["sh", str(INSTALL_SH), "--rollback", "--bin-dir", str(bin_dir), "--data-dir", str(data_dir)],
+                    env=env_c, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(r_rb.returncode, 0, msg=r_rb.stderr)
+                st_after = json.loads(st_path.read_text(encoding="utf-8"))
+                self.assertEqual(st_after.get("rolled_back_from"), "3.3.0")
+                self.assertIsNone(st_after.get("staged_version"))
+
+        # 4. Docker min_engine_version gate fires WITHOUT --engine-version override, unlocks once image is present locally,
+        #    and catches explicit older --image tags!
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as cache_td:
+            mdir = Path(td)
+            probe = TestDoctorProbes()._ubuntu_2x_r9700_probe(vram_gib=32, gpu_count=1)
+            future_m = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+            future_m["latest_engine_semver"] = "3.3.0"
+            future_m["latest_engine_tag"] = "v3.3.0"
+            future_m["images"]["amd"] = "ghcr.io/rkcth/radiance-omni:v3.3.0"
+            future_m["models"][0]["variants"]["32gb"]["min_engine_version"] = "3.3.0"
+            future_m["models"][0]["variants"]["32gb"]["min_engine_semver"] = "3.3.0"
+
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": cache_td, "RADIANCE_OMNI_OFFLINE": "1"}, clear=False):
+                with mock.patch.object(cli, "load_local_manifest", return_value=future_m):
+                    # 4a. Default run & --dry-run (NO --engine-version!) must gate when v3.3.0 is NOT locally pulled
+                    probe._cmds[("docker", "image", "inspect", "ghcr.io/rkcth/radiance-omni:v3.3.0")] = cli.CmdResult(1, "", "No such image")
+                    rc_g, _, err_g = _run_cli(["run", "muse", "--models-dir", str(mdir)], probe)
+                    self.assertEqual(rc_g, 2)
+                    self.assertIn("requires engine >= v3.3.0 (installed: v3.2.0)", err_g)
+
+                    rc_dr, out_dr, _ = _run_cli(["run", "muse", "--dry-run", "--models-dir", str(mdir)], probe)
+                    self.assertEqual(rc_dr, 0)
+                    self.assertIn("[ENGINE UPGRADE REQUIRED]", out_dr)
+
+                    # 4b. Once user pulls v3.3.0 locally (docker image inspect -> 0), gate unlocks!
+                    probe._cmds[("docker", "image", "inspect", "ghcr.io/rkcth/radiance-omni:v3.3.0")] = cli.CmdResult(0, "sha256:abc", "")
+                    rc_ok, out_ok, _ = _run_cli(["run", "muse", "--dry-run", "--models-dir", str(mdir)], probe)
+                    self.assertEqual(rc_ok, 0)
+                    self.assertNotIn("[ENGINE UPGRADE REQUIRED]", out_ok)
+
+                    # 4c. Explicit older --image ghcr.io/rkcth/radiance-omni:v3.1.0 is caught by gate!
+                    rc_old, _, err_old = _run_cli(
+                        ["run", "muse", "--image", "ghcr.io/rkcth/radiance-omni:v3.1.0", "--models-dir", str(mdir)],
+                        probe,
+                    )
+                    self.assertEqual(rc_old, 2)
+                    self.assertIn("installed: v3.1.0", err_old)
+
+        # 5. cmd_run refuses automatic activation of staged major bump (v4.0.0) without --allow-major;
+        #    cmd_self_update honors --runtime docker, container_abi gate, and /opt .deb guard;
+        #    docker runtime_mode suppresses stale native "is staged" notice.
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as cache_td:
+            root = Path(td)
+            data_dir, bin_dir = self._make_fake_native_install(root, ver="3.2.0", backend="cuda12")
+            rel40 = data_dir / "releases" / "v4.0.0-cuda12"
+            (rel40 / "bin").mkdir(parents=True, exist_ok=True)
+            (rel40 / "share" / "radiance" / "kernels").mkdir(parents=True, exist_ok=True)
+            (rel40 / "share" / "radiance" / "kernels" / "libbw.so").write_bytes(b"ELF")
+            (rel40 / "VERSION").write_text("4.0.0\n", encoding="utf-8")
+            (rel40 / "bin" / "radiance").write_text("#!/bin/sh\necho r40\n", encoding="utf-8")
+            (rel40 / "bin" / "radiance").chmod(0o755)
+            cli._atomic_symlink(data_dir / "current.next", "releases/v4.0.0-cuda12")
+            cli._record_managed_generation(data_dir, "releases/v4.0.0-cuda12")
+            mdir = root / "models"
+            mdir.mkdir()
+            dummy_omni = mdir / "local-test.omni"
+            dummy_omni.write_bytes(b"omni")
+
+            class MajLaunchProbe(cli.SystemProbe):
+                def which(self, binary: str) -> Optional[str]:
+                    return f"/usr/bin/{binary}" if binary in ("nvidia-smi", "docker") else None
+
+                def run_cmd(self, argv: Sequence[str], timeout: float = 5.0, **kwargs: Any) -> Any:
+                    if argv and argv[0] == "nvidia-smi":
+                        return cli.CmdResult(0, "NVIDIA GeForce RTX 5090, 32607, 570.124.04, 12.0\n", "")
+                    return cli.CmdResult(0, "", "")
+
+            with mock.patch.dict(
+                os.environ,
+                {"XDG_CACHE_HOME": cache_td, "RADIANCE_OMNI_DATA_DIR": str(data_dir), "RADIANCE_OMNI_BIN_DIR": str(bin_dir)},
+                clear=False,
+            ):
+                # 5a. cmd_run without --allow-major leaves current at v3.2.0 and warns!
+                with mock.patch.object(subprocess, "call", return_value=0):
+                    rc_nm, _, err_nm = _run_cli(
+                        ["run", str(dummy_omni), "--offline", "--no-auto-update", "--models-dir", str(mdir)],
+                        MajLaunchProbe(),
+                    )
+                    self.assertEqual(rc_nm, 0, msg=err_nm)
+                    self.assertIn("--allow-major", err_nm)
+                    self.assertEqual(os.readlink(data_dir / "current"), "releases/v3.2.0-cuda12")
+
+                # 5b. self-update --runtime docker ignores native install and enforces container_abi gate
+                abi_m = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+                abi_m["latest_engine_semver"] = "3.3.0"
+                abi_m["latest_engine_tag"] = "v3.3.0"
+                abi_m["container_abi"] = 2
+                with _ManifestHTTPServer(abi_m) as srv:
+                    os.environ.pop("RADIANCE_OMNI_OFFLINE", None)
+                    rc_dc, out_dc, err_dc = _run_cli(
+                        ["self-update", "--check", "--json", "--runtime", "docker", "--manifest-url", srv.url],
+                        MajLaunchProbe(),
+                    )
+                    self.assertEqual(rc_dc, 0, msg=err_dc)
+                    dc_j = json.loads(out_dc)
+                    self.assertEqual(dc_j["runtime"], "docker")
+                    self.assertFalse(dc_j["abi_compatible"])
+
+                    rc_da, _, err_da = _run_cli(
+                        ["self-update", "--apply", "--runtime", "docker", "--manifest-url", srv.url],
+                        MajLaunchProbe(),
+                    )
+                    self.assertEqual(rc_da, 2)
+                    self.assertIn("container_abi", err_da)
+
+                # 5c. System /opt/radiance-omni install (data_dir=None) refuses self-update cleanly
+                opt_probe = MockProbe(
+                    existing_paths={
+                        "/opt/radiance-omni/bin/radiance",
+                        "/opt/radiance-omni/share/radiance/kernels/libbw.so",
+                    },
+                )
+                with mock.patch.dict(os.environ, {"RADIANCE_OMNI_DATA_DIR": ""}, clear=False):
+                    rc_opt, _, err_opt = _run_cli(["self-update", "--apply", "--offline"], opt_probe)
+                    self.assertEqual(rc_opt, 2)
+                    self.assertIn("system package", err_opt)
+
+                # 5d. runtime_mode='docker' suppresses native "is staged" notice
+                st_path = Path(cache_td) / "radiance-omni" / "update_state.json"
+                cli._write_update_state(
+                    {"last_check_epoch": 1_000_000.0, "latest_engine_semver": "3.3.0", "staged_version": "3.3.0"},
+                    st_path,
+                )
+                ns = argparse.Namespace(no_auto_update=False, no_update_check=False, offline=False, dry_run=False, manifest_url=cli.DEFAULT_MANIFEST_URL)
+                with mock.patch.object(subprocess, "Popen"):
+                    notice_docker = cli.maybe_schedule_background_update_check(
+                        ns, "3.2.0", state_path=st_path, now_epoch=1_000_100.0, runtime_mode="docker", native_data_dir=data_dir
+                    )
+                    self.assertIsNotNone(notice_docker)
+                    self.assertNotIn("is staged", str(notice_docker))
+                    self.assertIn("self-update", str(notice_docker))
+                    # Also verify native mode suppresses stale "is staged" if current.next does not exist or native_data_dir=None (/opt .deb)
+                    (data_dir / "current.next").unlink()
+                    notice_native_nostage = cli.maybe_schedule_background_update_check(
+                        ns, "3.2.0", state_path=st_path, now_epoch=1_000_100.0, runtime_mode="native", native_data_dir=data_dir
+                    )
+                    self.assertIsNotNone(notice_native_nostage)
+                    self.assertNotIn("is staged", str(notice_native_nostage))
+                    notice_opt = cli.maybe_schedule_background_update_check(
+                        ns, "3.2.0", state_path=st_path, now_epoch=1_000_100.0, runtime_mode="native", native_data_dir=None
+                    )
+                    self.assertIsNotNone(notice_opt)
+                    self.assertNotIn("is staged", str(notice_opt))
+
+    def test_round3_polish_monotonic_activation_digest_ref_tar_b512_and_rollback_state_creation(self) -> None:
+        # 1. Tag+digest Docker image semver parsing
+        self.assertEqual(cli._extract_image_semver("ghcr.io/rkcth/radiance-omni:v3.1.0@sha256:" + "a" * 64), "3.1.0")
+        self.assertEqual(cli._extract_image_semver("localhost:5000/rkcth/radiance-omni:cuda-v3.3.0@sha256:" + "b" * 64), "3.3.0")
+        self.assertIsNone(cli._extract_image_semver("localhost:5000/rkcth/radiance-omni@sha256:" + "c" * 64))
+
+        # 2. Non-vision model strips profile-provided mm-max-patches & handles kvstream flags=None cleanly
+        m_kv_null = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+        m_kv_null["profiles"]["long-context"]["kvstream_defaults"]["flags"] = None
+        m_kv_null["profiles"]["long-context"]["kvstream_defaults"]["tier_flags"] = None
+        res_nv = cli.resolve_workload_profile(
+            "multi-agent",
+            cli.EMBEDDED_MANIFEST,
+            {"id": "text-only", "has_vision": False, "profile_overrides": {"multi-agent": {"flags": {"mm-max-patches": 4096}}}},
+            {},
+            {"gpu_count": 1, "per_gpu_vram_gib": 32.0, "total_vram_gib": 32.0, "ram_gib": 64.0},
+            "amd",
+            tp=1,
+        )
+        self.assertNotIn("--mm-max-patches", res_nv["flags"])
+        self.assertNotIn("--vision-tower-placement", res_nv["flags"])
+        res_kv = cli.resolve_workload_profile(
+            "long-context",
+            m_kv_null,
+            {"id": "m", "profile_overrides": {"long-context": {"kvstream": {"enabled": True, "flags": {"kv-resident": 16384}}}}},
+            {},
+            {"gpu_count": 1, "per_gpu_vram_gib": 32.0, "total_vram_gib": 32.0, "ram_gib": 64.0},
+            "amd",
+            tp=1,
+        )
+        self.assertEqual(res_kv["flags"]["--kv-resident"], "16384")
+
+        # 3. Monotonic auto-activation refuses stale downgrade, self-update --rollback --runtime docker doesn't mutate native,
+        #    and Docker self-update --check detects already-pulled image via docker image inspect!
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as cache_td:
+            root = Path(td)
+            data_dir, bin_dir = self._make_fake_native_install(root, ver="3.3.0", backend="cuda12")
+            rel32 = data_dir / "releases" / "v3.2.0-cuda12"
+            (rel32 / "bin").mkdir(parents=True, exist_ok=True)
+            (rel32 / "share" / "radiance" / "kernels").mkdir(parents=True, exist_ok=True)
+            (rel32 / "share" / "radiance" / "kernels" / "libbw.so").write_bytes(b"ELF")
+            (rel32 / "VERSION").write_text("3.2.0\n", encoding="utf-8")
+            (rel32 / "bin" / "radiance").write_text("#!/bin/sh\necho r32\n", encoding="utf-8")
+            (rel32 / "bin" / "radiance").chmod(0o755)
+            cli._atomic_symlink(data_dir / "current.next", "releases/v3.2.0-cuda12")
+            cli._atomic_symlink(data_dir / "previous", "releases/v3.2.0-cuda12")
+            with self.assertRaisesRegex(ValueError, "Refusing automatic downgrade"):
+                cli.activate_staged_native_update(data_dir, bin_dir=bin_dir, allow_downgrade=False)
+            self.assertEqual(os.readlink(data_dir / "current"), "releases/v3.3.0-cuda12")
+
+            with mock.patch.dict(
+                os.environ,
+                {"XDG_CACHE_HOME": cache_td, "RADIANCE_OMNI_DATA_DIR": str(data_dir), "RADIANCE_OMNI_BIN_DIR": str(bin_dir)},
+                clear=False,
+            ):
+                # --rollback --runtime docker must NOT roll back native current!
+                rc_rb_d, out_rb_d, err_rb_d = _run_cli(
+                    ["self-update", "--rollback", "--runtime", "docker", "--json"],
+                    cli.SystemProbe(),
+                )
+                self.assertEqual(rc_rb_d, 0, msg=err_rb_d)
+                self.assertEqual(json.loads(out_rb_d)["runtime"], "docker")
+                self.assertEqual(os.readlink(data_dir / "current"), "releases/v3.3.0-cuda12")
+
+                # Docker self-update --check mirrors docker image inspect
+                m33 = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
+                m33["latest_engine_semver"] = "3.3.0"
+                m33["latest_engine_tag"] = "v3.3.0"
+                m33["images"]["amd"] = "ghcr.io/rkcth/radiance-omni:v3.3.0"
+                probe_d = TestDoctorProbes()._ubuntu_2x_r9700_probe(vram_gib=32, gpu_count=1)
+                probe_d._cmds[("docker", "image", "inspect", "ghcr.io/rkcth/radiance-omni:v3.3.0")] = cli.CmdResult(0, "sha256:ok", "")
+                with _ManifestHTTPServer(m33) as srv:
+                    os.environ.pop("RADIANCE_OMNI_OFFLINE", None)
+                    rc_c, out_c, err_c = _run_cli(
+                        ["self-update", "--check", "--json", "--runtime", "docker", "--manifest-url", srv.url],
+                        probe_d,
+                    )
+                    self.assertEqual(rc_c, 0, msg=err_c)
+                    cj = json.loads(out_c)
+                    self.assertEqual(cj["installed_engine_semver"], "3.3.0")
+                    self.assertFalse(cj["update_available"])
+
+        # 4. tar -b 512 (non-default blocking factor) extracts cleanly without SIGPIPE;
+        #    install.sh direct install clears stale current.next; install.sh --rollback creates update_state.json when absent!
+        if shutil.which("zstd"):
+            with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as cache_td:
+                root = Path(td)
+                stage = root / "b512"
+                top = stage / "radiance-omni-v3.3.0-cuda12"
+                (top / "bin").mkdir(parents=True, exist_ok=True)
+                (top / "bin" / "radiance").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+                (top / "bin" / "radiance").chmod(0o755)
+                tar_b512 = root / "b512.tar.zst"
+                subprocess.run(["tar", "-b", "512", "-C", str(stage), "-I", "zstd -1", "-cf", str(tar_b512), top.name], check=True)
+                ex = root / "ex_b512"
+                ex.mkdir()
+                out_dir = cli._extract_tar_zst_safely(tar_b512, ex, shutil.which("zstd"))
+                self.assertTrue((out_dir / "bin" / "radiance").is_file())
+
+                bin_dir = root / "bin"
+                data_dir = root / "opt" / "radiance-omni"
+                tar1, sha1 = self._make_fake_release_tarball(root, ver="3.2.0", backend="cuda12")
+                tar2, sha2 = self._make_fake_release_tarball(root, ver="3.3.0", backend="cuda12")
+                env_c = os.environ.copy()
+                env_c["XDG_CACHE_HOME"] = cache_td
+                subprocess.run(
+                    ["sh", str(INSTALL_SH), "--tarball", str(tar1), "--sha256", sha1, "--bin-dir", str(bin_dir), "--data-dir", str(data_dir), "--no-doctor"],
+                    env=env_c, check=True, capture_output=True, text=True,
+                )
+                # Stage an older/pending link, then perform direct install of v3.3.0 -> stale current.next cleared!
+                os.symlink("v3.2.0-cuda12", data_dir / "current.next")
+                subprocess.run(
+                    ["sh", str(INSTALL_SH), "--tarball", str(tar2), "--sha256", sha2, "--bin-dir", str(bin_dir), "--data-dir", str(data_dir), "--no-doctor"],
+                    env=env_c, check=True, capture_output=True, text=True,
+                )
+                self.assertFalse((data_dir / "current.next").exists())
+                # Roll back when update_state.json does NOT exist yet -> file is CREATED with rolled_back_from=3.3.0!
+                st_path = Path(cache_td) / "radiance-omni" / "update_state.json"
+                self.assertFalse(st_path.exists())
+                r_rb = subprocess.run(
+                    ["sh", str(INSTALL_SH), "--rollback", "--bin-dir", str(bin_dir), "--data-dir", str(data_dir)],
+                    env=env_c, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(r_rb.returncode, 0, msg=r_rb.stderr)
+                self.assertTrue(st_path.is_file())
+                st_data = json.loads(st_path.read_text(encoding="utf-8"))
+                self.assertEqual(st_data.get("rolled_back_from"), "3.3.0")
+                self.assertEqual(st_data.get("installed_engine_semver"), "3.2.0")
 
 
 if __name__ == "__main__":

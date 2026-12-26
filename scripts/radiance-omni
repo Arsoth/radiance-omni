@@ -4,10 +4,12 @@
 OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream))
 
 Pure Python 3 standard library (zero pip dependencies). Provides:
-  - `radiance-omni doctor`  (--json, --brief)
-  - `radiance-omni list`    (--json)
-  - `radiance-omni run`     (<model>, --port, --variant, --tp, --with-tools, --dry-run, --no-pull, --models-dir)
-  - `radiance-omni update`  (--check, --quiet, --json, --refresh, --manifest-url)
+  - `radiance-omni doctor`       (--json, --brief)
+  - `radiance-omni models|list`  (--profile, --json, --offline, --refresh)
+  - `radiance-omni run`          (<model>, --profile, --port, --variant, --tp, --with-tools, --extra-arg, --dry-run)
+  - `radiance-omni update`       (--check, --apply, --quiet, --json, --refresh, --offline, --manifest-url)
+  - `radiance-omni self-update`  (--check, --stage, --apply, --rollback, --json, --offline)
+  - `radiance-omni rollback`     (1-command atomic rollback for native installs)
 """
 
 from __future__ import annotations
@@ -28,11 +30,14 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -41,12 +46,142 @@ PINNED_ENGINE_SEMVER = "3.2.0"
 PINNED_ENGINE_TAG = "v3.2.0"
 DEFAULT_ENGINE_VERSION = PINNED_ENGINE_SEMVER
 CONTAINER_ABI = 1
+DEFAULT_REPO = "rkcth/radiance-omni"
 DEFAULT_MANIFEST_URL = (
     "https://raw.githubusercontent.com/rkcth/radiance-omni/main/docs/omni_manifest.json"
 )
 DEFAULT_IMAGE_AMD = f"ghcr.io/rkcth/radiance-omni:{PINNED_ENGINE_TAG}"
 DEFAULT_IMAGE_NVIDIA = f"ghcr.io/rkcth/radiance-omni:cuda-{PINNED_ENGINE_TAG}"
 DEFAULT_IMAGE_CPU = f"ghcr.io/rkcth/radiance-omni:{PINNED_ENGINE_TAG}"
+
+MANIFEST_CACHE_TTL_SECONDS = 6 * 3600
+MANIFEST_FETCH_TIMEOUT_SECONDS = 2.0
+AUTO_UPDATE_CHECK_TTL_SECONDS = 24 * 3600
+AUTO_UPDATE_TIMEOUT_SECONDS = 2.0
+SUPPORTED_MANIFEST_SCHEMA_VERSION = 2
+MAX_NATIVE_UNPACKED_BYTES = 8 * 1024 * 1024 * 1024
+MAX_NATIVE_TAR_MEMBERS = 20000
+
+# Explicit allowlist of safe workload-tuning flags permitted inside remote/cached manifests.
+# Blocks arbitrary code-exec paths (omni-cos-cli, kernels, radiance-home), network/auth bypasses
+# (host, dashboard-readonly-remote, no-cors, allow-host), and anti-benchmaxxing flags
+# (client-tools-exclusive, hats-tools-neutral, omni-tools, omni-disable-tools, omni-no-kb, omni-defaults).
+ALLOWED_MANIFEST_PROFILE_FLAGS: Set[str] = {
+    "kv-cache-dtype",
+    "state-cache-dtype",
+    "max-num-seqs",
+    "max-model-len",
+    "max-num-batched-tokens",
+    "mm-max-patches",
+    "vision-tower-placement",
+    "msg-boundary-ckpt",
+    "prefix-resume",
+    "omni-drop-prior-think",
+    "kv-resident",
+    "kv-host-tokens",
+    "ttc-default-mode",
+    "ttc-max-n",
+    "ttc-route-n",
+    "ttc-elastic",
+    "ttc-early-cancel",
+    "draft-depth",
+    "num-speculative-tokens",
+    "prefix-cache-mib",
+}
+
+CANONICAL_WORKLOAD_PROFILES = ("balanced", "quality", "multi-agent", "long-context")
+DEFAULT_WORKLOAD_PROFILE = "balanced"
+BUILTIN_PROFILE_ALIASES: Dict[str, str] = {
+    "default": "balanced",
+    "balanced": "balanced",
+    "quality": "quality",
+    "max-quality": "quality",
+    "fidelity": "quality",
+    "multi-agent": "multi-agent",
+    "heavy-multi-agent": "multi-agent",
+    "agents": "multi-agent",
+    "long-context": "long-context",
+    "long": "long-context",
+    "longctx": "long-context",
+    "mega-context": "long-context",
+}
+HARDWARE_TIERS_ORDERED = ("16gb", "32gb", "64gb", "96gb")
+
+# Exact flags supported by DirectOmni (`radiance MODEL.omni ...`) in core/fleet/config.cpp.
+DIRECT_OMNI_FLAGS: Set[str] = {
+    "--host",
+    "--port",
+    "--tp",
+    "--max-model-len",
+    "--max-num-seqs",
+    "--gpu-memory-mib",
+    "--omni-tools",
+    "--omni-kb-path",
+    "--omni-skillpacks-dir",
+    "--omni-enable-packs",
+    "--omni-disable-packs",
+    "--omni-disable-tools",
+    "--omni-drop-prior-think",
+    "--omni-max-tool-rounds",
+    "--omni-lua-timeout-ms",
+    "--omni-lua-workers",
+    "--omni-cos-cli",
+    "--omni-no-kb",
+    "--download-dir",
+    "--revision",
+    "--model-revision",
+}
+
+YAML_SERVER_KEYS: Set[str] = {
+    "host",
+    "port",
+    "log",
+    "capabilities-cache",
+    "api-key",
+    "api-key-env",
+    "allow-host",
+    "trusted-proxy",
+    "dashboard-readonly-remote",
+    "http-threads",
+    "read-timeout",
+    "write-timeout",
+    "keep-alive-timeout",
+    "max-body-mib",
+    "retry-after",
+    "no-cors",
+    "live",
+    "radiance-home",
+    "kernels",
+    "download-dir",
+    "proceed-with-incompatible-configuration",
+    "debug-accept-reference-kernels",
+}
+YAML_MEMORY_KEYS: Set[str] = {
+    "gpu-headroom-mib",
+    "gpu-memory-mib",
+    "host-headroom-mib",
+    "host-mib",
+    "disk-tier",
+    "card-headroom-mib",
+    "pinned-numa-node",
+    "pinned-numa-policy",
+}
+YAML_NEGATED_BOOL_MAP: Dict[str, str] = {
+    "no-omni-defaults": "omni-defaults",
+    "no-defer-think-grammar": "defer-think-grammar",
+    "no-checkpoint-draft-window": "checkpoint-draft-window",
+}
+YAML_REPEATABLE_KEYS: Set[str] = {"lora", "allow-host", "trusted-proxy", "npack-ring"}
+MANAGED_NATIVE_BINS: Tuple[str, ...] = (
+    "radiance",
+    "radiance-omni",
+    "omni-cvec",
+    "omni-pack",
+    "rad-graft-dflash2",
+    "rad-info",
+    "rad-convert",
+    "cos_exec_cli",
+)
 
 OMNI_MAGIC = b"OMNI\x00\x00\x00\x01"
 OMNI_FOOTER_MAGIC = b"OMNIFTR\x01"
@@ -66,11 +201,16 @@ SAFE_IMAGE_REF_RE = re.compile(
 )
 SAFE_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 SAFE_HOST_RE = re.compile(r"^(?:\[[0-9A-Fa-f:%]+\]|[A-Za-z0-9][A-Za-z0-9._:%-]*)$")
+SAFE_FLAG_KEY_RE = re.compile(r"^[a-z][a-z0-9-]{0,63}$")
+SAFE_TIER_KEY_RE = re.compile(r"^[0-9]+gb$")
+SAFE_RELEASE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+SAFE_REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 
 # Exact embedded copy of docs/omni_manifest.json (verified identical by tests).
 EMBEDDED_MANIFEST: Dict[str, Any] = {
     "schema_version": 1,
-    "updated_at": "2026-12-25",
+    "manifest_schema_version": 2,
+    "updated_at": "2026-12-26",
     "latest_engine_semver": "3.2.0",
     "latest_engine_tag": "v3.2.0",
     "container_abi": 1,
@@ -79,6 +219,155 @@ EMBEDDED_MANIFEST: Dict[str, Any] = {
         "nvidia": "ghcr.io/rkcth/radiance-omni:cuda-v3.2.0",
         "nvidia_blackwell": "ghcr.io/rkcth/radiance-omni:blackwell-v3.2.0",
         "cpu": "ghcr.io/rkcth/radiance-omni:v3.2.0"
+    },
+    "profiles": {
+        "balanced": {
+            "label": "Balanced (Default)",
+            "description": "Targets ~2 concurrent agents per 16 GB VRAM with balanced context, throughput, and each model's empirically verified zero-drop KV cache.",
+            "aliases": [
+                "default"
+            ],
+            "agents_per_16gb_vram": 2,
+            "disable_ttc": False,
+            "tier_defaults": {
+                "16gb": {
+                    "max-num-seqs": 2
+                },
+                "32gb": {
+                    "max-num-seqs": 4
+                },
+                "64gb": {
+                    "max-num-seqs": 8
+                },
+                "96gb": {
+                    "max-num-seqs": 12
+                }
+            }
+        },
+        "quality": {
+            "label": "Peak Quality",
+            "description": "Trades smaller context/concurrency for higher-precision KV only where a measurable KLD difference exists; stays identical to balanced where compact KV has zero measurable loss.",
+            "aliases": [
+                "max-quality",
+                "fidelity"
+            ],
+            "agents_per_16gb_vram": 1,
+            "disable_ttc": False,
+            "prefer_higher_precision_variant": True,
+            "tier_defaults": {
+                "16gb": {
+                    "max-num-seqs": 1
+                },
+                "32gb": {
+                    "max-num-seqs": 2
+                },
+                "64gb": {
+                    "max-num-seqs": 2
+                },
+                "96gb": {
+                    "max-num-seqs": 4
+                }
+            }
+        },
+        "multi-agent": {
+            "label": "Multi-Agent Throughput",
+            "description": "Maximizes concurrent multi-agent throughput (>= 2 agents per 16 GB VRAM), explicitly disables throughput-hurting TTC, enables aggressive prefix/turn checkpointing + prior-think dropping, and applies parameterized vision-tower guardrails on vision-capable models.",
+            "aliases": [
+                "heavy-multi-agent",
+                "agents"
+            ],
+            "agents_per_16gb_vram": 4,
+            "disable_ttc": True,
+            "common_flags": {
+                "max-num-batched-tokens": 4096,
+                "msg-boundary-ckpt": "on",
+                "prefix-resume": "nearest",
+                "omni-drop-prior-think": "auto"
+            },
+            "tier_defaults": {
+                "16gb": {
+                    "max-num-seqs": 4
+                },
+                "32gb": {
+                    "max-num-seqs": 8
+                },
+                "64gb": {
+                    "max-num-seqs": 12
+                },
+                "96gb": {
+                    "max-num-seqs": 16
+                }
+            },
+            "vision_tier_defaults": {
+                "16gb": {
+                    "mm-max-patches": 2048,
+                    "vision-tower-placement": "ram"
+                },
+                "32gb": {
+                    "mm-max-patches": 4096,
+                    "vision-tower-placement": "ram"
+                },
+                "64gb": {
+                    "mm-max-patches": 4096,
+                    "vision-tower-placement": "vram"
+                },
+                "96gb": {
+                    "mm-max-patches": 4096,
+                    "vision-tower-placement": "vram"
+                }
+            }
+        },
+        "long-context": {
+            "label": "Long Context",
+            "description": "Maximizes per-session context window (1-2 sessions), prefers compact NIAH-verified KV, and enables host-RAM kvstream spillover hints when sufficient host RAM is available.",
+            "aliases": [
+                "long",
+                "longctx",
+                "mega-context"
+            ],
+            "agents_per_16gb_vram": 1,
+            "disable_ttc": False,
+            "tier_defaults": {
+                "16gb": {
+                    "max-num-seqs": 1,
+                    "max-model-len": 131072
+                },
+                "32gb": {
+                    "max-num-seqs": 1,
+                    "max-model-len": 262144
+                },
+                "64gb": {
+                    "max-num-seqs": 2,
+                    "max-model-len": 262144
+                },
+                "96gb": {
+                    "max-num-seqs": 2,
+                    "max-model-len": 524288
+                }
+            },
+            "kvstream_defaults": {
+                "enabled": True,
+                "min_host_ram_gib": 48,
+                "tier_flags": {
+                    "16gb": {
+                        "kv-resident": 32768,
+                        "kv-host-tokens": 147456
+                    },
+                    "32gb": {
+                        "kv-resident": 32768,
+                        "kv-host-tokens": 278528
+                    },
+                    "64gb": {
+                        "kv-resident": 65536,
+                        "kv-host-tokens": 540672
+                    },
+                    "96gb": {
+                        "kv-resident": 65536,
+                        "kv-host-tokens": 540672
+                    }
+                }
+            }
+        }
     },
     "models": [
         {
@@ -93,6 +382,7 @@ EMBEDDED_MANIFEST: Dict[str, Any] = {
             "highlights": "80.16% QualityBench avg (all-time local record); v3.2.0 adds Hessian-calibrated 16 GB SuperQuant (+29.6% c=1, 219K ctx w/ i6-4r) & 32 GB m500 (+24.8% c=1, 261.7 tok/s c=8), 4 profiles",
             "recommended_for": "Highest overall benchmark quality on 16 GB (SuperQuant) or 32 GB GPUs (KTQ m500)",
             "default_variant": "auto",
+            "has_vision": True,
             "variants": {
                 "16gb": {
                     "label": "Calibrated SuperQuant + DFlash2 (16 GB)",
@@ -117,6 +407,60 @@ EMBEDDED_MANIFEST: Dict[str, Any] = {
                     "min_ram_gb": 32,
                     "default_tp": 1,
                     "available_on_hf": True,
+                    "profile_overrides": {
+                        "quality": {
+                            "flags": {
+                                "kv-cache-dtype": "i8"
+                            },
+                            "note": "Muse 1.5 has measurable i6-4r/i6r KV KLD (~0.013); quality upgrades 16 GB KV to i8."
+                        },
+                        "multi-agent": {
+                            "flags": {
+                                "kv-cache-dtype": "i6-4r"
+                            },
+                            "backend_flags": {
+                                "nvidia": {
+                                    "kv-cache-dtype": "i6r"
+                                }
+                            },
+                            "tier_flags": {
+                                "16gb": {
+                                    "max-num-seqs": 2,
+                                    "mm-max-patches": 2048,
+                                    "vision-tower-placement": "ram"
+                                },
+                                "32gb": {
+                                    "max-num-seqs": 6,
+                                    "mm-max-patches": 4096,
+                                    "vision-tower-placement": "ram"
+                                },
+                                "64gb": {
+                                    "max-num-seqs": 12,
+                                    "mm-max-patches": 4096,
+                                    "vision-tower-placement": "vram"
+                                },
+                                "96gb": {
+                                    "max-num-seqs": 16,
+                                    "mm-max-patches": 4096,
+                                    "vision-tower-placement": "vram"
+                                }
+                            }
+                        },
+                        "long-context": {
+                            "flags": {
+                                "kv-cache-dtype": "i6-4r"
+                            },
+                            "backend_flags": {
+                                "nvidia": {
+                                    "kv-cache-dtype": "i6r"
+                                }
+                            },
+                            "kvstream": {
+                                "enabled": True,
+                                "min_host_ram_gib": 48
+                            }
+                        }
+                    },
                     "patches": []
                 },
                 "32gb": {
@@ -142,6 +486,55 @@ EMBEDDED_MANIFEST: Dict[str, Any] = {
                     "min_ram_gb": 16,
                     "default_tp": 1,
                     "available_on_hf": True,
+                    "profile_overrides": {
+                        "quality": {
+                            "flags": {
+                                "kv-cache-dtype": "bf16"
+                            },
+                            "note": "Muse 1.5 has measurable i6-4r/i6r KV KLD (~0.013); quality upgrades 32 GB+ KV to lossless bf16."
+                        },
+                        "multi-agent": {
+                            "flags": {
+                                "kv-cache-dtype": "i6-4r"
+                            },
+                            "backend_flags": {
+                                "nvidia": {
+                                    "kv-cache-dtype": "i6r"
+                                }
+                            },
+                            "tier_flags": {
+                                "32gb": {
+                                    "max-num-seqs": 6,
+                                    "mm-max-patches": 4096,
+                                    "vision-tower-placement": "ram"
+                                },
+                                "64gb": {
+                                    "max-num-seqs": 12,
+                                    "mm-max-patches": 4096,
+                                    "vision-tower-placement": "vram"
+                                },
+                                "96gb": {
+                                    "max-num-seqs": 16,
+                                    "mm-max-patches": 4096,
+                                    "vision-tower-placement": "vram"
+                                }
+                            }
+                        },
+                        "long-context": {
+                            "flags": {
+                                "kv-cache-dtype": "i6-4r"
+                            },
+                            "backend_flags": {
+                                "nvidia": {
+                                    "kv-cache-dtype": "i6r"
+                                }
+                            },
+                            "kvstream": {
+                                "enabled": True,
+                                "min_host_ram_gib": 48
+                            }
+                        }
+                    },
                     "patches": [
                         {
                             "filename": "muse-glimmer-1.5-30b-ktq-m500-tp1-v1_to_v2.omnipatch",
@@ -170,6 +563,49 @@ EMBEDDED_MANIFEST: Dict[str, Any] = {
             "highlights": "77.79% QualityBench avg (96.67% AIME, 93.72% IFEval, 79.43% LCB6); v3.2.0 tlwu DFlash2 d=3 (-1.01 GiB, +29.2% KV cap, 231.9 tok/s c=1 / 674.7 tok/s c=8 TP=2; 48.8 tok/s 16 GB tiered), 4 profiles",
             "recommended_for": "Ultra-fast reasoning MoE on 2x 32 GB / 96 GB, or max intelligence on 16 GB + 64 GB RAM",
             "default_variant": "iq8r",
+            "has_vision": True,
+            "profile_overrides": {
+                "quality": {
+                    "identical_kv_to_balanced": True,
+                    "note": "NemoChonk native fp8 KV matches dsa.fp8_kv_cache=1 (18/18 RULER vs 17/18 bf16); quality keeps balanced fp8 KV."
+                },
+                "multi-agent": {
+                    "flags": {
+                        "kv-cache-dtype": "fp8"
+                    },
+                    "tier_flags": {
+                        "16gb": {
+                            "max-num-seqs": 2,
+                            "mm-max-patches": 2048,
+                            "vision-tower-placement": "ram"
+                        },
+                        "32gb": {
+                            "max-num-seqs": 4,
+                            "mm-max-patches": 4096,
+                            "vision-tower-placement": "ram"
+                        },
+                        "64gb": {
+                            "max-num-seqs": 12,
+                            "mm-max-patches": 4096,
+                            "vision-tower-placement": "vram"
+                        },
+                        "96gb": {
+                            "max-num-seqs": 16,
+                            "mm-max-patches": 4096,
+                            "vision-tower-placement": "vram"
+                        }
+                    }
+                },
+                "long-context": {
+                    "flags": {
+                        "kv-cache-dtype": "fp8"
+                    },
+                    "kvstream": {
+                        "enabled": True,
+                        "min_host_ram_gib": 64
+                    }
+                }
+            },
             "variants": {
                 "iq8r": {
                     "label": "IQ8R + tlwu DFlash2 d=3 (16 GB tiered / 2x 32 GB / 96 GB)",
@@ -210,6 +646,50 @@ EMBEDDED_MANIFEST: Dict[str, Any] = {
             "highlights": "71.75% QualityBench avg (81.67% AIME, 92.24% IFEval, 64.00% LCB6), DFlash2 + Vision; v3.2.0 i6-4r/i4r KV (+90.9% 16 GB ctx, 130.1 tok/s c=1 / 311.7 tok/s c=8), 4 profiles",
             "recommended_for": "Fast dense 16 GB GPU model (EXL3 3.50 bpw) or W8A8 dense all-rounder on 32 GB",
             "default_variant": "auto",
+            "has_vision": True,
+            "profile_overrides": {
+                "quality": {
+                    "identical_kv_to_balanced": True,
+                    "note": "Qwen3.8-27B i6-4r KV has zero measurable quality loss (0.000042-0.000048 KLD, 6/6 NIAH); quality stays identical to balanced KV."
+                },
+                "multi-agent": {
+                    "tier_flags": {
+                        "16gb": {
+                            "kv-cache-dtype": "i4r",
+                            "max-num-seqs": 3,
+                            "mm-max-patches": 2048,
+                            "vision-tower-placement": "ram"
+                        },
+                        "32gb": {
+                            "kv-cache-dtype": "i6-4r",
+                            "max-num-seqs": 6,
+                            "mm-max-patches": 4096,
+                            "vision-tower-placement": "ram"
+                        },
+                        "64gb": {
+                            "kv-cache-dtype": "i6-4r",
+                            "max-num-seqs": 12,
+                            "mm-max-patches": 4096,
+                            "vision-tower-placement": "vram"
+                        },
+                        "96gb": {
+                            "kv-cache-dtype": "i6-4r",
+                            "max-num-seqs": 16,
+                            "mm-max-patches": 4096,
+                            "vision-tower-placement": "vram"
+                        }
+                    }
+                },
+                "long-context": {
+                    "flags": {
+                        "kv-cache-dtype": "i4r"
+                    },
+                    "kvstream": {
+                        "enabled": True,
+                        "min_host_ram_gib": 48
+                    }
+                }
+            },
             "variants": {
                 "16gb": {
                     "label": "EXL3 3.50 bpw QAD + DFlash2 (16 GB)",
@@ -300,6 +780,50 @@ EMBEDDED_MANIFEST: Dict[str, Any] = {
             "highlights": "68.80% Macro-5 / 75.60% Micro-5 v3.2.0 Sealed-Vault (0/1,324 truncations, native C++ omni_5 38,416-doc KB, i6-4r KV, 358.3 tok/s c=1 / 984.4 tok/s c=8 TP=2), 4 profiles",
             "recommended_for": "Fastest coding + native offline tools + vision MoE on 32 GB (or 16 GB tiered with fp8ple)",
             "default_variant": "auto",
+            "has_vision": True,
+            "profile_overrides": {
+                "quality": {
+                    "identical_kv_to_balanced": True,
+                    "note": "Qwen4 i6-4r KV has zero measurable quality loss (0.000280 KLD, 6/6 128K NIAH); quality keeps balanced KV instead of wasting VRAM."
+                },
+                "multi-agent": {
+                    "tier_flags": {
+                        "16gb": {
+                            "kv-cache-dtype": "i4r",
+                            "max-num-seqs": 4,
+                            "mm-max-patches": 2048,
+                            "vision-tower-placement": "ram"
+                        },
+                        "32gb": {
+                            "kv-cache-dtype": "i6-4r",
+                            "max-num-seqs": 8,
+                            "mm-max-patches": 4096,
+                            "vision-tower-placement": "ram"
+                        },
+                        "64gb": {
+                            "kv-cache-dtype": "i6-4r",
+                            "max-num-seqs": 16,
+                            "mm-max-patches": 4096,
+                            "vision-tower-placement": "vram"
+                        },
+                        "96gb": {
+                            "kv-cache-dtype": "i6-4r",
+                            "max-num-seqs": 16,
+                            "mm-max-patches": 4096,
+                            "vision-tower-placement": "vram"
+                        }
+                    }
+                },
+                "long-context": {
+                    "flags": {
+                        "kv-cache-dtype": "i4r"
+                    },
+                    "kvstream": {
+                        "enabled": True,
+                        "min_host_ram_gib": 48
+                    }
+                }
+            },
             "variants": {
                 "bf16ple": {
                     "label": "SuperQuant RCO4.3 BF16-PLE (32 GB, lossless RAM/disk PLE)",
@@ -390,6 +914,41 @@ EMBEDDED_MANIFEST: Dict[str, Any] = {
             "highlights": "76.49% QualityBench avg (95.00% AIME, 91.75% BFCL, 92.61% IFEval); v3.2.0 incoai DFlash2 hc_mean (+18.7% c=1, +54.8% c=4, +37.0% 64K prefill), Vision + auto i6r KV, 4 profiles",
             "recommended_for": "Massive vision + long-context MoE on 2x 32 GB / 96 GB workstations",
             "default_variant": "iqr-v4",
+            "has_vision": True,
+            "profile_overrides": {
+                "quality": {
+                    "flags": {
+                        "kv-cache-dtype": "bf16"
+                    },
+                    "note": "Qwen3.8-Flash-Next i6r has measurable KLD (~0.0129); quality upgrades KV to lossless bf16."
+                },
+                "multi-agent": {
+                    "flags": {
+                        "kv-cache-dtype": "i6r"
+                    },
+                    "tier_flags": {
+                        "64gb": {
+                            "max-num-seqs": 8,
+                            "mm-max-patches": 4096,
+                            "vision-tower-placement": "ram"
+                        },
+                        "96gb": {
+                            "max-num-seqs": 12,
+                            "mm-max-patches": 4096,
+                            "vision-tower-placement": "vram"
+                        }
+                    }
+                },
+                "long-context": {
+                    "flags": {
+                        "kv-cache-dtype": "i6r"
+                    },
+                    "kvstream": {
+                        "enabled": True,
+                        "min_host_ram_gib": 128
+                    }
+                }
+            },
             "variants": {
                 "iqr-v4": {
                     "label": "IQR-v4 + incoai DFlash2 hc_mean (2x 32 GB / 96 GB)",
@@ -430,6 +989,44 @@ EMBEDDED_MANIFEST: Dict[str, Any] = {
             "highlights": "Dense 31B W4A8 + DFlash (d=15) + Vision + lossless bf16 KV; v3.2.0 locked 2-profile HATS (auto +5.00 pp SWE-60 to 70.0%, 96.67% Hard-IF, 0 vis_empty; auto_uncensored 90% lift)",
             "recommended_for": "Dense 31B Gemma 4 with lossless bf16 KV on 32 GB / 2x 32 GB / 96 GB",
             "default_variant": "w4a8",
+            "has_vision": True,
+            "profile_overrides": {
+                "quality": {
+                    "identical_kv_to_balanced": True,
+                    "note": "Gemma-4-31B-it already uses lossless bf16 KV in balanced mode."
+                },
+                "multi-agent": {
+                    "flags": {
+                        "kv-cache-dtype": "bf16"
+                    },
+                    "tier_flags": {
+                        "32gb": {
+                            "max-num-seqs": 4,
+                            "mm-max-patches": 4096,
+                            "vision-tower-placement": "ram"
+                        },
+                        "64gb": {
+                            "max-num-seqs": 8,
+                            "mm-max-patches": 4096,
+                            "vision-tower-placement": "vram"
+                        },
+                        "96gb": {
+                            "max-num-seqs": 12,
+                            "mm-max-patches": 4096,
+                            "vision-tower-placement": "vram"
+                        }
+                    }
+                },
+                "long-context": {
+                    "flags": {
+                        "kv-cache-dtype": "bf16"
+                    },
+                    "kvstream": {
+                        "enabled": True,
+                        "min_host_ram_gib": 64
+                    }
+                }
+            },
             "variants": {
                 "w4a8": {
                     "label": "W4A8 + DFlash (32 GB / 2x 32 GB / 96 GB)",
@@ -592,27 +1189,35 @@ class SystemProbe:
         except OSError:
             return None
 
-    def fetch_url(
+    def _open_checked_url(
         self,
         url: str,
         timeout: float = 3.0,
         *,
-        max_bytes: int = 2 * 1024 * 1024,
         accept: str = "application/json",
-    ) -> bytes:
-        def _check_url_allowed(u: str) -> None:
+    ) -> Any:
+        init_scheme = urllib.parse.urlparse(url).scheme
+
+        def _check_url_allowed(u: str, *, is_redirect: bool = False) -> None:
             p = urllib.parse.urlparse(u)
+            if not p.hostname:
+                raise ValueError(f"Invalid URL missing hostname: {u!r}")
             if p.scheme == "https":
                 return
-            if p.scheme == "http" and p.hostname in ("127.0.0.1", "localhost", "::1"):
+            # Never allow an HTTPS request to downgrade/redirect to loopback HTTP (SSRF protection).
+            if (
+                not (is_redirect and init_scheme == "https")
+                and p.scheme == "http"
+                and p.hostname in ("127.0.0.1", "localhost", "::1")
+            ):
                 return
             raise ValueError(f"Unsupported or insecure URL (HTTPS required): {u!r}")
 
-        _check_url_allowed(url)
+        _check_url_allowed(url, is_redirect=False)
 
         class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
-                _check_url_allowed(newurl)
+                _check_url_allowed(newurl, is_redirect=True)
                 return super().redirect_request(req, fp, code, msg, headers, newurl)
 
         opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
@@ -623,12 +1228,58 @@ class SystemProbe:
                 "Accept": accept,
             },
         )
-        with opener.open(req, timeout=timeout) as resp:
-            _check_url_allowed(resp.geturl())
+        resp = opener.open(req, timeout=timeout)
+        try:
+            _check_url_allowed(resp.geturl(), is_redirect=(resp.geturl() != url))
+        except Exception:
+            resp.close()
+            raise
+        return resp
+
+    def fetch_url(
+        self,
+        url: str,
+        timeout: float = 3.0,
+        *,
+        max_bytes: int = 2 * 1024 * 1024,
+        accept: str = "application/json",
+    ) -> bytes:
+        with self._open_checked_url(url, timeout=timeout, accept=accept) as resp:
             data = resp.read(max_bytes + 1)
             if len(data) > max_bytes:
                 raise ValueError(f"Response from {url!r} exceeded safety limit ({max_bytes} bytes)")
             return data
+
+    def download_url_to_file(
+        self,
+        url: str,
+        dest_path: Path,
+        timeout: float = 60.0,
+        *,
+        max_bytes: int = 2 * 1024 * 1024 * 1024,
+        accept: str = "application/octet-stream",
+    ) -> str:
+        """Stream URL directly to disk in 1 MiB chunks while computing SHA-256 (zero multi-GB RAM buffering)."""
+        # If a subclass overrode fetch_url (e.g. unit-test MockProbe), honor fetch_url transparently.
+        if type(self).fetch_url is not SystemProbe.fetch_url:
+            data = _fetch_url_bounded(self, url, timeout=timeout, max_bytes=max_bytes, accept=accept)
+            dest_path.write_bytes(data)
+            return hashlib.sha256(data).hexdigest().lower()
+
+        hasher = hashlib.sha256()
+        total = 0
+        with self._open_checked_url(url, timeout=timeout, accept=accept) as resp:
+            with dest_path.open("wb") as out_f:
+                while True:
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError(f"Download from {url!r} exceeded safety limit ({max_bytes} bytes)")
+                    hasher.update(chunk)
+                    out_f.write(chunk)
+        return hasher.hexdigest().lower()
 
     def check_ghcr_tag(self, repo: str, tag: str, timeout: float = 3.0) -> str:
         """Anonymous zero-telemetry OCI manifest HEAD check against ghcr.io.
@@ -676,11 +1327,14 @@ class SystemProbe:
                     return "offline"
                 return "available" if 200 <= resp.status < 300 else "not_found"
         except urllib.error.HTTPError as exc:
-            if exc.code == 404:
-                return "not_found"
-            if exc.code in (401, 403):
-                return "auth_error"
-            return "offline"
+            try:
+                if exc.code == 404:
+                    return "not_found"
+                if exc.code in (401, 403):
+                    return "auth_error"
+                return "offline"
+            finally:
+                exc.close()
         except (
             urllib.error.URLError,
             http.client.HTTPException,
@@ -812,6 +1466,129 @@ def validate_strict_semver(val: Any, field: str) -> str:
     return val.strip()
 
 
+MANIFEST_INT_FLAGS: Set[str] = {
+    "max-num-seqs",
+    "max-model-len",
+    "max-num-batched-tokens",
+    "mm-max-patches",
+    "kv-resident",
+    "kv-host-tokens",
+    "ttc-max-n",
+    "num-speculative-tokens",
+    "prefix-cache-mib",
+}
+MANIFEST_ENUM_FLAGS: Dict[str, Set[str]] = {
+    "kv-cache-dtype": {"bf16", "fp8", "i8", "i6r", "i6-4r", "i4r"},
+    "state-cache-dtype": {"f32", "f16", "f16sr"},
+    "vision-tower-placement": {"ram", "vram"},
+    "msg-boundary-ckpt": {"on", "off"},
+    "prefix-resume": {"nearest", "exact"},
+    "omni-drop-prior-think": {"auto", "always", "never", "on", "off"},
+    "ttc-default-mode": {"off", "none", "false", "0", "auto", "math", "general", "code", "patch", "refine"},
+    "ttc-elastic": {"on", "off", "true", "false"},
+    "ttc-early-cancel": {"on", "off", "true", "false"},
+    "draft-depth": {"fixed", "adaptive"},
+}
+
+
+def _validate_flag_map(flags_obj: Any, ctx: str) -> None:
+    if not isinstance(flags_obj, dict):
+        raise ValueError(f"Manifest {ctx} must be an object")
+    for raw_k, raw_v in flags_obj.items():
+        if not isinstance(raw_k, str):
+            raise ValueError(f"Manifest {ctx} contains non-string flag key: {raw_k!r}")
+        k = raw_k[2:] if raw_k.startswith("--") else raw_k
+        if not SAFE_FLAG_KEY_RE.fullmatch(k):
+            raise ValueError(f"Manifest {ctx} contains unsafe flag key: {raw_k!r}")
+        if k not in ALLOWED_MANIFEST_PROFILE_FLAGS:
+            raise ValueError(f"Manifest {ctx} flag '{k}' is not in the allowed workload-tuning allowlist")
+        if raw_v is None:
+            continue
+        if isinstance(raw_v, bool):
+            sval = "true" if raw_v else "false"
+        elif _is_strict_int(raw_v):
+            sval = str(raw_v)
+        elif isinstance(raw_v, str):
+            if not raw_v or len(raw_v) > 256 or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_v):
+                raise ValueError(f"Manifest {ctx}.{k} has unsafe or empty value: {raw_v!r}")
+            sval = raw_v
+        else:
+            raise ValueError(f"Manifest {ctx}.{k} has invalid value type: {type(raw_v).__name__}")
+        # Never permit option-looking values starting with '-' (prevents argv option smuggling)
+        if sval.startswith("-"):
+            raise ValueError(f"Manifest {ctx}.{k} may not start with '-': {sval!r}")
+        if k in MANIFEST_INT_FLAGS:
+            if not _is_strict_int(raw_v):
+                raise ValueError(f"Manifest {ctx}.{k} must be an integer, got: {raw_v!r}")
+            min_v = 0 if k in ("mm-max-patches", "num-speculative-tokens") else 1
+            if raw_v < min_v:
+                raise ValueError(f"Manifest {ctx}.{k} must be >= {min_v}, got: {raw_v!r}")
+        elif k in MANIFEST_ENUM_FLAGS:
+            if not isinstance(raw_v, str) or sval not in MANIFEST_ENUM_FLAGS[k]:
+                raise ValueError(f"Manifest {ctx}.{k} has invalid value {raw_v!r} (expected one of {sorted(MANIFEST_ENUM_FLAGS[k])})")
+        elif k == "ttc-route-n":
+            if isinstance(raw_v, bool):
+                raise ValueError(f"Manifest {ctx}.{k} must not be boolean")
+            parts = [p.strip() for p in sval.split(",")]
+            if not parts or len(parts) > 16 or not all(p.isdigit() and 1 <= int(p) <= 16 for p in parts):
+                raise ValueError(f"Manifest {ctx}.{k} must be comma-separated ints in [1..16], got: {sval!r}")
+
+
+def _validate_kvstream_spec(kv_obj: Any, ctx: str) -> None:
+    if not isinstance(kv_obj, dict):
+        raise ValueError(f"Manifest {ctx} must be an object")
+    if "enabled" in kv_obj and not isinstance(kv_obj["enabled"], bool):
+        raise ValueError(f"Manifest {ctx}.enabled must be a boolean")
+    if "min_host_ram_gib" in kv_obj:
+        v = kv_obj["min_host_ram_gib"]
+        if not _is_strict_number(v) or float(v) < 0:
+            raise ValueError(f"Manifest {ctx}.min_host_ram_gib must be a non-negative number")
+    if "flags" in kv_obj and kv_obj["flags"] is not None:
+        _validate_flag_map(kv_obj["flags"], f"{ctx}.flags")
+    if "tier_flags" in kv_obj and kv_obj["tier_flags"] is not None:
+        tf = kv_obj["tier_flags"]
+        if not isinstance(tf, dict):
+            raise ValueError(f"Manifest {ctx}.tier_flags must be an object")
+        for tkey, tval in tf.items():
+            if not isinstance(tkey, str) or not SAFE_TIER_KEY_RE.fullmatch(tkey):
+                raise ValueError(f"Manifest {ctx}.tier_flags has invalid tier key: {tkey!r}")
+            _validate_flag_map(tval, f"{ctx}.tier_flags.{tkey}")
+
+
+def _validate_profile_overrides(ov_obj: Any, ctx: str) -> None:
+    if not isinstance(ov_obj, dict):
+        raise ValueError(f"Manifest {ctx} must be an object")
+    for pkey, pval in ov_obj.items():
+        if not isinstance(pkey, str) or not SAFE_FLAG_KEY_RE.fullmatch(pkey):
+            raise ValueError(f"Manifest {ctx} has invalid profile name: {pkey!r}")
+        if not isinstance(pval, dict):
+            raise ValueError(f"Manifest {ctx}.{pkey} must be an object")
+        if "flags" in pval and pval["flags"] is not None:
+            _validate_flag_map(pval["flags"], f"{ctx}.{pkey}.flags")
+        if "tier_flags" in pval and pval["tier_flags"] is not None:
+            tf = pval["tier_flags"]
+            if not isinstance(tf, dict):
+                raise ValueError(f"Manifest {ctx}.{pkey}.tier_flags must be an object")
+            for tkey, tval in tf.items():
+                if not isinstance(tkey, str) or not SAFE_TIER_KEY_RE.fullmatch(tkey):
+                    raise ValueError(f"Manifest {ctx}.{pkey}.tier_flags has invalid tier key: {tkey!r}")
+                _validate_flag_map(tval, f"{ctx}.{pkey}.tier_flags.{tkey}")
+        if "backend_flags" in pval and pval["backend_flags"] is not None:
+            bf = pval["backend_flags"]
+            if not isinstance(bf, dict):
+                raise ValueError(f"Manifest {ctx}.{pkey}.backend_flags must be an object")
+            for bkey, bval in bf.items():
+                if bkey not in ("amd", "nvidia", "cpu"):
+                    raise ValueError(f"Manifest {ctx}.{pkey}.backend_flags has invalid backend: {bkey!r}")
+                _validate_flag_map(bval, f"{ctx}.{pkey}.backend_flags.{bkey}")
+        if "kvstream" in pval and pval["kvstream"] is not None:
+            _validate_kvstream_spec(pval["kvstream"], f"{ctx}.{pkey}.kvstream")
+        if "identical_kv_to_balanced" in pval and not isinstance(pval["identical_kv_to_balanced"], bool):
+            raise ValueError(f"Manifest {ctx}.{pkey}.identical_kv_to_balanced must be a boolean")
+        if "note" in pval and pval["note"] is not None and not isinstance(pval["note"], str):
+            raise ValueError(f"Manifest {ctx}.{pkey}.note must be a string")
+
+
 def validate_manifest(data: Any) -> Dict[str, Any]:
     """Strictly validate omni_manifest.json schema and security invariants."""
     if not isinstance(data, dict):
@@ -819,6 +1596,10 @@ def validate_manifest(data: Any) -> Dict[str, Any]:
     sv = data.get("schema_version")
     if not _is_strict_int(sv) or sv != 1:
         raise ValueError(f"Unsupported manifest schema_version: {sv!r}")
+    if "manifest_schema_version" in data:
+        msv = data["manifest_schema_version"]
+        if not _is_strict_int(msv) or not (1 <= msv <= SUPPORTED_MANIFEST_SCHEMA_VERSION):
+            raise ValueError(f"Unsupported manifest_schema_version: {msv!r}")
     validate_strict_semver(data.get("latest_engine_semver"), "latest_engine_semver")
     if data.get("latest_engine_tag") is not None:
         validate_safe_tag(data.get("latest_engine_tag"), "latest_engine_tag")
@@ -833,6 +1614,51 @@ def validate_manifest(data: Any) -> Dict[str, Any]:
             if not isinstance(k, str) or not k.strip():
                 raise ValueError(f"Invalid image key in manifest: {k!r}")
             validate_safe_image_ref(v)
+    if "profiles" in data and data["profiles"] is not None:
+        profs = data["profiles"]
+        if not isinstance(profs, dict) or not profs:
+            raise ValueError("Manifest profiles must be a non-empty object")
+        for pkey, pdef in profs.items():
+            if not isinstance(pkey, str) or not SAFE_FLAG_KEY_RE.fullmatch(pkey):
+                raise ValueError(f"Manifest profiles has invalid key: {pkey!r}")
+            if not isinstance(pdef, dict):
+                raise ValueError(f"Manifest profiles['{pkey}'] must be an object")
+            if "aliases" in pdef and pdef["aliases"] is not None:
+                als = pdef["aliases"]
+                if not isinstance(als, list) or not all(
+                    isinstance(a, str) and SAFE_FLAG_KEY_RE.fullmatch(a) for a in als
+                ):
+                    raise ValueError(f"Manifest profiles['{pkey}'].aliases has invalid entries")
+            if "agents_per_16gb_vram" in pdef and (
+                not _is_strict_number(pdef["agents_per_16gb_vram"]) or float(pdef["agents_per_16gb_vram"]) <= 0
+            ):
+                raise ValueError(f"Manifest profiles['{pkey}'].agents_per_16gb_vram must be > 0")
+            if "disable_ttc" in pdef and not isinstance(pdef["disable_ttc"], bool):
+                raise ValueError(f"Manifest profiles['{pkey}'].disable_ttc must be boolean")
+            if "prefer_higher_precision_variant" in pdef and not isinstance(
+                pdef["prefer_higher_precision_variant"], bool
+            ):
+                raise ValueError(f"Manifest profiles['{pkey}'].prefer_higher_precision_variant must be boolean")
+            if "common_flags" in pdef and pdef["common_flags"] is not None:
+                _validate_flag_map(pdef["common_flags"], f"profiles.{pkey}.common_flags")
+            if "tier_defaults" in pdef and pdef["tier_defaults"] is not None:
+                td = pdef["tier_defaults"]
+                if not isinstance(td, dict):
+                    raise ValueError(f"Manifest profiles['{pkey}'].tier_defaults must be an object")
+                for tkey, tval in td.items():
+                    if not isinstance(tkey, str) or not SAFE_TIER_KEY_RE.fullmatch(tkey):
+                        raise ValueError(f"Manifest profiles['{pkey}'].tier_defaults invalid tier: {tkey!r}")
+                    _validate_flag_map(tval, f"profiles.{pkey}.tier_defaults.{tkey}")
+            if "vision_tier_defaults" in pdef and pdef["vision_tier_defaults"] is not None:
+                vtd = pdef["vision_tier_defaults"]
+                if not isinstance(vtd, dict):
+                    raise ValueError(f"Manifest profiles['{pkey}'].vision_tier_defaults must be an object")
+                for tkey, tval in vtd.items():
+                    if not isinstance(tkey, str) or not SAFE_TIER_KEY_RE.fullmatch(tkey):
+                        raise ValueError(f"Manifest profiles['{pkey}'].vision_tier_defaults invalid tier: {tkey!r}")
+                    _validate_flag_map(tval, f"profiles.{pkey}.vision_tier_defaults.{tkey}")
+            if "kvstream_defaults" in pdef and pdef["kvstream_defaults"] is not None:
+                _validate_kvstream_spec(pdef["kvstream_defaults"], f"profiles.{pkey}.kvstream_defaults")
     models = data.get("models")
     if not isinstance(models, list) or not models:
         raise ValueError("Manifest models must be a non-empty list")
@@ -849,6 +1675,14 @@ def validate_manifest(data: Any) -> Dict[str, Any]:
                 raise ValueError(f"Manifest model '{mid}' has invalid aliases list")
         if model.get("default_variant") is not None and not isinstance(model["default_variant"], str):
             raise ValueError(f"Manifest model '{mid}' has invalid default_variant")
+        if model.get("has_vision") is not None and not isinstance(model["has_vision"], bool):
+            raise ValueError(f"Manifest model '{mid}' has invalid has_vision")
+        if model.get("min_engine_version") is not None:
+            validate_strict_semver(model["min_engine_version"], f"{mid}.min_engine_version")
+        if model.get("min_engine_semver") is not None:
+            validate_strict_semver(model["min_engine_semver"], f"{mid}.min_engine_semver")
+        if model.get("profile_overrides") is not None:
+            _validate_profile_overrides(model["profile_overrides"], f"{mid}.profile_overrides")
         variants = model.get("variants")
         if not isinstance(variants, dict) or not variants:
             raise ValueError(f"Manifest model '{mid}' missing variants object")
@@ -873,7 +1707,18 @@ def validate_manifest(data: Any) -> Dict[str, Any]:
             if not _is_strict_int(av) or av < 1:
                 raise ValueError(f"Manifest variant '{mid}/{vkey}' has invalid artifact_version")
             validate_strict_semver(vdata.get("artifact_semver"), f"{mid}/{vkey}.artifact_semver")
-            validate_strict_semver(vdata.get("min_engine_semver"), f"{mid}/{vkey}.min_engine_semver")
+            has_min_sem = vdata.get("min_engine_semver") is not None
+            has_min_ver = vdata.get("min_engine_version") is not None
+            if not has_min_sem and not has_min_ver:
+                raise ValueError(f"Manifest variant '{mid}/{vkey}' missing min_engine_semver/min_engine_version")
+            if has_min_sem:
+                validate_strict_semver(vdata.get("min_engine_semver"), f"{mid}/{vkey}.min_engine_semver")
+            if has_min_ver:
+                validate_strict_semver(vdata.get("min_engine_version"), f"{mid}/{vkey}.min_engine_version")
+            if vdata.get("has_vision") is not None and not isinstance(vdata["has_vision"], bool):
+                raise ValueError(f"Manifest variant '{mid}/{vkey}' has invalid has_vision")
+            if vdata.get("profile_overrides") is not None:
+                _validate_profile_overrides(vdata["profile_overrides"], f"{mid}/{vkey}.profile_overrides")
             vcabi = vdata.get("container_abi")
             if not _is_strict_int(vcabi) or vcabi < 1:
                 raise ValueError(f"Manifest variant '{mid}/{vkey}' has invalid container_abi")
@@ -922,6 +1767,8 @@ def validate_manifest(data: Any) -> Dict[str, Any]:
                                 raise ValueError(f"Manifest variant '{mid}/{vkey}' patches[{pidx}] has invalid {hf}")
                     if "min_engine_semver" in pentry:
                         validate_strict_semver(pentry["min_engine_semver"], f"{mid}/{vkey}.patches[{pidx}].min_engine_semver")
+                    if "min_engine_version" in pentry:
+                        validate_strict_semver(pentry["min_engine_version"], f"{mid}/{vkey}.patches[{pidx}].min_engine_version")
     if "native_bundles" in data and data["native_bundles"] is not None:
         nb = data["native_bundles"]
         if not isinstance(nb, dict):
@@ -936,11 +1783,55 @@ def validate_manifest(data: Any) -> Dict[str, Any]:
     return data
 
 
+def manifest_cache_path() -> Path:
+    return default_cache_dir() / "manifest.json"
+
+
+def legacy_manifest_cache_path() -> Path:
+    return default_cache_dir() / "omni_manifest.json"
+
+
+def update_state_path() -> Path:
+    return default_cache_dir() / "update_state.json"
+
+
+def _env_truthy(name: str) -> bool:
+    return (os.environ.get(name) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_falsy(name: str) -> bool:
+    return (os.environ.get(name) or "").strip().lower() in ("0", "false", "no", "off")
+
+
+def is_offline_mode(args: Optional[argparse.Namespace] = None) -> bool:
+    return bool(getattr(args, "offline", False)) or _env_truthy("RADIANCE_OMNI_OFFLINE")
+
+
+def is_auto_update_disabled(args: Optional[argparse.Namespace] = None) -> bool:
+    return (
+        is_offline_mode(args)
+        or bool(getattr(args, "no_auto_update", False))
+        or bool(getattr(args, "no_update_check", False))
+        or _env_truthy("RADIANCE_OMNI_NO_AUTO_UPDATE")
+        or _env_falsy("RADIANCE_OMNI_AUTO_UPDATE")
+    )
+
+
+def _manifest_version_key(data: Dict[str, Any]) -> Tuple[Any, int, str]:
+    raw_msv = data.get("manifest_schema_version")
+    eff_msv = raw_msv if _is_strict_int(raw_msv) else int(data.get("schema_version") or 1)
+    return (
+        parse_semver(str(data.get("latest_engine_semver", "0.0.0"))),
+        int(eff_msv),
+        str(data.get("updated_at") or ""),
+    )
+
+
 def _save_manifest_cache(manifest: Dict[str, Any], cache_path: Optional[Path] = None) -> None:
-    cpath = cache_path or (default_cache_dir() / "omni_manifest.json")
+    cpath = cache_path or manifest_cache_path()
     try:
         cpath.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cpath.parent / f".omni_manifest.tmp.{os.getpid()}"
+        tmp = cpath.parent / f".manifest.tmp.{os.getpid()}"
         tmp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp, cpath)
     except OSError:
@@ -948,26 +1839,104 @@ def _save_manifest_cache(manifest: Dict[str, Any], cache_path: Optional[Path] = 
 
 
 def load_local_manifest(cache_path: Optional[Path] = None) -> Dict[str, Any]:
-    """Load validated cached omni_manifest.json if newer than or equal to EMBEDDED_MANIFEST."""
-    cpath = cache_path or (default_cache_dir() / "omni_manifest.json")
-    if cpath.is_file():
-        try:
-            raw = json.loads(cpath.read_text(encoding="utf-8"))
-            data = validate_manifest(raw)
-            if data.get("container_abi") == CONTAINER_ABI:
-                cached_key = (
-                    parse_semver(str(data.get("latest_engine_semver", "0.0.0"))),
-                    str(data.get("updated_at") or ""),
-                )
-                embedded_key = (
-                    parse_semver(str(EMBEDDED_MANIFEST["latest_engine_semver"])),
-                    str(EMBEDDED_MANIFEST.get("updated_at") or ""),
-                )
-                if cached_key >= embedded_key:
-                    return data
-        except (OSError, json.JSONDecodeError, ValueError):
-            pass
-    return EMBEDDED_MANIFEST
+    """Load the newest validated cached manifest (manifest.json or legacy omni_manifest.json) if >= EMBEDDED_MANIFEST."""
+    candidates = [cache_path] if cache_path is not None else [manifest_cache_path(), legacy_manifest_cache_path()]
+    best_data: Dict[str, Any] = EMBEDDED_MANIFEST
+    best_key = _manifest_version_key(EMBEDDED_MANIFEST)
+    for cpath in candidates:
+        if cpath is not None and cpath.is_file():
+            try:
+                raw = json.loads(cpath.read_text(encoding="utf-8"))
+                data = validate_manifest(raw)
+                if data.get("container_abi") == CONTAINER_ABI:
+                    k = _manifest_version_key(data)
+                    if k >= best_key:
+                        best_data = data
+                        best_key = k
+            except (OSError, json.JSONDecodeError, ValueError):
+                continue
+    return best_data
+
+
+def load_manifest_with_refresh(
+    probe: SystemProbe,
+    manifest_url: str = DEFAULT_MANIFEST_URL,
+    *,
+    offline: bool = False,
+    force_refresh: bool = False,
+    allow_network: bool = True,
+    timeout: float = MANIFEST_FETCH_TIMEOUT_SECONDS,
+    ttl_seconds: int = MANIFEST_CACHE_TTL_SECONDS,
+    expected_sha256: Optional[str] = None,
+    cache_path: Optional[Path] = None,
+    now_epoch: Optional[float] = None,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Load manifest with cached 6h-TTL remote refresh and strict validation + offline fallback."""
+    cpath = cache_path or manifest_cache_path()
+    now = time.time() if now_epoch is None else float(now_epoch)
+    embedded_key = _manifest_version_key(EMBEDDED_MANIFEST)
+
+    cached_data: Optional[Dict[str, Any]] = None
+    best_cached_key = embedded_key
+    cache_fresh = False
+    for cand in ([cpath] if cache_path is not None else [cpath, legacy_manifest_cache_path()]):
+        if cand.is_file():
+            try:
+                raw = json.loads(cand.read_text(encoding="utf-8"))
+                parsed = validate_manifest(raw)
+                if parsed.get("container_abi") == CONTAINER_ABI:
+                    pk = _manifest_version_key(parsed)
+                    if pk >= best_cached_key:
+                        cached_data = parsed
+                        best_cached_key = pk
+                        if cand == cpath:
+                            age = now - cand.stat().st_mtime
+                            cache_fresh = 0.0 <= age < float(ttl_seconds)
+            except (OSError, json.JSONDecodeError, ValueError):
+                continue
+
+    if offline or not allow_network:
+        if cached_data is not None:
+            return cached_data, {"source": "cache", "refreshed": False, "offline": offline, "error": None}
+        return EMBEDDED_MANIFEST, {"source": "embedded", "refreshed": False, "offline": offline, "error": None}
+
+    if not force_refresh and cache_fresh and cached_data is not None:
+        return cached_data, {"source": "cache", "refreshed": False, "offline": False, "error": None}
+
+    req_sha = (expected_sha256 or os.environ.get("RADIANCE_OMNI_MANIFEST_SHA256") or "").strip().lower()
+    if req_sha and not SHA256_HEX_RE.fullmatch(req_sha):
+        err_msg = f"Invalid manifest SHA-256 expectation: {req_sha!r}"
+        if cached_data is not None:
+            return cached_data, {"source": "cache", "refreshed": False, "offline": False, "error": err_msg}
+        return EMBEDDED_MANIFEST, {"source": "embedded", "refreshed": False, "offline": False, "error": err_msg}
+
+    fetch_err: Optional[str] = None
+    try:
+        raw_bytes = probe.fetch_url(manifest_url, timeout=timeout)
+        if req_sha:
+            actual_sha = hashlib.sha256(raw_bytes).hexdigest().lower()
+            if actual_sha != req_sha:
+                raise ValueError(f"Manifest SHA-256 mismatch (expected {req_sha}, got {actual_sha})")
+        parsed_remote = json.loads(raw_bytes.decode("utf-8"))
+        validated = validate_manifest(parsed_remote)
+        if validated.get("container_abi") == CONTAINER_ABI and _manifest_version_key(validated) >= embedded_key:
+            _save_manifest_cache(validated, cache_path=cpath)
+            return validated, {"source": "remote", "refreshed": True, "offline": False, "error": None}
+        # Remote manifest is older or different ABI — keep local/embedded without downgrading!
+        fetch_err = "remote manifest older than bundled manifest or incompatible container_abi"
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        TimeoutError,
+        OSError,
+        ValueError,
+        json.JSONDecodeError,
+    ) as exc:
+        fetch_err = str(exc)
+
+    if cached_data is not None:
+        return cached_data, {"source": "cache", "refreshed": False, "offline": False, "error": fetch_err}
+    return EMBEDDED_MANIFEST, {"source": "embedded", "refreshed": False, "offline": False, "error": fetch_err}
 
 
 def iter_manifest_variants(manifest: Dict[str, Any]) -> List[Tuple[Dict[str, Any], str, Dict[str, Any]]]:
@@ -980,13 +1949,549 @@ def iter_manifest_variants(manifest: Dict[str, Any]) -> List[Tuple[Dict[str, Any
 
 
 # ---------------------------------------------------------------------------
-# Native zero-Docker bundle discovery & execution helpers
+# Data-Driven Workload Profiles & Flag Override Resolution (OMNI-ONLY)
 # ---------------------------------------------------------------------------
 
 
-def _discover_native_engine(probe: SystemProbe) -> Optional[Dict[str, Any]]:
+def _effective_profiles_table(manifest: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    profs = manifest.get("profiles")
+    if isinstance(profs, dict) and profs:
+        return profs
+    return dict(EMBEDDED_MANIFEST["profiles"])
+
+
+def normalize_workload_profile(raw_name: Optional[str], manifest: Dict[str, Any]) -> str:
+    """Normalize a user workload profile name or alias to its canonical manifest profile key."""
+    if not raw_name or not str(raw_name).strip():
+        return DEFAULT_WORKLOAD_PROFILE
+    cleaned = str(raw_name).strip().lower()
+    profs = _effective_profiles_table(manifest)
+    if cleaned in profs:
+        return cleaned
+    for canon, pdef in profs.items():
+        aliases = [str(a).strip().lower() for a in (pdef.get("aliases") or [])]
+        if cleaned in aliases:
+            return canon
+    mapped = BUILTIN_PROFILE_ALIASES.get(cleaned)
+    if mapped and mapped in profs:
+        return mapped
+    valid_names = ", ".join(profs.keys())
+    raise ValueError(
+        f"Unknown --profile '{raw_name}'. Valid profiles: {valid_names} "
+        f"(aliases: heavy-multi-agent, agents -> multi-agent)."
+    )
+
+
+def determine_hardware_tier(hw: Dict[str, Any], tp: int = 1) -> str:
+    """Map detected effective VRAM (per_gpu_vram * min(tp, gpu_count)) to manifest tier key."""
+    gpu_count = int(hw.get("gpu_count", 0))
+    per_vram = float(hw.get("per_gpu_vram_gib", 0.0))
+    total_vram = float(hw.get("total_vram_gib", 0.0))
+    if per_vram > 0 and gpu_count > 0:
+        eff_vram = per_vram * min(max(1, int(tp)), gpu_count)
+    else:
+        eff_vram = total_vram
+    if eff_vram >= 80.0:
+        return "96gb"
+    if eff_vram >= 56.0:
+        return "64gb"
+    if eff_vram >= 28.0:
+        return "32gb"
+    return "16gb"
+
+
+def _select_tier_entry(tier_map: Dict[str, Any], tier: str, *, exact_only: bool = False) -> Dict[str, Any]:
+    """Select exact tier entry or (when exact_only=False) fall back strictly downward — never upward."""
+    if not isinstance(tier_map, dict) or not tier_map:
+        return {}
+    if tier in tier_map and isinstance(tier_map[tier], dict):
+        return dict(tier_map[tier])
+    if exact_only:
+        return {}
+    tier_gb = int(tier[:-2]) if tier.endswith("gb") and tier[:-2].isdigit() else 16
+    candidates: List[Tuple[int, Dict[str, Any]]] = []
+    for k, v in tier_map.items():
+        if isinstance(k, str) and k.endswith("gb") and k[:-2].isdigit() and isinstance(v, dict):
+            candidates.append((int(k[:-2]), v))
+    candidates.sort(key=lambda x: x[0])
+    lower = [v for gb, v in candidates if gb <= tier_gb]
+    if lower:
+        return dict(lower[-1])
+    return {}
+
+
+def _canonical_flag_name(raw_key: str) -> str:
+    k = raw_key.strip()
+    return k if k.startswith("--") else f"--{k}"
+
+
+def _stringify_flag_value(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    return str(val)
+
+
+def _model_has_vision(model_entry: Optional[Dict[str, Any]], variant_entry: Optional[Dict[str, Any]]) -> bool:
+    if isinstance(variant_entry, dict) and variant_entry.get("has_vision") is not None:
+        return bool(variant_entry["has_vision"])
+    if isinstance(model_entry, dict) and model_entry.get("has_vision") is not None:
+        return bool(model_entry["has_vision"])
+    return False
+
+
+def _kvstream_min_host_tokens(flags: Dict[str, Any]) -> Optional[int]:
+    if "--max-model-len" not in flags or flags["--max-model-len"] is None:
+        return None
+    try:
+        mml = int(str(flags["--max-model-len"]))
+    except ValueError:
+        return None
+    mbt = 16384
+    if "--max-num-batched-tokens" in flags and flags["--max-num-batched-tokens"] is not None:
+        try:
+            mbt = max(mbt, int(str(flags["--max-num-batched-tokens"])))
+        except ValueError:
+            pass
+    return mml + mbt
+
+
+def resolve_workload_profile(
+    profile_name: Optional[str],
+    manifest: Dict[str, Any],
+    model_entry: Optional[Dict[str, Any]],
+    variant_entry: Optional[Dict[str, Any]],
+    hw: Dict[str, Any],
+    backend: str,
+    tp: int = 1,
+) -> Dict[str, Any]:
+    """Resolve two-layer data-driven workload profile flags from manifest + model/variant overrides."""
+    canon = normalize_workload_profile(profile_name, manifest)
+    profs = _effective_profiles_table(manifest)
+    pdef = profs.get(canon) or {}
+    tier = determine_hardware_tier(hw, tp=tp)
+    has_vision = _model_has_vision(model_entry, variant_entry)
+
+    flags: "OrderedDict[str, str]" = OrderedDict()
+
+    # Layer 1: Top-level manifest profile definition (common_flags + disable_ttc + tier_defaults[tier])
+    for k, v in (pdef.get("common_flags") or {}).items():
+        if v is not None:
+            flags[_canonical_flag_name(k)] = _stringify_flag_value(v)
+    if bool(pdef.get("disable_ttc", False)):
+        # Explicitly suppress embedded CAST .hats TTC (core/engine_server.cpp:691-701) for multi-agent throughput
+        flags.setdefault("--ttc-default-mode", "off")
+        flags.setdefault("--ttc-max-n", "1")
+        flags.setdefault("--ttc-route-n", "1")
+    for k, v in _select_tier_entry(pdef.get("tier_defaults") or {}, tier, exact_only=False).items():
+        if v is not None:
+            flags[_canonical_flag_name(k)] = _stringify_flag_value(v)
+    # Apply parameterized vision guardrails ONLY on vision-capable models (prevents RAD_E_INVAL on text-only models)
+    if has_vision and isinstance(pdef.get("vision_tier_defaults"), dict):
+        for k, v in _select_tier_entry(pdef["vision_tier_defaults"], tier, exact_only=False).items():
+            if v is not None:
+                flags[_canonical_flag_name(k)] = _stringify_flag_value(v)
+
+    kvstream_cfg: Dict[str, Any] = {}
+    if isinstance(pdef.get("kvstream_defaults"), dict):
+        kvstream_cfg = json.loads(json.dumps(pdef["kvstream_defaults"]))
+
+    notes: List[str] = []
+    identical_kv_to_balanced = False
+
+    # Layer 2 (model-level) -> Layer 3 (variant-level) profile_overrides
+    for layer in (model_entry, variant_entry):
+        if not isinstance(layer, dict):
+            continue
+        ov_all = layer.get("profile_overrides")
+        if not isinstance(ov_all, dict):
+            continue
+        ov = ov_all.get(canon)
+        if not isinstance(ov, dict):
+            continue
+        if ov.get("identical_kv_to_balanced"):
+            identical_kv_to_balanced = True
+        if ov.get("note"):
+            notes.append(str(ov["note"]))
+        for k, v in (ov.get("flags") or {}).items():
+            if v is not None:
+                flags[_canonical_flag_name(k)] = _stringify_flag_value(v)
+        bmap = ov.get("backend_flags")
+        if isinstance(bmap, dict) and isinstance(bmap.get(backend), dict):
+            for k, v in bmap[backend].items():
+                if v is not None:
+                    flags[_canonical_flag_name(k)] = _stringify_flag_value(v)
+        # Exact tier matching on override layers prevents a 16gb override from clobbering 32gb+/96gb
+        # and prevents upward fallback to a higher-VRAM tier.
+        if isinstance(ov.get("tier_flags"), dict):
+            for k, v in _select_tier_entry(ov["tier_flags"], tier, exact_only=True).items():
+                if v is not None:
+                    flags[_canonical_flag_name(k)] = _stringify_flag_value(v)
+        if isinstance(ov.get("kvstream"), dict):
+            kv_ov = ov["kvstream"]
+            for fld in ("enabled", "min_host_ram_gib"):
+                if fld in kv_ov:
+                    kvstream_cfg[fld] = kv_ov[fld]
+            if isinstance(kv_ov.get("flags"), dict):
+                dst_flags = kvstream_cfg.get("flags")
+                if not isinstance(dst_flags, dict):
+                    dst_flags = {}
+                    kvstream_cfg["flags"] = dst_flags
+                dst_flags.update(kv_ov["flags"])
+            if isinstance(kv_ov.get("tier_flags"), dict):
+                dst_tf = kvstream_cfg.get("tier_flags")
+                if not isinstance(dst_tf, dict):
+                    dst_tf = {}
+                    kvstream_cfg["tier_flags"] = dst_tf
+                for tk, tv in kv_ov["tier_flags"].items():
+                    if isinstance(tv, dict):
+                        dst_tk = dst_tf.get(tk)
+                        if not isinstance(dst_tk, dict):
+                            dst_tk = {}
+                            dst_tf[tk] = dst_tk
+                        dst_tk.update(tv)
+
+    # Strip profile-derived vision flags if model has no vision tower
+    if not has_vision:
+        flags.pop("--vision-tower-placement", None)
+        flags.pop("--mm-max-patches", None)
+
+    # Apply host-RAM kvstream hints conservatively when enabled & detected host RAM meets threshold
+    kvstream_active = False
+    kvstream_note = ""
+    if kvstream_cfg.get("enabled"):
+        min_ram = float(kvstream_cfg.get("min_host_ram_gib", 48.0))
+        ram_gib = hw.get("ram_gib")
+        if ram_gib is None:
+            kvstream_note = f"host-RAM kvstream skipped (system RAM unknown; requires >= {min_ram:.0f} GiB)"
+            flags.pop("--kv-resident", None)
+            flags.pop("--kv-host-tokens", None)
+        elif float(ram_gib) < min_ram:
+            kvstream_note = (
+                f"host-RAM kvstream skipped ({float(ram_gib):.1f} GiB RAM < {min_ram:.0f} GiB threshold)"
+            )
+            flags.pop("--kv-resident", None)
+            flags.pop("--kv-host-tokens", None)
+        else:
+            kv_flags: Dict[str, Any] = {}
+            kv_flags.update(_select_tier_entry(kvstream_cfg.get("tier_flags") or {}, tier, exact_only=False))
+            kv_flags.update(kvstream_cfg.get("flags") or {})
+            for k, v in kv_flags.items():
+                if v is not None:
+                    flags[_canonical_flag_name(k)] = _stringify_flag_value(v)
+            if "--kv-resident" in flags or "--kv-host-tokens" in flags:
+                kvstream_active = True
+                # Enforce kvstream_host_tokens_check invariant: kv-host-tokens >= max-model-len + max(16384, mbt)
+                min_kht = _kvstream_min_host_tokens(flags)
+                if min_kht is not None and "--kv-host-tokens" in flags:
+                    try:
+                        if int(flags["--kv-host-tokens"]) < min_kht:
+                            flags["--kv-host-tokens"] = str(min_kht)
+                    except ValueError:
+                        pass
+                kvstream_note = (
+                    f"host-RAM kvstream active (kv-resident={flags.get('--kv-resident', 'auto')}, "
+                    f"kv-host-tokens={flags.get('--kv-host-tokens', 'auto')})"
+                )
+
+    return {
+        "profile": canon,
+        "label": str(pdef.get("label") or canon),
+        "description": str(pdef.get("description") or ""),
+        "hardware_tier": tier,
+        "has_vision": has_vision,
+        "agents_per_16gb_vram": pdef.get("agents_per_16gb_vram"),
+        "disable_ttc": bool(pdef.get("disable_ttc", False)),
+        "prefer_higher_precision_variant": bool(pdef.get("prefer_higher_precision_variant", False)),
+        "identical_kv_to_balanced": identical_kv_to_balanced,
+        "notes": notes,
+        "kvstream_active": kvstream_active,
+        "kvstream_note": kvstream_note,
+        "flags": flags,
+    }
+
+
+def parse_extra_args(raw_extra_args: Optional[Sequence[str]]) -> List[Tuple[str, Optional[str]]]:
+    """Parse repeatable --extra-arg strings into validated (flag, optional_value) pairs."""
+    if not raw_extra_args:
+        return []
+    tokens: List[str] = []
+    for item in raw_extra_args:
+        if not isinstance(item, str):
+            raise ValueError(f"Invalid --extra-arg entry: {item!r}")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in item):
+            raise ValueError(f"--extra-arg contains unsafe control characters: {item!r}")
+        stripped = item.strip()
+        if not stripped:
+            continue
+        # Preserve `--key=value with spaces` without splitting the value on whitespace!
+        if stripped.startswith("--") and "=" in stripped:
+            cand_flag = stripped.split("=", 1)[0]
+            if SAFE_FLAG_KEY_RE.fullmatch(cand_flag[2:]):
+                tokens.append(stripped)
+                continue
+        if stripped.startswith("--") and any(ch.isspace() for ch in stripped):
+            tokens.extend(shlex.split(stripped))
+        else:
+            tokens.append(stripped)
+
+    pairs: List[Tuple[str, Optional[str]]] = []
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if not tok.startswith("--"):
+            raise ValueError(f"--extra-arg token must start with '--', got: {tok!r}")
+        if "=" in tok:
+            flag, val = tok.split("=", 1)
+            key = flag[2:]
+            if not SAFE_FLAG_KEY_RE.fullmatch(key):
+                raise ValueError(f"Unsafe flag name in --extra-arg: {flag!r}")
+            pairs.append((flag, val))
+            idx += 1
+            continue
+        key = tok[2:]
+        if not SAFE_FLAG_KEY_RE.fullmatch(key):
+            raise ValueError(f"Unsafe flag name in --extra-arg: {tok!r}")
+        if idx + 1 < len(tokens) and not tokens[idx + 1].startswith("--"):
+            pairs.append((tok, tokens[idx + 1]))
+            idx += 2
+        else:
+            pairs.append((tok, None))
+            idx += 1
+    return pairs
+
+
+def merge_engine_flags(
+    profile_flags: Dict[str, str],
+    cli_overrides: Optional[Dict[str, Optional[str]]] = None,
+    extra_args: Optional[Sequence[str]] = None,
+) -> Tuple[List[Tuple[str, Optional[str]]], Dict[str, Tuple[str, Optional[str]]]]:
+    """Merge profile flags with explicit CLI flags & --extra-arg (100% user precedence, zero duplicates)."""
+    merged: "OrderedDict[str, Optional[str]]" = OrderedDict()
+    repeatable_entries: List[Tuple[str, Optional[str]]] = []
+    overridden: Dict[str, Tuple[str, Optional[str]]] = {}
+
+    for k, v in (profile_flags or {}).items():
+        merged[_canonical_flag_name(k)] = v
+
+    user_pairs: List[Tuple[str, Optional[str]]] = []
+    if cli_overrides:
+        for k, v in cli_overrides.items():
+            if v is not None:
+                user_pairs.append((_canonical_flag_name(k), str(v)))
+    user_pairs.extend(parse_extra_args(extra_args))
+
+    user_set_keys: Set[str] = set()
+    for flag, val in user_pairs:
+        key = flag[2:] if flag.startswith("--") else flag
+        user_set_keys.add(flag)
+        if key in YAML_REPEATABLE_KEYS:
+            repeatable_entries.append((flag, val))
+            continue
+        if flag in profile_flags:
+            overridden[flag] = (profile_flags[flag], val)
+        merged[flag] = val
+
+    # If user explicitly disables vision media (--mm-max-patches 0), automatically drop profile-default
+    # --vision-tower-placement so core/engine_bringup.cpp:668 never fails with RAD_E_INVAL.
+    if (
+        "--mm-max-patches" in merged
+        and str(merged["--mm-max-patches"]).strip() == "0"
+        and "--vision-tower-placement" in merged
+        and "--vision-tower-placement" not in user_set_keys
+    ):
+        merged.pop("--vision-tower-placement", None)
+
+    # Keep kvstream invariant valid if user bumped --max-model-len or --max-num-batched-tokens
+    # without explicitly overriding --kv-host-tokens.
+    if (
+        ("--max-model-len" in user_set_keys or "--max-num-batched-tokens" in user_set_keys)
+        and "--kv-host-tokens" in merged
+        and "--kv-host-tokens" not in user_set_keys
+        and merged["--kv-host-tokens"] is not None
+    ):
+        min_kht = _kvstream_min_host_tokens(merged)
+        if min_kht is not None:
+            try:
+                if int(str(merged["--kv-host-tokens"])) < min_kht:
+                    merged["--kv-host-tokens"] = str(min_kht)
+            except ValueError:
+                pass
+
+    result: List[Tuple[str, Optional[str]]] = list(merged.items()) + repeatable_entries
+    return result, overridden
+
+
+def needs_yaml_config(engine_flags: Sequence[Tuple[str, Optional[str]]]) -> bool:
+    """Return True if any resolved engine flag requires `radiance --config FILE.yaml` (outside DirectOmni)."""
+    for flag, val in engine_flags:
+        if flag not in DIRECT_OMNI_FLAGS:
+            return True
+        if flag == "--omni-no-kb" and val is not None and str(val).strip().lower() not in ("true", "1", "on", "yes"):
+            return True
+    return False
+
+
+def _yaml_quote_scalar(val: str) -> str:
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in val):
+        raise ValueError(f"Unsafe control character in YAML scalar: {val!r}")
+    if re.fullmatch(r"-?\d+(?:\.\d+)?", val) or val in ("true", "false"):
+        return val
+    escaped = val.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def render_runtime_yaml(
+    model_key: str,
+    model_path_str: str,
+    host: str,
+    port: int,
+    tp: int,
+    with_tools: bool,
+    engine_flags: Sequence[Tuple[str, Optional[str]]],
+) -> str:
+    """Render a strict, injection-safe Radiance fleet YAML config for profiles/extended flags."""
+    safe_model_key = re.sub(r"[^A-Za-z0-9._-]+", "-", (model_key or "default").strip()).strip("-") or "default"
+    if safe_model_key in ("---", "..."):
+        safe_model_key = "default"
+    server_kvs: "OrderedDict[str, List[str]]" = OrderedDict()
+    memory_kvs: "OrderedDict[str, List[str]]" = OrderedDict()
+    model_kvs: "OrderedDict[str, List[str]]" = OrderedDict()
+
+    server_kvs["host"] = [host]
+    server_kvs["port"] = [str(port)]
+    model_kvs["model"] = [model_path_str]
+    if safe_model_key != "default":
+        model_kvs["aliases"] = ["default"]
+    if tp > 1:
+        model_kvs["tp"] = [str(tp)]
+    if with_tools:
+        model_kvs["omni-tools"] = ["omni_5"]
+
+    for flag, val in engine_flags:
+        key = flag[2:] if flag.startswith("--") else flag
+        if not SAFE_FLAG_KEY_RE.fullmatch(key):
+            raise ValueError(f"Unsafe flag key for YAML config: {flag!r}")
+        if key in ("host", "port", "tp", "model", "served-model-name", "config"):
+            continue
+        if key in YAML_NEGATED_BOOL_MAP:
+            canon_k = YAML_NEGATED_BOOL_MAP[key]
+            model_kvs[canon_k] = ["false"]
+            continue
+        target = server_kvs if key in YAML_SERVER_KEYS else (memory_kvs if key in YAML_MEMORY_KEYS else model_kvs)
+        eff_val = "true" if val is None else str(val)
+        if key in YAML_REPEATABLE_KEYS:
+            target.setdefault(key, []).append(eff_val)
+        else:
+            target[key] = [eff_val]
+
+    lines: List[str] = ["# Auto-generated by radiance-omni (OMNI-ONLY)"]
+    lines.append("server:")
+    for k, vals in server_kvs.items():
+        if len(vals) == 1:
+            lines.append(f"  {k}: {_yaml_quote_scalar(vals[0])}")
+        else:
+            lines.append(f"  {k}:")
+            for v in vals:
+                lines.append(f"    - {_yaml_quote_scalar(v)}")
+    if memory_kvs:
+        lines.append("memory:")
+        for k, vals in memory_kvs.items():
+            lines.append(f"  {k}: {_yaml_quote_scalar(vals[0])}")
+    lines.append("models:")
+    lines.append(f"  {_yaml_quote_scalar(safe_model_key)}:")
+    for k, vals in model_kvs.items():
+        if k == "aliases":
+            lines.append("    aliases:")
+            for v in vals:
+                lines.append(f"      - {_yaml_quote_scalar(v)}")
+        elif len(vals) == 1:
+            lines.append(f"    {k}: {_yaml_quote_scalar(vals[0])}")
+        else:
+            lines.append(f"    {k}:")
+            for v in vals:
+                lines.append(f"      - {_yaml_quote_scalar(v)}")
+    return "\n".join(lines) + "\n"
+
+
+def write_runtime_yaml(yaml_text: str, config_name: str) -> Path:
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "-", config_name).strip("-") or "runtime"
+    cfg_dir = default_cache_dir() / "configs"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(cfg_dir, 0o700)
+    except OSError:
+        pass
+    cfg_path = cfg_dir / f"{safe_name}.yaml"
+    tmp = cfg_dir / f".{safe_name}.yaml.tmp.{os.getpid()}"
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(yaml_text)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, cfg_path)
+    return cfg_path
+
+
+# ---------------------------------------------------------------------------
+# Native zero-Docker bundle discovery, atomic staging & execution helpers
+# ---------------------------------------------------------------------------
+
+
+def default_native_data_dir(override: Optional[str] = None) -> Path:
+    if override:
+        return Path(override).expanduser().resolve()
+    env_dir = (os.environ.get("RADIANCE_OMNI_DATA_DIR") or "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    # Respect ~/.local/opt/radiance-omni if user already installed there, else XDG_DATA_HOME/radiance-omni
+    opt_local = (Path.home() / ".local" / "opt" / "radiance-omni")
+    xdg_data = (os.environ.get("XDG_DATA_HOME") or "").strip()
+    xdg_root = (Path(xdg_data).expanduser() if xdg_data else (Path.home() / ".local" / "share")) / "radiance-omni"
+    if opt_local.is_dir() and not xdg_root.is_dir():
+        return opt_local.resolve()
+    return xdg_root.resolve()
+
+
+def _detect_native_bundle_version(prefix: Path, probe: SystemProbe) -> str:
+    """Detect installed native bundle SemVer from VERSION file or release directory name."""
+    for vfile in (prefix / "VERSION", prefix / "share" / "radiance" / "VERSION"):
+        txt = probe.read_text(str(vfile))
+        if txt:
+            lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+            if lines and STRICT_SEMVER_RE.fullmatch(lines[0]):
+                return lines[0].lstrip("vV")
+    m = re.search(r"v?(\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?)", prefix.name)
+    if m:
+        cand = m.group(1)
+        # Strip trailing backend suffixes like -cuda12 / -rocm
+        cand = re.sub(r"-(?:cuda12|rocm|linux|x86_64).*$", "", cand)
+        if STRICT_SEMVER_RE.fullmatch(cand):
+            return cand
+    return PINNED_ENGINE_SEMVER
+
+
+def _find_managed_data_dir(prefix: Path, probe: SystemProbe) -> Optional[Path]:
+    """Identify the managed install root containing `current` symlink for a native bundle prefix."""
+    for parent in (prefix.parent, prefix.parent.parent):
+        if probe.path_exists(str(parent / "current")) or probe.path_exists(str(parent / ".radiance-omni-managed")):
+            return parent
+    return None
+
+
+def _discover_native_engine(probe: SystemProbe, data_dir_override: Optional[Path] = None) -> Optional[Dict[str, Any]]:
     """Discover an installed relocatable native Radiance Omni bundle (via os.path.realpath)."""
     candidates: List[Path] = []
+    if data_dir_override is not None:
+        candidates.append(data_dir_override / "current" / "bin" / "radiance")
+    env_data = (os.environ.get("RADIANCE_OMNI_DATA_DIR") or "").strip()
+    if env_data:
+        candidates.append(Path(env_data).expanduser() / "current" / "bin" / "radiance")
     try:
         self_real = Path(probe.realpath(__file__))
         candidates.append(self_real.parent / "radiance")
@@ -995,6 +2500,7 @@ def _discover_native_engine(probe: SystemProbe) -> Optional[Dict[str, Any]]:
     xdg_data = (os.environ.get("XDG_DATA_HOME") or "").strip()
     data_root = Path(xdg_data).expanduser() if xdg_data else (Path.home() / ".local" / "share")
     candidates.append(data_root / "radiance-omni" / "current" / "bin" / "radiance")
+    candidates.append(Path.home() / ".local" / "opt" / "radiance-omni" / "current" / "bin" / "radiance")
     candidates.append(Path("/opt/radiance-omni/bin/radiance"))
 
     seen: set[str] = set()
@@ -1014,10 +2520,13 @@ def _discover_native_engine(probe: SystemProbe) -> Optional[Dict[str, Any]]:
         if not (has_cuda or has_rocm):
             continue
         cvec = real_rad.parent / "omni-cvec"
+        managed_root = _find_managed_data_dir(prefix, probe)
         return {
             "radiance": real_rad,
             "omni_cvec": cvec if probe.path_exists(str(cvec)) else None,
             "prefix": prefix,
+            "data_dir": managed_root,
+            "version": _detect_native_bundle_version(prefix, probe),
             "backend": "nvidia" if has_cuda else "amd",
         }
     return None
@@ -1088,8 +2597,10 @@ def build_native_run_command(
     probe: SystemProbe,
     *,
     dry_run: bool = False,
+    engine_flags: Optional[Sequence[Tuple[str, Optional[str]]]] = None,
+    config_yaml_path: Optional[Path] = None,
 ) -> List[str]:
-    """Construct DirectOmni native launch command with safe AMD uaccess-first /dev/kfd wrapping."""
+    """Construct DirectOmni or --config YAML native launch command with safe AMD uaccess wrapping."""
     if not (1 <= port <= 65535):
         raise ValueError(f"--port must be in [1, 65535], got {port}")
     if not (1 <= tp <= 16):
@@ -1097,22 +2608,915 @@ def build_native_run_command(
     if not host or not SAFE_HOST_RE.fullmatch(host) or host.startswith("-"):
         raise ValueError(f"Invalid --host value: {host!r}")
 
-    cmd: List[str] = [
-        str(radiance_bin),
-        str(model_path.expanduser().resolve()),
-        "--host",
-        host,
-        "--port",
-        str(port),
-    ]
-    if tp > 1:
-        cmd.extend(["--tp", str(tp)])
-    if with_tools:
-        cmd.extend(["--omni-tools", "omni_5"])
+    if config_yaml_path is not None:
+        cmd: List[str] = [str(radiance_bin), "--config", str(config_yaml_path)]
+    else:
+        cmd = [
+            str(radiance_bin),
+            str(model_path.expanduser().resolve()),
+            "--host",
+            host,
+            "--port",
+            str(port),
+        ]
+        if tp > 1:
+            cmd.extend(["--tp", str(tp)])
+        if with_tools:
+            cmd.extend(["--omni-tools", "omni_5"])
+        if engine_flags:
+            for flag, val in engine_flags:
+                if flag in ("--host", "--port", "--tp"):
+                    continue
+                if flag == "--omni-tools" and with_tools:
+                    # Override default omni_5 with explicit user value
+                    idx = cmd.index("--omni-tools")
+                    if val is not None:
+                        cmd[idx + 1] = val
+                    continue
+                if flag == "--omni-no-kb":
+                    cmd.append("--omni-no-kb")
+                    continue
+                cmd.append(flag)
+                if val is not None:
+                    cmd.append(str(val))
 
     if backend == "amd":
         cmd = _apply_amd_uaccess_wrap(cmd, probe, dry_run=dry_run)
     return cmd
+
+
+# ---------------------------------------------------------------------------
+# Non-Blocking Auto-Update & Atomic Native Swap / Rollback (Chrome/VS Code Model)
+# ---------------------------------------------------------------------------
+
+
+def _read_update_state(state_path: Optional[Path] = None) -> Dict[str, Any]:
+    spath = state_path or update_state_path()
+    if spath.is_file():
+        try:
+            data = json.loads(spath.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, json.JSONDecodeError):
+            pass
+    return {}
+
+
+def _write_update_state(state: Dict[str, Any], state_path: Optional[Path] = None) -> None:
+    spath = state_path or update_state_path()
+    try:
+        spath.parent.mkdir(parents=True, exist_ok=True)
+        tmp = spath.parent / f".update_state.tmp.{os.getpid()}"
+        tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, spath)
+    except OSError:
+        pass
+
+
+def _validate_managed_rel_target(data_dir: Path, raw_target: str) -> Path:
+    """Validate that a symlink target inside data_dir is safe, relative, and stays within data_dir."""
+    if not raw_target or raw_target.startswith("/") or "\x00" in raw_target:
+        raise ValueError(f"Unsafe symlink target outside data_dir: {raw_target!r}")
+    parts = Path(raw_target).parts
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        raise ValueError(f"Unsafe relative symlink target: {raw_target!r}")
+    if len(parts) == 1:
+        if parts[0] in ("current", "previous", "current.next", "releases") or not SAFE_RELEASE_NAME_RE.fullmatch(parts[0]):
+            raise ValueError(f"Unsafe release target name: {raw_target!r}")
+    elif len(parts) == 2 and parts[0] == "releases":
+        if not SAFE_RELEASE_NAME_RE.fullmatch(parts[1]):
+            raise ValueError(f"Unsafe release target name: {raw_target!r}")
+    else:
+        raise ValueError(f"Unsupported nested release path: {raw_target!r}")
+    base = data_dir.resolve()
+    resolved = (base / raw_target).resolve()
+    if base not in resolved.parents:
+        raise ValueError(f"Symlink target escapes data_dir: {raw_target!r}")
+    return resolved
+
+
+def _atomic_symlink(link_path: Path, target: str) -> None:
+    tmp = link_path.parent / f".{link_path.name}.tmp.{os.getpid()}"
+    try:
+        if tmp.is_symlink() or tmp.exists():
+            tmp.unlink()
+    except OSError:
+        pass
+    os.symlink(target, tmp)
+    os.replace(tmp, link_path)
+
+
+def _record_managed_generation(data_dir: Path, rel_target: str) -> None:
+    marker = data_dir / ".radiance-omni-managed"
+    existing_lines: List[str] = []
+    if marker.is_file():
+        try:
+            existing_lines = marker.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            existing_lines = []
+    if not existing_lines:
+        existing_lines = ["managed-by=radiance-omni-installer"]
+    entry = f"gen={rel_target}"
+    if entry not in existing_lines:
+        existing_lines.append(entry)
+    tmp = data_dir / f".radiance-omni-managed.tmp.{os.getpid()}"
+    tmp.write_text("\n".join(existing_lines) + "\n", encoding="utf-8")
+    os.replace(tmp, marker)
+
+
+def _refresh_managed_bin_symlinks(data_dir: Path, bin_dir: Optional[Path]) -> None:
+    if bin_dir is None:
+        return
+    try:
+        bin_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return
+    cur_bin = data_dir / "current" / "bin"
+    if not cur_bin.is_dir():
+        return
+    data_dir_s = str(data_dir.resolve())
+    for bname in MANAGED_NATIVE_BINS:
+        src = cur_bin / bname
+        if not src.is_file() or src.is_symlink() or not os.access(src, os.X_OK):
+            continue
+        dst = bin_dir / bname
+        can_link = False
+        if not dst.exists() and not dst.is_symlink():
+            can_link = True
+        elif dst.is_symlink():
+            try:
+                lt = os.readlink(dst)
+                if lt.startswith(data_dir_s + "/") or lt.startswith(str(data_dir) + "/"):
+                    can_link = True
+            except OSError:
+                pass
+        if can_link:
+            try:
+                _atomic_symlink(dst, str(data_dir / "current" / "bin" / bname))
+            except OSError:
+                pass
+
+
+def _prune_managed_generations(data_dir: Path) -> None:
+    """Remove obsolete installer-owned generations beyond {current, previous, current.next}."""
+    marker = data_dir / ".radiance-omni-managed"
+    if not marker.is_file():
+        return
+    keep: Set[str] = set()
+    for sym in ("current", "previous", "current.next"):
+        sp = data_dir / sym
+        if sp.is_symlink():
+            try:
+                keep.add(os.readlink(sp))
+            except OSError:
+                pass
+    releases_path = data_dir / "releases"
+    releases_is_symlink = releases_path.is_symlink()
+    kept_lines = ["managed-by=radiance-omni-installer"]
+    try:
+        raw_lines = marker.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    seen_gens: Set[str] = set()
+    for line in raw_lines:
+        if not line.startswith("gen="):
+            continue
+        rel = line[4:].strip()
+        if not rel or rel in seen_gens:
+            continue
+        seen_gens.add(rel)
+        try:
+            resolved = _validate_managed_rel_target(data_dir, rel)
+        except ValueError:
+            continue
+        if rel.startswith("releases/") and releases_is_symlink:
+            continue
+        if rel in keep:
+            kept_lines.append(f"gen={rel}")
+        else:
+            cand = data_dir / rel
+            if not cand.is_symlink() and cand.is_dir() and resolved == cand.resolve():
+                shutil.rmtree(cand, ignore_errors=True)
+    try:
+        tmp = data_dir / f".radiance-omni-managed.tmp.{os.getpid()}"
+        tmp.write_text("\n".join(kept_lines) + "\n", encoding="utf-8")
+        os.replace(tmp, marker)
+    except OSError:
+        pass
+
+
+def _is_major_bump(from_semver: str, to_semver: str) -> bool:
+    return parse_semver(to_semver)[0] > parse_semver(from_semver)[0]
+
+
+def activate_staged_native_update(
+    data_dir: Path,
+    bin_dir: Optional[Path] = None,
+    *,
+    state_path: Optional[Path] = None,
+    allow_major: bool = False,
+    allow_downgrade: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Atomically promote `current.next` -> `current` (recording old `current` in `previous`) and prune old gens."""
+    next_link = data_dir / "current.next"
+    if not next_link.is_symlink():
+        return None
+    next_target = os.readlink(next_link)
+    if next_target.startswith("releases/") and (data_dir / "releases").is_symlink():
+        raise ValueError("Refusing to activate through symlinked releases/ directory")
+    next_resolved = _validate_managed_rel_target(data_dir, next_target)
+    if (next_resolved / "bin").is_symlink():
+        raise ValueError(f"Staged release '{next_target}' has symlinked bin/ directory")
+    rad_bin = next_resolved / "bin" / "radiance"
+    if not rad_bin.is_file() or rad_bin.is_symlink() or not os.access(rad_bin, os.X_OK):
+        raise ValueError(f"Staged release '{next_target}' is missing regular executable bin/radiance")
+
+    next_ver = _detect_native_bundle_version(next_resolved, SystemProbe())
+    cur_link = data_dir / "current"
+    old_target: Optional[str] = None
+    if cur_link.is_symlink():
+        old_target = os.readlink(cur_link)
+        if old_target != next_target:
+            old_resolved = _validate_managed_rel_target(data_dir, old_target)
+            old_ver = _detect_native_bundle_version(old_resolved, SystemProbe())
+            if _is_major_bump(old_ver, next_ver) and not allow_major:
+                raise ValueError(
+                    f"Refusing automatic major version activation v{old_ver} -> v{next_ver} "
+                    f"without explicit --allow-major"
+                )
+            if not allow_downgrade and parse_semver(next_ver) < parse_semver(old_ver):
+                raise ValueError(
+                    f"Refusing automatic downgrade v{old_ver} -> v{next_ver} from stale current.next "
+                    f"(use `radiance-omni self-update --rollback` or `--apply` explicitly)"
+                )
+            _atomic_symlink(data_dir / "previous", old_target)
+
+    _atomic_symlink(cur_link, next_target)
+    try:
+        next_link.unlink()
+    except OSError:
+        pass
+    _refresh_managed_bin_symlinks(data_dir, bin_dir)
+    _prune_managed_generations(data_dir)
+
+    # Clear staged markers & update installed version in update_state.json
+    st = _read_update_state(state_path)
+    if st:
+        st.pop("staged_version", None)
+        st.pop("staged_target", None)
+        st.pop("staged_sha256", None)
+        st.pop("rolled_back_from", None)
+        st["installed_engine_semver"] = next_ver
+        _write_update_state(st, state_path)
+
+    return {
+        "activated": True,
+        "previous": old_target,
+        "current": next_target,
+        "version": next_ver,
+        "data_dir": str(data_dir),
+    }
+
+
+def rollback_native_update(
+    data_dir: Path,
+    bin_dir: Optional[Path] = None,
+    *,
+    state_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Atomically roll back `current` symlink to `previous`, clear `current.next`, and pin rollback in state."""
+    prev_link = data_dir / "previous"
+    if not prev_link.is_symlink():
+        raise ValueError(f"No previous native release found at {prev_link}")
+    prev_target = os.readlink(prev_link)
+    if prev_target.startswith("releases/") and (data_dir / "releases").is_symlink():
+        raise ValueError("Refusing to roll back through symlinked releases/ directory")
+    prev_resolved = _validate_managed_rel_target(data_dir, prev_target)
+    if (prev_resolved / "bin").is_symlink():
+        raise ValueError(f"Rollback target '{prev_target}' has symlinked bin/ directory")
+    rad_bin = prev_resolved / "bin" / "radiance"
+    if not rad_bin.is_file() or rad_bin.is_symlink() or not os.access(rad_bin, os.X_OK):
+        raise ValueError(f"Rollback target '{prev_target}' does not contain regular executable bin/radiance")
+
+    cur_link = data_dir / "current"
+    old_current: Optional[str] = None
+    rolled_back_ver: Optional[str] = None
+    if cur_link.is_symlink():
+        old_current = os.readlink(cur_link)
+        try:
+            old_resolved = _validate_managed_rel_target(data_dir, old_current)
+            rolled_back_ver = _detect_native_bundle_version(old_resolved, SystemProbe())
+        except ValueError:
+            rolled_back_ver = None
+
+    _atomic_symlink(cur_link, prev_target)
+    if old_current and old_current != prev_target:
+        try:
+            _validate_managed_rel_target(data_dir, old_current)
+            _atomic_symlink(prev_link, old_current)
+        except ValueError:
+            pass
+    # Clear pending staged link AND update_state.json staged fields so next launch never falsely
+    # announces a staged update or silently re-stages the exact broken version rolled back from!
+    next_link = data_dir / "current.next"
+    if next_link.is_symlink():
+        try:
+            next_link.unlink()
+        except OSError:
+            pass
+    _refresh_managed_bin_symlinks(data_dir, bin_dir)
+
+    st = _read_update_state(state_path)
+    st.pop("staged_version", None)
+    st.pop("staged_target", None)
+    st.pop("staged_sha256", None)
+    st["installed_engine_semver"] = _detect_native_bundle_version(prev_resolved, SystemProbe())
+    if rolled_back_ver and rolled_back_ver != st["installed_engine_semver"]:
+        st["rolled_back_from"] = rolled_back_ver
+    _write_update_state(st, state_path)
+
+    return {
+        "rolled_back": True,
+        "current": prev_target,
+        "previous": old_current,
+        "rolled_back_from": rolled_back_ver,
+        "data_dir": str(data_dir),
+    }
+
+
+def _parse_sha256sums_for_asset(sums_text: str, asset_name: str) -> Optional[str]:
+    for raw_line in sums_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        digest = parts[0].lower()
+        fname = parts[1].lstrip("*")
+        if fname == asset_name and SHA256_HEX_RE.fullmatch(digest):
+            return digest
+    return None
+
+
+def _fetch_url_bounded(
+    probe: SystemProbe,
+    url: str,
+    *,
+    timeout: float,
+    max_bytes: int,
+    accept: str,
+) -> bytes:
+    try:
+        return probe.fetch_url(url, timeout=timeout, max_bytes=max_bytes, accept=accept)
+    except TypeError:
+        data = probe.fetch_url(url, timeout=timeout)
+        if len(data) > max_bytes:
+            raise ValueError(f"Response from {url!r} exceeded safety limit ({max_bytes} bytes)")
+        return data
+
+
+def _extract_tar_zst_safely(archive_local: Path, extract_dir: Path, zstd_bin: str) -> Path:
+    """Stream-extract `.tar.zst` with strict member confinement, ancestor symlink rejection, and post-walk audit."""
+    stderr_tmp = tempfile.TemporaryFile()
+    proc = subprocess.Popen(
+        [zstd_bin, "-dc", "--", str(archive_local)],
+        stdout=subprocess.PIPE,
+        stderr=stderr_tmp,
+    )
+    assert proc.stdout is not None
+    top_name: Optional[str] = None
+    total_bytes = 0
+    member_count = 0
+    base_real = extract_dir.resolve()
+
+    def _check_no_symlink_ancestors(target_path: Path, stop_root: Path) -> None:
+        cur = target_path.parent
+        while cur != stop_root and stop_root in cur.parents:
+            if cur.is_symlink():
+                raise ValueError(f"Tar member traverses symlinked intermediate directory: {cur}")
+            cur = cur.parent
+
+    try:
+        with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
+            for member in tf:
+                member_count += 1
+                if member_count > MAX_NATIVE_TAR_MEMBERS:
+                    raise ValueError(f"Tarball exceeded safety limit ({MAX_NATIVE_TAR_MEMBERS} members)")
+                raw_name = member.name
+                if not raw_name or raw_name.startswith("/") or "\x00" in raw_name:
+                    raise ValueError(f"Unsafe absolute or NUL tar member path: {raw_name!r}")
+                norm_parts = [p for p in Path(raw_name).parts if p != "."]
+                if not norm_parts or any(p == ".." for p in norm_parts):
+                    raise ValueError(f"Path traversal rejected in tar member: {raw_name!r}")
+                first = norm_parts[0]
+                if not first.startswith("radiance-omni-"):
+                    raise ValueError(f"Unexpected tar top-level entry: {first!r}")
+                if top_name is None:
+                    top_name = first
+                elif first != top_name:
+                    raise ValueError(f"Multiple top-level entries in tarball: {top_name!r} and {first!r}")
+
+                if member.isdev() or member.ischr() or member.isblk() or member.isfifo():
+                    raise ValueError(f"Refusing special device/FIFO member in tarball: {raw_name!r}")
+
+                top_root = base_real / top_name
+                # Never resolve a final-component symlink when computing raw_dest!
+                raw_dest = base_real / Path(*norm_parts)
+                _check_no_symlink_ancestors(raw_dest, base_real)
+                if raw_dest != top_root and top_root not in raw_dest.parents:
+                    raise ValueError(f"Tar member escapes release root: {raw_name!r}")
+                if raw_dest.is_symlink():
+                    raise ValueError(f"Refusing duplicate/overwrite on symlink tar member: {raw_name!r}")
+
+                if member.issym():
+                    link_target = member.linkname
+                    if not link_target or link_target.startswith("/") or "\x00" in link_target:
+                        raise ValueError(f"Unsafe symlink target in tarball: {raw_name!r} -> {link_target!r}")
+                    resolved_sym = (raw_dest.parent / link_target).resolve()
+                    if resolved_sym != top_root and top_root not in resolved_sym.parents:
+                        raise ValueError(f"Escaping symlink rejected in tarball: {raw_name!r} -> {link_target!r}")
+                    raw_dest.parent.mkdir(parents=True, exist_ok=True)
+                    os.symlink(link_target, raw_dest)
+                elif member.islnk():
+                    link_target = member.linkname
+                    if not link_target or link_target.startswith("/") or "\x00" in link_target:
+                        raise ValueError(f"Unsafe hardlink target in tarball: {raw_name!r} -> {link_target!r}")
+                    lparts = [p for p in Path(link_target).parts if p != "."]
+                    if not lparts or any(p == ".." for p in lparts) or lparts[0] != top_name:
+                        raise ValueError(f"Escaping hardlink rejected in tarball: {raw_name!r} -> {link_target!r}")
+                    raw_lnk = base_real / Path(*lparts)
+                    _check_no_symlink_ancestors(raw_lnk, base_real)
+                    if raw_lnk.is_symlink() or not raw_lnk.is_file():
+                        raise ValueError(f"Invalid hardlink source in tarball: {raw_name!r} -> {link_target!r}")
+                    raw_dest.parent.mkdir(parents=True, exist_ok=True)
+                    os.link(raw_lnk, raw_dest)
+                elif member.isdir():
+                    raw_dest.mkdir(parents=True, exist_ok=True)
+                elif member.isreg():
+                    if member.size < 0:
+                        raise ValueError(f"Negative member size in tarball: {raw_name!r}")
+                    total_bytes += member.size
+                    if total_bytes > MAX_NATIVE_UNPACKED_BYTES:
+                        raise ValueError("Tarball exceeded maximum unpacked safety budget (8 GiB)")
+                    raw_dest.parent.mkdir(parents=True, exist_ok=True)
+                    src_f = tf.extractfile(member)
+                    if src_f is None:
+                        raise ValueError(f"Unable to read regular member from tarball: {raw_name!r}")
+                    with raw_dest.open("wb") as out_f:
+                        shutil.copyfileobj(src_f, out_f, length=1024 * 1024)
+                    # Preserve execute bit safely without setuid/setgid/world-write bits
+                    mode = (member.mode & 0o755) | 0o600
+                    os.chmod(raw_dest, mode)
+                else:
+                    raise ValueError(f"Unsupported tar member type for: {raw_name!r}")
+    except Exception:
+        proc.kill()
+        if proc.stdout is not None:
+            proc.stdout.close()
+        proc.wait()
+        stderr_tmp.close()
+        raise
+
+    if proc.stdout is not None:
+        # Drain trailing tar zero-block padding so zstd finishes frame verification cleanly (no SIGPIPE on large -b).
+        drained = 0
+        while drained < 16 * 1024 * 1024:
+            chunk = proc.stdout.read(65536)
+            if not chunk:
+                break
+            drained += len(chunk)
+        proc.stdout.close()
+    rc = proc.wait()
+    stderr_tmp.seek(0)
+    stderr_bytes = stderr_tmp.read()
+    stderr_tmp.close()
+    if rc != 0:
+        raise RuntimeError(f"zstd decompression failed (exit {rc}): {stderr_bytes.decode('utf-8', errors='replace').strip()}")
+    if not top_name:
+        raise ValueError("Tarball contained no top-level radiance-omni-* directory")
+    inner_dir = base_real / top_name
+    if not inner_dir.is_dir() or inner_dir.is_symlink():
+        raise ValueError(f"Tarball top-level entry is not a directory: {top_name!r}")
+    # Post-extraction containment audit: blocks out-of-order chained-symlink escapes (e.g. a->., x->a/..., y->x/../../etc)!
+    top_real = inner_dir.resolve()
+    bin_dir_p = inner_dir / "bin"
+    if bin_dir_p.is_symlink() or not bin_dir_p.is_dir():
+        raise ValueError("Tarball bin/ must be a regular non-symlink directory")
+    for root_s, dirs, files in os.walk(inner_dir, followlinks=False):
+        root_p = Path(root_s)
+        for name in list(dirs) + list(files):
+            p = root_p / name
+            if p.is_symlink():
+                lt = os.readlink(p)
+                if not lt or lt.startswith("/") or "\x00" in lt:
+                    raise ValueError(f"Escaping symlink detected post-extract: {p} -> {lt!r}")
+                resolved_p = p.resolve()
+                if resolved_p != top_real and top_real not in resolved_p.parents:
+                    raise ValueError(f"Escaping symlink detected post-extract: {p} -> {lt!r} ({resolved_p})")
+    return inner_dir
+
+
+def stage_native_release(
+    probe: SystemProbe,
+    data_dir: Path,
+    *,
+    tag: str,
+    backend: str,
+    repo: str = DEFAULT_REPO,
+    tarball_src: Optional[str] = None,
+    expected_sha256: Optional[str] = None,
+    manifest: Optional[Dict[str, Any]] = None,
+    timeout: float = 15.0,
+) -> Dict[str, Any]:
+    """Download (streaming), SHA-256 verify against SHA256SUMS.txt, safely extract, smoke-check, and stage into `current.next`."""
+    validate_safe_tag(tag, "release tag")
+    if not SAFE_REPO_RE.fullmatch(repo) or ".." in repo:
+        raise ValueError(f"Unsafe repository specifier: {repo!r}")
+    eff_backend = "cuda12" if backend in ("nvidia", "cuda", "cuda12") else ("rocm" if backend in ("amd", "rocm") else "")
+    if not eff_backend:
+        raise ValueError(f"Native staging requires cuda12 or rocm backend, got: {backend!r}")
+
+    zstd_bin = probe.which("zstd") or probe.which("unzstd")
+    if not zstd_bin:
+        raise RuntimeError("zstd is required to extract native .tar.zst release bundles.")
+
+    tag_clean = tag if tag.startswith("v") else f"v{tag}"
+    asset_name = f"radiance-omni-{tag_clean}-linux-x86_64-{eff_backend}.tar.zst"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    releases_dir = data_dir / "releases"
+    if releases_dir.is_symlink():
+        raise ValueError(f"Refusing to stage into symlinked releases directory: {releases_dir}")
+    releases_dir.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix=".stage-dl-", dir=str(data_dir)) as dl_td:
+        archive_local = Path(dl_td) / asset_name
+        exp_sha = (expected_sha256 or "").strip().lower()
+        if exp_sha and not SHA256_HEX_RE.fullmatch(exp_sha):
+            raise ValueError(f"Invalid expected SHA-256: {expected_sha256!r}")
+
+        if tarball_src:
+            if tarball_src.startswith("https://"):
+                if not exp_sha:
+                    raise ValueError("Refusing to stage unverified remote tarball without SHA-256")
+                actual_sha = probe.download_url_to_file(
+                    tarball_src,
+                    archive_local,
+                    timeout=max(timeout, 60.0),
+                    max_bytes=2 * 1024 * 1024 * 1024,
+                    accept="application/octet-stream",
+                )
+            elif tarball_src.startswith("http://"):
+                raise ValueError("Refusing insecure http:// tarball URL; HTTPS required")
+            else:
+                src_p = Path(tarball_src).expanduser().resolve()
+                if not src_p.is_file():
+                    raise FileNotFoundError(f"Local tarball not found: {src_p}")
+                shutil.copy2(src_p, archive_local)
+                actual_sha = compute_file_sha256(archive_local)
+        else:
+            # Always verify release bundles against the GitHub Release's independent SHA256SUMS.txt
+            # (never relying solely on a mutable manifest supplying both URL and SHA-256).
+            rel_base = f"https://github.com/{repo}/releases/download/{tag_clean}"
+            sums_bytes = _fetch_url_bounded(
+                probe,
+                f"{rel_base}/SHA256SUMS.txt",
+                timeout=timeout,
+                max_bytes=512 * 1024,
+                accept="text/plain",
+            )
+            sums_sha = _parse_sha256sums_for_asset(sums_bytes.decode("utf-8", errors="replace"), asset_name) or ""
+            if not sums_sha:
+                raise ValueError(f"Asset {asset_name} not found in SHA256SUMS.txt for {tag_clean}")
+            if exp_sha and exp_sha != sums_sha:
+                raise ValueError(f"Explicit SHA-256 does not match release SHA256SUMS.txt ({exp_sha} != {sums_sha})")
+            exp_sha = sums_sha
+            dl_url = f"{rel_base}/{asset_name}"
+            actual_sha = probe.download_url_to_file(
+                dl_url,
+                archive_local,
+                timeout=max(timeout, 120.0),
+                max_bytes=2 * 1024 * 1024 * 1024,
+                accept="application/octet-stream",
+            )
+
+        if exp_sha and actual_sha != exp_sha:
+            raise ValueError(f"Tarball SHA-256 mismatch: expected {exp_sha}, got {actual_sha}")
+
+        extract_dir = Path(tempfile.mkdtemp(prefix=".stage-extract-", dir=str(data_dir)))
+        try:
+            inner_dir = _extract_tar_zst_safely(archive_local, extract_dir, zstd_bin)
+            ver_name = inner_dir.name[len("radiance-omni-"):]
+            if not SAFE_RELEASE_NAME_RE.fullmatch(ver_name) or ver_name in ("current", "previous", "current.next", "releases"):
+                raise ValueError(f"Unsafe release version name in tarball: {ver_name!r}")
+
+            # Verify extracted bundle version matches requested release tag when upgrading from release channel
+            extracted_ver = _detect_native_bundle_version(inner_dir, SystemProbe())
+            req_ver = tag_clean.lstrip("vV")
+            if not tarball_src and STRICT_SEMVER_RE.fullmatch(req_ver):
+                if parse_semver(extracted_ver) != parse_semver(req_ver):
+                    raise ValueError(
+                        f"Extracted bundle version (v{extracted_ver}) does not match requested release tag ({tag_clean})"
+                    )
+
+            rad_bin = inner_dir / "bin" / "radiance"
+            if not rad_bin.is_file() or rad_bin.is_symlink() or not os.access(rad_bin, os.X_OK):
+                raise ValueError("Staged native bundle is missing regular executable bin/radiance")
+            for bname in MANAGED_NATIVE_BINS:
+                bp = inner_dir / "bin" / bname
+                if bp.is_symlink():
+                    raise ValueError(f"Refusing symlinked managed binary inside bundle: bin/{bname}")
+
+            # Pre-activation smoke check inside private stage dir (stripping RADIANCE_HOME & LD_LIBRARY_PATH)
+            smoke_env = _build_native_env(rad_bin)
+            smoke_env.pop("RADIANCE_HOME", None)
+            smoke = _run_probe_cmd_hardened(
+                probe,
+                [str(rad_bin), "--help"],
+                timeout=10.0,
+                env=smoke_env,
+                preexec_fn=_native_preexec_limits,
+            )
+            if smoke.returncode != 0:
+                raise RuntimeError(f"Staged bin/radiance --help smoke check failed (exit {smoke.returncode})")
+
+            dest_name = ver_name
+            dest_dir = releases_dir / dest_name
+            if dest_dir.exists() or dest_dir.is_symlink():
+                dest_name = f"{ver_name}.gen.{os.getpid()}"
+                dest_dir = releases_dir / dest_name
+            os.replace(inner_dir, dest_dir)
+            rel_target = f"releases/{dest_name}"
+            _record_managed_generation(data_dir, rel_target)
+            _atomic_symlink(data_dir / "current.next", rel_target)
+        finally:
+            shutil.rmtree(extract_dir, ignore_errors=True)
+
+    return {
+        "staged": True,
+        "tag": tag_clean,
+        "version": extracted_ver,
+        "backend": eff_backend,
+        "rel_target": rel_target,
+        "sha256": actual_sha,
+        "data_dir": str(data_dir),
+    }
+
+
+def check_min_engine_version_gate(
+    resolved: Dict[str, Any],
+    installed_engine_semver: str,
+    installed_container_abi: int = CONTAINER_ABI,
+) -> Optional[Dict[str, Any]]:
+    """Return gate diagnostic dict ONLY if selected model exceeds installed engine version/ABI."""
+    req_ver = str(resolved.get("min_engine_version") or resolved.get("min_engine_semver") or "").strip()
+    req_abi = resolved.get("container_abi")
+    reasons: List[str] = []
+    if req_ver and parse_semver(installed_engine_semver) < parse_semver(req_ver):
+        reasons.append(f"requires engine >= v{req_ver} (installed: v{installed_engine_semver})")
+    if req_abi is not None and int(req_abi) != int(installed_container_abi):
+        reasons.append(f"requires container_abi {int(req_abi)} (installed: {int(installed_container_abi)})")
+    if not reasons:
+        return None
+    return {
+        "required_engine_version": req_ver or installed_engine_semver,
+        "installed_engine_version": installed_engine_semver,
+        "required_container_abi": int(req_abi) if req_abi is not None else installed_container_abi,
+        "installed_container_abi": int(installed_container_abi),
+        "reason": "; ".join(reasons),
+        "is_major_bump": bool(req_ver and _is_major_bump(installed_engine_semver, req_ver)),
+    }
+
+
+def _extract_image_semver(image: str) -> Optional[str]:
+    """Extract SemVer from a pinned Docker image tag (including tag@sha256:... refs)."""
+    if not image:
+        return None
+    no_digest = image.split("@", 1)[0]
+    last_seg = no_digest.rsplit("/", 1)[-1]
+    if ":" not in last_seg:
+        return None
+    tag_part = last_seg.rsplit(":", 1)[-1]
+    m = re.search(r"v?(\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?)$", tag_part)
+    if m and STRICT_SEMVER_RE.fullmatch(m.group(1)):
+        return m.group(1)
+    return None
+
+
+def _manifest_cache_is_stale(now: float, cache_path: Optional[Path] = None) -> bool:
+    cpath = cache_path or manifest_cache_path()
+    if not cpath.is_file():
+        return True
+    try:
+        age = now - cpath.stat().st_mtime
+        return not (0.0 <= age < float(MANIFEST_CACHE_TTL_SECONDS))
+    except OSError:
+        return True
+
+
+def maybe_schedule_background_update_check(
+    args: argparse.Namespace,
+    installed_engine_semver: str,
+    *,
+    runtime_mode: str = "auto",
+    native_data_dir: Optional[Path] = None,
+    state_path: Optional[Path] = None,
+    now_epoch: Optional[float] = None,
+) -> Optional[str]:
+    """Zero-freeze cached update check (< 1 ms): prints cached notice or spawns detached background worker."""
+    if is_auto_update_disabled(args) or bool(getattr(args, "dry_run", False)):
+        return None
+    now = time.time() if now_epoch is None else float(now_epoch)
+    state = _read_update_state(state_path)
+    try:
+        last_check = float(state.get("last_check_epoch") or 0.0)
+        if not math.isfinite(last_check) or last_check < 0.0:
+            last_check = 0.0
+    except (ValueError, TypeError):
+        last_check = 0.0
+        state = {}
+
+    latest_ver_raw = state.get("latest_engine_semver")
+    staged_ver_raw = state.get("staged_version")
+    latest_ver = str(latest_ver_raw).strip() if isinstance(latest_ver_raw, str) and STRICT_SEMVER_RE.fullmatch(latest_ver_raw.strip()) else ""
+    staged_ver = str(staged_ver_raw).strip() if isinstance(staged_ver_raw, str) and STRICT_SEMVER_RE.fullmatch(staged_ver_raw.strip()) else ""
+
+    staged_symlink_live = (
+        runtime_mode != "docker"
+        and native_data_dir is not None
+        and (native_data_dir / "current.next").is_symlink()
+    )
+    notice: Optional[str] = None
+    if latest_ver and parse_semver(latest_ver) > parse_semver(installed_engine_semver):
+        if staged_ver and staged_symlink_live and parse_semver(staged_ver) >= parse_semver(latest_ver):
+            notice = (
+                f"[radiance-omni] Update v{staged_ver} is staged and will activate on next launch "
+                f"(or run `radiance-omni self-update --apply`)."
+            )
+        else:
+            notice = (
+                f"[radiance-omni] New engine release available: v{installed_engine_semver} -> v{latest_ver} "
+                f"(run `radiance-omni self-update --apply` to upgrade)."
+            )
+
+    try:
+        last_manifest_check = float(state.get("last_manifest_check_epoch") or 0.0)
+        if not math.isfinite(last_manifest_check) or last_manifest_check < 0.0:
+            last_manifest_check = 0.0
+    except (ValueError, TypeError):
+        last_manifest_check = 0.0
+
+    update_fresh = 0.0 <= (now - last_check) < float(AUTO_UPDATE_CHECK_TTL_SECONDS)
+    manifest_attempt_fresh = 0.0 <= (now - last_manifest_check) < float(MANIFEST_CACHE_TTL_SECONDS)
+    manifest_stale = (not manifest_attempt_fresh) and _manifest_cache_is_stale(now)
+    if update_fresh and not manifest_stale:
+        return notice
+
+    # Record check launch timestamps immediately to prevent thundering herd across concurrent launches
+    if not update_fresh:
+        state["last_check_epoch"] = now
+    if manifest_stale:
+        state["last_manifest_check_epoch"] = now
+    state["installed_engine_semver"] = installed_engine_semver
+    _write_update_state(state, state_path)
+
+    # Spawn truly detached background worker (0 ms wait on caller; child double-forks so zero zombies)
+    try:
+        script_path = Path(__file__).resolve()
+        if script_path.is_file():
+            murl = str(getattr(args, "manifest_url", DEFAULT_MANIFEST_URL))
+            cmd = [
+                sys.executable,
+                str(script_path),
+                "self-update",
+                "--background-check",
+                "--detach-worker",
+                f"--manifest-url={murl}",
+                f"--runtime-mode={runtime_mode}",
+            ]
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+            # Reap the tiny double-fork trampoline child cleanly (returns immediately if mocked or exited)
+            try:
+                proc.wait(timeout=0.5)
+            except Exception:
+                pass
+    except OSError:
+        pass
+    return notice
+
+
+def run_background_update_check(
+    probe: SystemProbe,
+    manifest_url: str,
+    *,
+    installed_engine_semver: Optional[str] = None,
+    data_dir: Optional[Path] = None,
+    stage_if_native: bool = True,
+    state_path: Optional[Path] = None,
+    now_epoch: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Perform strict 2s-timeout cached manifest+version check (and optional compatible native background staging)."""
+    now = time.time() if now_epoch is None else float(now_epoch)
+    native_eng = _discover_native_engine(probe, data_dir_override=data_dir)
+    local_ver = installed_engine_semver or (native_eng["version"] if native_eng else PINNED_ENGINE_SEMVER)
+
+    state = _read_update_state(state_path)
+    state["last_check_epoch"] = now
+    state["installed_engine_semver"] = local_ver
+    state["manifest_url"] = manifest_url
+
+    try:
+        raw = probe.fetch_url(manifest_url, timeout=AUTO_UPDATE_TIMEOUT_SECONDS)
+        manifest = validate_manifest(json.loads(raw.decode("utf-8")))
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        TimeoutError,
+        OSError,
+        ValueError,
+        json.JSONDecodeError,
+    ) as exc:
+        state["last_error"] = str(exc)
+        _write_update_state(state, state_path)
+        return {"checked": False, "offline": True, "error": str(exc), "update_available": False}
+
+    latest_ver = str(manifest["latest_engine_semver"])
+    latest_tag = str(manifest.get("latest_engine_tag") or f"v{latest_ver}")
+    abi_ok = manifest.get("container_abi") == CONTAINER_ABI
+    if abi_ok and _manifest_version_key(manifest) >= _manifest_version_key(EMBEDDED_MANIFEST):
+        _save_manifest_cache(manifest)
+
+    update_avail = parse_semver(latest_ver) > parse_semver(local_ver)
+    major_bump = _is_major_bump(local_ver, latest_ver)
+    rolled_back_from = str(state.get("rolled_back_from") or "").strip()
+    rollback_pinned = bool(
+        rolled_back_from
+        and STRICT_SEMVER_RE.fullmatch(rolled_back_from)
+        and parse_semver(latest_ver) == parse_semver(rolled_back_from)
+    )
+    state["latest_engine_semver"] = latest_ver
+    state["latest_engine_tag"] = latest_tag
+    state["last_error"] = None
+
+    staged_info: Optional[Dict[str, Any]] = None
+    if (
+        update_avail
+        and abi_ok
+        and not major_bump
+        and not rollback_pinned
+        and stage_if_native
+        and native_eng is not None
+        and native_eng.get("data_dir") is not None
+    ):
+        # Avoid re-staging the same version or clobbering a newer manually staged `current.next`
+        already_staged_ver = str(state.get("staged_version") or "").strip()
+        next_link = Path(native_eng["data_dir"]) / "current.next"
+        skip_stage = already_staged_ver == latest_ver and next_link.is_symlink()
+        if not skip_stage and next_link.is_symlink():
+            try:
+                cur_next_abs = _validate_managed_rel_target(Path(native_eng["data_dir"]), os.readlink(next_link))
+                if cur_next_abs.is_dir() and (cur_next_abs / "bin" / "radiance").is_file():
+                    cur_next_ver = _detect_native_bundle_version(cur_next_abs, probe)
+                    if parse_semver(cur_next_ver) >= parse_semver(latest_ver):
+                        skip_stage = True
+            except (OSError, ValueError):
+                pass
+        if not skip_stage:
+            try:
+                staged_info = stage_native_release(
+                    probe,
+                    Path(native_eng["data_dir"]),
+                    tag=latest_tag,
+                    backend=native_eng["backend"],
+                    manifest=manifest,
+                    timeout=AUTO_UPDATE_TIMEOUT_SECONDS,
+                )
+                state["staged_version"] = latest_ver
+                state["staged_target"] = staged_info["rel_target"]
+                state["staged_sha256"] = staged_info["sha256"]
+            except Exception as exc:
+                state["last_error"] = f"background stage skipped: {exc}"
+
+    _write_update_state(state, state_path)
+    return {
+        "checked": True,
+        "offline": False,
+        "installed_engine_semver": local_ver,
+        "latest_engine_semver": latest_ver,
+        "latest_engine_tag": latest_tag,
+        "update_available": update_avail,
+        "abi_compatible": abi_ok,
+        "major_bump": major_bump,
+        "rollback_pinned": rollback_pinned,
+        "staged": staged_info,
+    }
 
 
 def _native_preexec_limits() -> None:
@@ -1937,13 +4341,83 @@ def _fit_badge(
     return "NEEDS MORE VRAM/RAM"
 
 
+def _resolve_auto_cuda_visible_devices(hw: Dict[str, Any], backend: str) -> Tuple[Optional[str], bool]:
+    if backend != "nvidia":
+        return None, False
+    nv_gpus = hw.get("nvidia_gpus") or []
+    supported_indices = [
+        int(g.get("index", i)) for i, g in enumerate(nv_gpus) if g.get("is_supported_cuda")
+    ]
+    user_cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if user_cvd is not None:
+        return user_cvd.strip(), False
+    if supported_indices and len(supported_indices) < len(nv_gpus):
+        return ",".join(str(i) for i in supported_indices), True
+    return None, False
+
+
 def cmd_list(args: argparse.Namespace, probe: SystemProbe) -> int:
-    manifest = load_local_manifest()
     mdir = default_models_dir(getattr(args, "models_dir", None))
+    offline = is_offline_mode(args)
+    refresh = bool(getattr(args, "refresh", False))
+    manifest_url = str(getattr(args, "manifest_url", DEFAULT_MANIFEST_URL))
+    manifest: Optional[Dict[str, Any]] = None
+    if not offline and (refresh or getattr(args, "command", None) == "models"):
+        refreshed_m, meta = load_manifest_with_refresh(
+            probe,
+            manifest_url=manifest_url,
+            offline=False,
+            force_refresh=refresh,
+            allow_network=True,
+        )
+        if meta.get("source") == "remote":
+            manifest = refreshed_m
+    if manifest is None:
+        manifest = load_local_manifest()
     hw = run_doctor_probe(probe, mdir)
 
+    profile_arg = getattr(args, "profile", None)
+    canon_profile: Optional[str] = None
+    if profile_arg is not None:
+        try:
+            canon_profile = normalize_workload_profile(profile_arg, manifest)
+        except ValueError as exc:
+            print(f"radiance-omni {getattr(args, 'command', 'list')}: error: {exc}", file=sys.stderr)
+            return 2
+
+    backend = str(hw.get("backend", "cpu"))
+    cuda_visible_devices, _ = _resolve_auto_cuda_visible_devices(hw, backend)
+
     if args.json:
-        print(json.dumps(manifest, indent=2))
+        if canon_profile is None:
+            print(json.dumps(manifest, indent=2))
+            return 0
+        payload = json.loads(json.dumps(manifest))
+        resolved_by_model: Dict[str, Dict[str, Any]] = {}
+        for m in manifest.get("models") or []:
+            vmap: Dict[str, Any] = {}
+            for vkey, vdata in (m.get("variants") or {}).items():
+                tp = _resolve_tp(
+                    None,
+                    {"model_id": m["id"], "default_tp": int(vdata.get("default_tp", 1))},
+                    hw,
+                    backend,
+                    cuda_visible_devices=cuda_visible_devices,
+                )
+                pr = resolve_workload_profile(canon_profile, manifest, m, vdata, hw, backend, tp=tp)
+                vmap[vkey] = {
+                    "profile": pr["profile"],
+                    "hardware_tier": pr["hardware_tier"],
+                    "tp": tp,
+                    "flags": dict(pr["flags"]),
+                    "disable_ttc": pr["disable_ttc"],
+                    "kvstream_active": pr["kvstream_active"],
+                    "notes": pr["notes"],
+                }
+            resolved_by_model[m["id"]] = vmap
+        payload["active_profile"] = canon_profile
+        payload["resolved_profiles"] = resolved_by_model
+        print(json.dumps(payload, indent=2))
         return 0
 
     print(f"Radiance Omni Curated .omni Catalog (engine v{manifest.get('latest_engine_semver', PINNED_ENGINE_SEMVER)})")
@@ -1952,7 +4426,11 @@ def cmd_list(args: argparse.Namespace, probe: SystemProbe) -> int:
             f"Detected hardware: {hw['gpu_count']}x {hw['backend'].upper()} "
             f"({hw['per_gpu_vram_gib']:.1f} GiB/card, {hw['total_vram_gib']:.1f} GiB total)"
         )
-    print("Pick whichever model fits your task & hardware — run with: radiance-omni run <alias> [--variant <v>]")
+    eff_profile = canon_profile or DEFAULT_WORKLOAD_PROFILE
+    profs = _effective_profiles_table(manifest)
+    pmeta = profs.get(eff_profile) or {}
+    print(f"Workload profile: {eff_profile} — {pmeta.get('description', '')}")
+    print("Pick whichever model fits your task & hardware — run with: radiance-omni run <alias> [--profile <p>] [--variant <v>]")
     print("=" * 94)
 
     for m in manifest.get("models") or []:
@@ -1967,7 +4445,19 @@ def cmd_list(args: argparse.Namespace, probe: SystemProbe) -> int:
                 f"    --variant {vkey:8s} | {v.get('hardware_tier', ''):22s} | {sz_str:10s} | "
                 f"[{badge}] | {v.get('filename', '')}"
             )
-    print("\nTip: pass `--dry-run` to inspect the exact Docker command before downloading or starting.")
+            if canon_profile is not None:
+                tp = _resolve_tp(
+                    None,
+                    {"model_id": m["id"], "default_tp": int(v.get("default_tp", 1))},
+                    hw,
+                    backend,
+                    cuda_visible_devices=cuda_visible_devices,
+                )
+                pr = resolve_workload_profile(canon_profile, manifest, m, v, hw, backend, tp=tp)
+                fstr = " ".join(f"{k} {val}" for k, val in pr["flags"].items()) or "(engine defaults)"
+                print(f"      profile={pr['profile']} ({pr['hardware_tier']}, TP={tp}): {fstr}")
+    print("\nProfiles: balanced (default), quality, multi-agent (aliases: heavy-multi-agent, agents), long-context")
+    print("Tip: pass `--dry-run` to inspect the exact command and resolved profile flags before starting.")
     return 0
 
 
@@ -2262,7 +4752,7 @@ def evaluate_updates(
             continue
         seen_update_keys.add(key)
 
-        min_eng = str(remote_var["min_engine_semver"])
+        min_eng = str(remote_var.get("min_engine_version") or remote_var.get("min_engine_semver") or "0.0.0")
         req_abi = int(remote_var["container_abi"])
         eng_ok = parse_semver(local_engine_semver) >= parse_semver(min_eng)
         abi_ok = local_container_abi == req_abi
@@ -2679,15 +5169,29 @@ def apply_delta_updates(
 
 def cmd_update(args: argparse.Namespace, probe: SystemProbe) -> int:
     mdir = default_models_dir(getattr(args, "models_dir", None))
-    res = evaluate_updates(
-        probe=probe,
-        manifest_url=args.manifest_url,
-        models_dir=mdir,
-        local_engine_semver=args.engine_version,
-        local_container_abi=args.container_abi,
-        timeout=3.0,
-        save_cache=bool(getattr(args, "refresh", False) or getattr(args, "apply", False)),
-    )
+    if is_offline_mode(args):
+        res: Dict[str, Any] = {
+            "offline": True,
+            "error": "offline mode enabled (--offline / RADIANCE_OMNI_OFFLINE=1)",
+            "manifest_url": args.manifest_url,
+            "local_engine_semver": args.engine_version,
+            "local_container_abi": args.container_abi,
+            "latest_engine_semver": None,
+            "engine_update_available": False,
+            "compatible_updates": [],
+            "engine_gated_updates": [],
+            "up_to_date": [],
+        }
+    else:
+        res = evaluate_updates(
+            probe=probe,
+            manifest_url=args.manifest_url,
+            models_dir=mdir,
+            local_engine_semver=args.engine_version,
+            local_container_abi=args.container_abi,
+            timeout=MANIFEST_FETCH_TIMEOUT_SECONDS,
+            save_cache=bool(getattr(args, "refresh", False) or getattr(args, "apply", False)),
+        )
 
     if getattr(args, "apply", False):
         return apply_delta_updates(res, args, probe, mdir)
@@ -2762,13 +5266,16 @@ def cmd_update(args: argparse.Namespace, probe: SystemProbe) -> int:
 
 
 def _select_auto_variant(
-    model: Dict[str, Any], hw: Dict[str, Any], models_dir: Path, probe: SystemProbe
+    model: Dict[str, Any],
+    hw: Dict[str, Any],
+    models_dir: Path,
+    probe: SystemProbe,
+    *,
+    prefer_higher_precision: bool = False,
 ) -> str:
     variants = model.get("variants") or {}
     mid = model["id"]
     per_vram = float(hw.get("per_gpu_vram_gib", 0.0))
-    total_vram = float(hw.get("total_vram_gib", 0.0))
-    gpu_count = int(hw.get("gpu_count", 0))
 
     if mid in ("muse", "qwen3.8-27b"):
         # 32gb requires >=30 GiB on a single card (TP=1); 16 GB / 24 GB / 2x 16 GB use fast 16gb variant
@@ -2783,7 +5290,8 @@ def _select_auto_variant(
             return "bf16ple"
         free_bytes = probe.disk_free_bytes(models_dir)
         free_gib = (free_bytes / (1024 ** 3)) if free_bytes is not None else 100.0
-        if per_vram >= 30.0 and free_gib >= 70.0:
+        min_disk = 62.0 if prefer_higher_precision else 70.0
+        if per_vram >= 30.0 and free_gib >= min_disk:
             return "bf16ple"
         return "fp8ple"
 
@@ -2810,6 +5318,7 @@ def resolve_model_spec(
     models_dir: Path,
     probe: SystemProbe,
     sha256_override: Optional[str] = None,
+    prefer_higher_precision: bool = False,
 ) -> Dict[str, Any]:
     """Resolve short alias, local .omni file, or HF repo/file specifier."""
     raw = (spec or "").strip()
@@ -2855,15 +5364,30 @@ def resolve_model_spec(
                         f"Unknown variant '{variant_arg}' for model '{model['id']}'. Valid variants: {valid}"
                     )
             else:
-                vkey = _select_auto_variant(model, hw, models_dir, probe)
+                vkey = _select_auto_variant(
+                    model,
+                    hw,
+                    models_dir,
+                    probe,
+                    prefer_higher_precision=prefer_higher_precision,
+                )
             vdata = variants[vkey]
             fname = validate_safe_omni_filename(vdata.get("filename"))
             target_path = _safe_target_in_models_dir(models_dir, fname)
+            min_eng_ver = str(
+                vdata.get("min_engine_version")
+                or vdata.get("min_engine_semver")
+                or model.get("min_engine_version")
+                or model.get("min_engine_semver")
+                or ""
+            )
             return {
                 "source": "catalog",
                 "model_id": model["id"],
                 "model_name": model.get("name", model["id"]),
+                "model_entry": model,
                 "variant": vkey,
+                "variant_entry": vdata,
                 "variant_label": vdata.get("label", vkey),
                 "filename": fname,
                 "local_path": target_path,
@@ -2872,6 +5396,9 @@ def resolve_model_spec(
                 "size_bytes": int(vdata.get("size_bytes", 0)),
                 "sha256": norm_sha_override or (str(vdata.get("sha256") or "").lower() or None),
                 "directory_sha256": vdata.get("directory_sha256"),
+                "min_engine_semver": vdata.get("min_engine_semver"),
+                "min_engine_version": min_eng_ver or None,
+                "container_abi": int(vdata.get("container_abi", CONTAINER_ABI)),
                 "default_tp": int(vdata.get("default_tp", 1)),
                 "min_vram_gb": float(vdata.get("min_vram_gb", 16)),
                 "recommended_vram_gb": float(vdata.get("recommended_vram_gb", vdata.get("min_vram_gb", 16))),
@@ -3163,6 +5690,9 @@ def build_docker_run_command(
     detach: bool,
     host: str = "127.0.0.1",
     cuda_visible_devices: Optional[str] = None,
+    *,
+    engine_flags: Optional[Sequence[Tuple[str, Optional[str]]]] = None,
+    config_yaml_path: Optional[Path] = None,
 ) -> List[str]:
     """Construct the hardened docker run command with all mandatory safety & GPU flags."""
     validate_safe_image_ref(image)
@@ -3230,6 +5760,17 @@ def build_docker_run_command(
 
     cmd.extend(["-v", f"{host_dir}:/models:ro"])
 
+    if config_yaml_path is not None:
+        abs_cfg = config_yaml_path.expanduser().resolve()
+        cfg_str = str(abs_cfg)
+        if ":" in cfg_str or any(ord(c) < 0x20 for c in cfg_str):
+            raise ValueError(f"Config file path contains unsupported characters for Docker bind mount: {cfg_str!r}")
+        # Bind-mount ONLY the single generated YAML config file (never expose sibling configs/secrets!).
+        cmd.extend(["-v", f"{cfg_str}:/run/radiance-omni/{abs_cfg.name}:ro"])
+        cmd.append(image)
+        cmd.extend(["--config", f"/run/radiance-omni/{abs_cfg.name}"])
+        return cmd
+
     # DirectOmni CLI arguments (loopback-bound by default; hats-tools-neutral defaults strictly OFF!)
     # In v3.2.0, --with-tools enables native C++ in-runtime `--omni-tools omni_5` directly inside
     # `radiance` on the SINGLE `--port` (zero Python proxy, works identically on FROM scratch AMD
@@ -3239,6 +5780,21 @@ def build_docker_run_command(
         rad_args.extend(["--tp", str(tp)])
     if with_tools:
         rad_args.extend(["--omni-tools", "omni_5"])
+    if engine_flags:
+        for flag, val in engine_flags:
+            if flag in ("--host", "--port", "--tp"):
+                continue
+            if flag == "--omni-tools" and with_tools:
+                idx = rad_args.index("--omni-tools")
+                if val is not None:
+                    rad_args[idx + 1] = val
+                continue
+            if flag == "--omni-no-kb":
+                rad_args.append("--omni-no-kb")
+                continue
+            rad_args.append(flag)
+            if val is not None:
+                rad_args.append(str(val))
 
     cmd.append(image)
     cmd.extend(rad_args[1:])  # ENTRYPOINT is already ["radiance"]
@@ -3410,23 +5966,105 @@ def _print_docker_pull_failure_hint(image: str, pull_rc: int) -> None:
         )
 
 
+def _print_engine_upgrade_gate(
+    gate: Dict[str, Any],
+    resolved: Dict[str, Any],
+    *,
+    use_native: bool,
+    backend: str,
+    manifest: Dict[str, Any],
+) -> None:
+    req = gate["required_engine_version"]
+    inst = gate["installed_engine_version"]
+    model_id = resolved.get("model_id", "model")
+    print(
+        f"radiance-omni run: engine upgrade required for {resolved.get('model_name', model_id)} "
+        f"({resolved.get('variant', 'default')}): {gate['reason']}.",
+        file=sys.stderr,
+    )
+    if gate.get("is_major_bump"):
+        print(
+            f"  Note: v{inst} -> v{req} is a breaking major version upgrade (requires explicit --allow-major).",
+            file=sys.stderr,
+        )
+    if use_native:
+        flag_major = " --allow-major" if gate.get("is_major_bump") else ""
+        print("  Upgrade cleanly with 1 command:", file=sys.stderr)
+        print(f"    radiance-omni self-update --apply{flag_major}", file=sys.stderr)
+        print(f"  Or upgrade and launch immediately:", file=sys.stderr)
+        print(f"    radiance-omni run {shlex.quote(str(model_id))} --auto-update-now{flag_major}", file=sys.stderr)
+    else:
+        images = manifest.get("images") or {}
+        latest_tag = str(manifest.get("latest_engine_tag") or f"v{req}")
+        img = (
+            images.get("nvidia", f"ghcr.io/rkcth/radiance-omni:cuda-{latest_tag}")
+            if backend == "nvidia"
+            else images.get("amd", f"ghcr.io/rkcth/radiance-omni:{latest_tag}")
+        )
+        print("  Upgrade your Docker engine image with 1 command:", file=sys.stderr)
+        print(f"    docker pull {img}", file=sys.stderr)
+        print(f"  Or run: radiance-omni self-update --apply", file=sys.stderr)
+
+
 def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
     mdir = default_models_dir(getattr(args, "models_dir", None))
+    offline = is_offline_mode(args)
+    runtime_pref = str(getattr(args, "runtime", "auto"))
 
-    # Optionally refresh manifest cache before resolving model
-    if getattr(args, "refresh", False) and not args.dry_run:
-        evaluate_updates(
-            probe=probe,
+    # 1. Zero-freeze next-launch swap of any already-staged native update (takes < 1 ms)
+    native_eng = _discover_native_engine(probe)
+    if (
+        not args.dry_run
+        and runtime_pref != "docker"
+        and not getattr(args, "image", None)
+        and native_eng is not None
+        and native_eng.get("data_dir") is not None
+    ):
+        ddir = Path(native_eng["data_dir"])
+        if (ddir / "current.next").is_symlink():
+            try:
+                bin_dir_raw = os.environ.get("RADIANCE_OMNI_BIN_DIR")
+                bin_dir = Path(bin_dir_raw).expanduser().resolve() if bin_dir_raw else (Path.home() / ".local" / "bin")
+                swapped = activate_staged_native_update(
+                    ddir,
+                    bin_dir=bin_dir,
+                    allow_major=bool(getattr(args, "allow_major", False)),
+                    allow_downgrade=False,
+                )
+                if swapped:
+                    print(
+                        f"[radiance-omni] Activated staged native update -> {swapped['current']} "
+                        f"(rollback anytime via `radiance-omni self-update --rollback`).",
+                        file=sys.stderr,
+                    )
+                    native_eng = _discover_native_engine(probe, data_dir_override=ddir)
+            except (OSError, ValueError) as exc:
+                print(f"[radiance-omni] Warning: could not activate staged update: {exc}", file=sys.stderr)
+
+    # 2. Zero-freeze manifest loading: normal launches read local/cached manifest in 0 ms
+    # (background worker refreshes stale manifest.json asynchronously); only explicit --refresh fetches synchronously.
+    manifest: Optional[Dict[str, Any]] = None
+    if bool(getattr(args, "refresh", False)) and not offline:
+        refreshed_m, meta = load_manifest_with_refresh(
+            probe,
             manifest_url=args.manifest_url,
-            models_dir=mdir,
-            local_engine_semver=PINNED_ENGINE_SEMVER,
-            local_container_abi=CONTAINER_ABI,
-            timeout=3.0,
-            save_cache=True,
+            offline=False,
+            force_refresh=True,
+            allow_network=True,
         )
-
-    manifest = load_local_manifest()
+        if meta.get("source") == "remote":
+            manifest = refreshed_m
+    if manifest is None:
+        manifest = load_local_manifest()
     hw = run_doctor_probe(probe, mdir)
+
+    try:
+        canon_profile = normalize_workload_profile(getattr(args, "profile", None), manifest)
+    except ValueError as exc:
+        print(f"radiance-omni run: error: {exc}", file=sys.stderr)
+        return 2
+    pdef_sel = _effective_profiles_table(manifest).get(canon_profile) or {}
+    prefer_precision = bool(pdef_sel.get("prefer_higher_precision_variant", False))
 
     try:
         resolved = resolve_model_spec(
@@ -3437,26 +6075,57 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
             mdir,
             probe,
             sha256_override=getattr(args, "sha256", None),
+            prefer_higher_precision=prefer_precision,
         )
     except ValueError as exc:
         print(f"radiance-omni run: error: {exc}", file=sys.stderr)
         return 2
 
+    # Parse --extra-arg early so overrides for --host/--port/--tp are strictly validated & honored in BOTH DirectOmni & YAML!
+    try:
+        parsed_extra_pairs = parse_extra_args(getattr(args, "extra_arg", None))
+    except ValueError as exc:
+        print(f"radiance-omni run: error: {exc}", file=sys.stderr)
+        return 2
+
+    eff_host = str(getattr(args, "host", "127.0.0.1"))
+    eff_port = int(args.port)
+    eff_tp_arg: Optional[int] = args.tp
+    filtered_extra_pairs: List[Tuple[str, Optional[str]]] = []
+    for ef, ev in parsed_extra_pairs:
+        if ef == "--host":
+            if ev is None:
+                print("radiance-omni run: error: --extra-arg --host requires a value", file=sys.stderr)
+                return 2
+            eff_host = ev
+            continue
+        if ef == "--port":
+            if ev is None or not ev.isdigit():
+                print(f"radiance-omni run: error: invalid --extra-arg --port value: {ev!r}", file=sys.stderr)
+                return 2
+            eff_port = int(ev)
+            continue
+        if ef == "--tp":
+            if ev is None or not ev.isdigit():
+                print(f"radiance-omni run: error: invalid --extra-arg --tp value: {ev!r}", file=sys.stderr)
+                return 2
+            eff_tp_arg = int(ev)
+            continue
+        filtered_extra_pairs.append((ef, ev))
+
     backend, image = _resolve_backend_and_image(args.backend, args.image, hw, manifest)
-    port = int(args.port)
+    port = eff_port
     if args.tools_port is not None:
         print(
             "radiance-omni: notice: --tools-port is deprecated and ignored in v3.2.0 — "
             f"native C++ omni_5 tools now run directly inside `radiance` on --port {port} "
-            f"(http://{getattr(args, 'host', '127.0.0.1')}:{port}/v1) with zero Python proxy.",
+            f"(http://{eff_host}:{port}/v1) with zero Python proxy.",
             file=sys.stderr,
         )
     tools_port = port
     container_name = args.name or f"radiance-omni-{port}"
-    host = str(getattr(args, "host", "127.0.0.1"))
-    runtime_pref = str(getattr(args, "runtime", "auto"))
+    host = eff_host
 
-    native_eng = _discover_native_engine(probe)
     use_native = False
     if runtime_pref == "native":
         if native_eng is None:
@@ -3490,26 +6159,138 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
         )
         return 2
 
-    # On heterogeneous NVIDIA hosts (e.g. RTX 3090 + RTX 4090), auto-filter CUDA_VISIBLE_DEVICES
-    # to supported Ada/Blackwell indices unless the user explicitly set CUDA_VISIBLE_DEVICES
-    # (including explicit empty "" to hide GPUs).
-    cuda_visible_devices: Optional[str] = None
-    auto_filtered_cuda = False
-    if backend == "nvidia":
-        nv_gpus = hw.get("nvidia_gpus") or []
-        supported_indices = [
-            int(g.get("index", i)) for i, g in enumerate(nv_gpus) if g.get("is_supported_cuda")
-        ]
-        user_cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
-        if user_cvd is not None:
-            cuda_visible_devices = user_cvd.strip()
-        elif supported_indices and len(supported_indices) < len(nv_gpus):
-            cuda_visible_devices = ",".join(str(i) for i in supported_indices)
-            auto_filtered_cuda = True
+    # Determine installed engine version for min_engine_version hard gate.
+    # For Docker mode:
+    # - If user explicitly pins an older image tag (< PINNED_ENGINE_SEMVER), honor that older version.
+    # - If image tag is newer than PINNED_ENGINE_SEMVER (from refreshed manifest or --image),
+    #   ONLY treat it as installed when `docker image inspect <image>` succeeds locally (so the gate
+    #   fires BEFORE pulling and unlocks immediately after `docker pull` / `self-update --apply`!).
+    pulled_already = False
+    eng_ver_override = getattr(args, "engine_version", None)
+    if eng_ver_override:
+        installed_engine_ver = str(eng_ver_override)
+    elif use_native and native_eng and native_eng.get("version"):
+        installed_engine_ver = str(native_eng["version"])
+    else:
+        img_ver = _extract_image_semver(image)
+        if img_ver and parse_semver(img_ver) < parse_semver(PINNED_ENGINE_SEMVER):
+            installed_engine_ver = img_ver
+        elif img_ver and parse_semver(img_ver) > parse_semver(PINNED_ENGINE_SEMVER):
+            if probe.which("docker") and probe.run_cmd(["docker", "image", "inspect", image], timeout=5.0).returncode == 0:
+                installed_engine_ver = img_ver
+            else:
+                installed_engine_ver = PINNED_ENGINE_SEMVER
+        else:
+            installed_engine_ver = PINNED_ENGINE_SEMVER
 
-    tp = _resolve_tp(args.tp, resolved, hw, backend, cuda_visible_devices=cuda_visible_devices)
+    gate = check_min_engine_version_gate(resolved, installed_engine_ver, CONTAINER_ABI)
+    if gate is not None and not args.dry_run and not getattr(args, "force", False):
+        if bool(getattr(args, "auto_update_now", False)) and not offline:
+            if gate["is_major_bump"] and not bool(getattr(args, "allow_major", False)):
+                _print_engine_upgrade_gate(gate, resolved, use_native=use_native, backend=backend, manifest=manifest)
+                return 2
+            if use_native and native_eng is not None and native_eng.get("data_dir") is None:
+                print(
+                    f"radiance-omni run: error: cannot auto-upgrade system-managed install at {native_eng['prefix']}. "
+                    f"Upgrade your system package (.deb) or install a user-managed native bundle via `install.sh --native`.",
+                    file=sys.stderr,
+                )
+                return 2
+            upd_ns = argparse.Namespace(
+                check=False,
+                stage=False,
+                apply=True,
+                rollback=False,
+                background_check=False,
+                detach_worker=False,
+                runtime="native" if use_native else "docker",
+                runtime_mode="native" if use_native else "docker",
+                json=False,
+                offline=False,
+                manifest_url=args.manifest_url,
+                data_dir=str(native_eng["data_dir"]) if (use_native and native_eng and native_eng.get("data_dir")) else None,
+                bin_dir=None,
+                backend=backend,
+                engine_version=installed_engine_ver,
+                allow_major=bool(getattr(args, "allow_major", False)),
+                tarball=None,
+                sha256=None,
+                repo=DEFAULT_REPO,
+            )
+            rc_upg = cmd_self_update(upd_ns, probe)
+            if rc_upg != 0:
+                return rc_upg
+            if use_native and native_eng and native_eng.get("data_dir"):
+                native_eng = _discover_native_engine(probe, data_dir_override=Path(native_eng["data_dir"]))
+                if native_eng and native_eng.get("version"):
+                    installed_engine_ver = str(native_eng["version"])
+            else:
+                manifest = load_local_manifest()
+                # Clear stale explicit --image after upgrading so the newly pulled manifest image is used!
+                backend, image = _resolve_backend_and_image(args.backend, None, hw, manifest)
+                installed_engine_ver = _extract_image_semver(image) or str(manifest.get("latest_engine_semver") or installed_engine_ver)
+                pulled_already = True
+            gate = check_min_engine_version_gate(resolved, installed_engine_ver, CONTAINER_ABI)
+            if gate is not None:
+                _print_engine_upgrade_gate(gate, resolved, use_native=use_native, backend=backend, manifest=manifest)
+                return 2
+        else:
+            _print_engine_upgrade_gate(gate, resolved, use_native=use_native, backend=backend, manifest=manifest)
+            return 2
 
+    cuda_visible_devices, auto_filtered_cuda = _resolve_auto_cuda_visible_devices(hw, backend)
+    tp = _resolve_tp(eff_tp_arg, resolved, hw, backend, cuda_visible_devices=cuda_visible_devices)
+
+    # Resolve two-layer manifest workload profile + merge explicit CLI & --extra-arg overrides
+    profile_res = resolve_workload_profile(
+        canon_profile,
+        manifest,
+        resolved.get("model_entry"),
+        resolved.get("variant_entry"),
+        hw,
+        backend,
+        tp=tp,
+    )
+    cli_overrides: Dict[str, Optional[str]] = {
+        "--max-num-seqs": str(args.max_num_seqs) if getattr(args, "max_num_seqs", None) is not None else None,
+        "--max-model-len": str(args.max_model_len) if getattr(args, "max_model_len", None) is not None else None,
+        "--kv-cache-dtype": getattr(args, "kv_cache_dtype", None),
+        "--mm-max-patches": str(args.mm_max_patches) if getattr(args, "mm_max_patches", None) is not None else None,
+        "--vision-tower-placement": getattr(args, "vision_tower_placement", None),
+    }
+    try:
+        rem_extra_strs = [f"{f}={v}" if v is not None else f for f, v in filtered_extra_pairs]
+        merged_flags, overridden_flags = merge_engine_flags(
+            profile_res["flags"],
+            cli_overrides=cli_overrides,
+            extra_args=rem_extra_strs,
+        )
+    except ValueError as exc:
+        print(f"radiance-omni run: error: {exc}", file=sys.stderr)
+        return 2
+
+    use_yaml = needs_yaml_config(merged_flags)
     model_path = Path(resolved["local_path"])
+    yaml_text: Optional[str] = None
+    cfg_path: Optional[Path] = None
+    if use_yaml:
+        runtime_model_str = str(model_path.expanduser().resolve()) if use_native else f"/models/{model_path.name}"
+        try:
+            yaml_text = render_runtime_yaml(
+                model_key=str(resolved.get("model_id", "default")),
+                model_path_str=runtime_model_str,
+                host=host,
+                port=port,
+                tp=tp,
+                with_tools=bool(args.with_tools),
+                engine_flags=merged_flags,
+            )
+        except ValueError as exc:
+            print(f"radiance-omni run: error: {exc}", file=sys.stderr)
+            return 2
+        safe_cfg = re.sub(r"[^A-Za-z0-9._-]+", "-", container_name).strip("-") or "runtime"
+        cfg_path = (default_cache_dir() / "configs" / f"{safe_cfg}.yaml")
+
     native_cmd: Optional[List[str]] = None
     docker_cmd: Optional[List[str]] = None
     try:
@@ -3525,6 +6306,8 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
                 host=host,
                 probe=probe,
                 dry_run=bool(args.dry_run),
+                engine_flags=None if use_yaml else merged_flags,
+                config_yaml_path=cfg_path if use_yaml else None,
             )
         else:
             docker_cmd = build_docker_run_command(
@@ -3539,6 +6322,8 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
                 detach=bool(args.detach),
                 host=host,
                 cuda_visible_devices=cuda_visible_devices,
+                engine_flags=None if use_yaml else merged_flags,
+                config_yaml_path=cfg_path if use_yaml else None,
             )
     except (ValueError, RuntimeError) as exc:
         print(f"radiance-omni run: error: {exc}", file=sys.stderr)
@@ -3555,6 +6340,24 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
         print("Radiance Omni Dry-Run Plan")
         print("=" * 78)
         print(f"  Model:        {resolved.get('model_name', resolved['model_id'])} (variant: {resolved['variant']})")
+        print(f"  Profile:      {profile_res['profile']} ({profile_res['label']}, tier={profile_res['hardware_tier']})")
+        if profile_res.get("disable_ttc"):
+            print("  TTC policy:   disabled (multi-agent throughput priority)")
+        if profile_res.get("kvstream_note"):
+            print(f"  KV stream:    {profile_res['kvstream_note']}")
+        for note in profile_res.get("notes") or []:
+            print(f"  Profile note: {note}")
+        if merged_flags:
+            print("  Profile flags:")
+            for flag, val in merged_flags:
+                fdisp = f"{flag} {val}" if val is not None else flag
+                if flag in overridden_flags:
+                    old_v, _new_v = overridden_flags[flag]
+                    print(f"    {fdisp}  (user override; profile default: {old_v})")
+                else:
+                    print(f"    {fdisp}")
+        if gate is not None:
+            print(f"  Engine Gate:  [ENGINE UPGRADE REQUIRED] {gate['reason']}")
         if not resolved.get("available_on_hf", True):
             print(
                 f"  Status:       [STAGED / LOCAL FILE REQUIRED] Not yet published on HF "
@@ -3580,6 +6383,10 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
         fit_err = _check_hardware_fit(resolved, hw, backend, tp=tp)
         if fit_err:
             print(f"  Warning:      {fit_err}")
+        if use_yaml and yaml_text is not None:
+            print(f"\nGenerated runtime config ({cfg_path}):")
+            for line in yaml_text.rstrip("\n").splitlines():
+                print(f"  {line}")
         print("\nResolved command:")
         if use_native:
             assert native_cmd is not None
@@ -3608,27 +6415,15 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
             print(f"radiance-omni run: error: {fit_err}", file=sys.stderr)
             return 1
 
-    # Quiet compatibility-gated update notification (100% silent unless compatible update ready)
-    if not args.no_update_check:
-        try:
-            upd = evaluate_updates(
-                probe=probe,
-                manifest_url=args.manifest_url,
-                models_dir=mdir,
-                local_engine_semver=PINNED_ENGINE_SEMVER,
-                local_container_abi=CONTAINER_ABI,
-                timeout=2.0,
-            )
-            if not upd["offline"] and upd["compatible_updates"]:
-                for item in upd["compatible_updates"]:
-                    if item["model_id"] == resolved["model_id"]:
-                        print(
-                            f"[radiance-omni] Compatible update available for {item['model_id']}: "
-                            f"{item['local_file']} -> {item['remote_file']} (v{item['remote_artifact_semver']}).",
-                            file=sys.stderr,
-                        )
-        except Exception:
-            pass
+    # Non-blocking cached update check (0 ms startup freeze; spawns detached background check at most 1x / 24h)
+    upd_notice = maybe_schedule_background_update_check(
+        args,
+        installed_engine_ver,
+        runtime_mode="native" if use_native else "docker",
+        native_data_dir=Path(native_eng["data_dir"]) if (use_native and native_eng and native_eng.get("data_dir")) else None,
+    )
+    if upd_notice:
+        print(upd_notice, file=sys.stderr)
 
     if use_native:
         assert native_eng is not None
@@ -3662,6 +6457,17 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
                 allow_unverified=bool(getattr(args, "allow_unverified", False)),
                 refresh=bool(getattr(args, "refresh", False)),
             )
+            if use_yaml:
+                yaml_text = render_runtime_yaml(
+                    model_key=str(resolved.get("model_id", "default")),
+                    model_path_str=str(ready_path.expanduser().resolve()),
+                    host=host,
+                    port=port,
+                    tp=tp,
+                    with_tools=bool(args.with_tools),
+                    engine_flags=merged_flags,
+                )
+                cfg_path = write_runtime_yaml(yaml_text, container_name)
             native_cmd = build_native_run_command(
                 radiance_bin=Path(native_eng["radiance"]),
                 model_path=ready_path,
@@ -3672,19 +6478,19 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
                 host=host,
                 probe=probe,
                 dry_run=False,
+                engine_flags=None if use_yaml else merged_flags,
+                config_yaml_path=cfg_path if use_yaml else None,
             )
         except (ValueError, FileNotFoundError, RuntimeError, OSError) as exc:
             print(f"radiance-omni run: error: {exc}", file=sys.stderr)
             return 1
 
-        print(f"Starting native Radiance Omni on http://{host}:{port} ...", flush=True)
+        print(f"Starting native Radiance Omni (profile={profile_res['profile']}) on http://{host}:{port} ...", flush=True)
         return int(subprocess.call(native_cmd, env=native_env, preexec_fn=_native_preexec_limits))
 
     if not probe.which("docker"):
         print("radiance-omni run: error: docker not found. Run `radiance-omni doctor` for install steps.", file=sys.stderr)
         return 1
-
-    pulled_already = False
 
     try:
         ready_path = ensure_model_downloaded(
@@ -3699,6 +6505,17 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
         return 1
 
     try:
+        if use_yaml:
+            yaml_text = render_runtime_yaml(
+                model_key=str(resolved.get("model_id", "default")),
+                model_path_str=f"/models/{ready_path.name}",
+                host=host,
+                port=port,
+                tp=tp,
+                with_tools=bool(args.with_tools),
+                engine_flags=merged_flags,
+            )
+            cfg_path = write_runtime_yaml(yaml_text, container_name)
         docker_cmd = build_docker_run_command(
             model_path=ready_path,
             backend=backend,
@@ -3711,6 +6528,8 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
             detach=bool(args.detach),
             host=host,
             cuda_visible_devices=cuda_visible_devices,
+            engine_flags=None if use_yaml else merged_flags,
+            config_yaml_path=cfg_path if use_yaml else None,
         )
     except ValueError as exc:
         print(f"radiance-omni run: error: {exc}", file=sys.stderr)
@@ -3723,10 +6542,471 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
             _print_docker_pull_failure_hint(image, pull_rc)
             return pull_rc
 
-    print(f"Starting Radiance Omni on http://{host}:{port} ...", flush=True)
+    print(f"Starting Radiance Omni (profile={profile_res['profile']}) on http://{host}:{port} ...", flush=True)
     if args.with_tools:
         print(f"Native C++ omni_5 offline KB & tools active directly on http://{host}:{port}/v1 (single port, zero Python proxy).", flush=True)
     return int(subprocess.call(docker_cmd))
+
+
+# ---------------------------------------------------------------------------
+# Engine Self-Update & Rollback commands (`radiance-omni self-update` / `rollback`)
+# ---------------------------------------------------------------------------
+
+
+def cmd_self_update(args: argparse.Namespace, probe: SystemProbe) -> int:
+    json_mode = bool(getattr(args, "json", False))
+    offline = is_offline_mode(args)
+    data_dir_arg = getattr(args, "data_dir", None)
+    data_dir_override = Path(data_dir_arg).expanduser().resolve() if data_dir_arg else None
+    bin_dir_arg = getattr(args, "bin_dir", None)
+    bin_dir = (
+        Path(bin_dir_arg).expanduser().resolve()
+        if bin_dir_arg
+        else Path(os.environ.get("RADIANCE_OMNI_BIN_DIR") or (Path.home() / ".local" / "bin")).expanduser().resolve()
+    )
+
+    if bool(getattr(args, "background_check", False)):
+        if is_auto_update_disabled(args):
+            return 0
+        if bool(getattr(args, "detach_worker", False)) and hasattr(os, "fork"):
+            try:
+                pid = os.fork()
+                if pid > 0:
+                    os._exit(0)
+            except OSError:
+                pass
+        rt_mode = str(getattr(args, "runtime_mode", "auto"))
+        run_background_update_check(
+            probe=probe,
+            manifest_url=args.manifest_url,
+            installed_engine_semver=getattr(args, "engine_version", None),
+            data_dir=data_dir_override,
+            stage_if_native=(rt_mode != "docker"),
+        )
+        return 0
+
+    native_eng = _discover_native_engine(probe, data_dir_override=data_dir_override)
+    managed_dir: Optional[Path] = (
+        data_dir_override
+        or (Path(native_eng["data_dir"]) if (native_eng and native_eng.get("data_dir")) else None)
+    )
+    if managed_dir is None:
+        cand_dd = default_native_data_dir()
+        if (cand_dd / "current").is_symlink() or (cand_dd / "previous").is_symlink() or (cand_dd / "current.next").is_symlink():
+            managed_dir = cand_dd
+
+    rt_pref = str(getattr(args, "runtime", None) or getattr(args, "runtime_mode", "auto"))
+    if rt_pref == "auto" and getattr(args, "runtime_mode", "auto") != "auto":
+        rt_pref = str(getattr(args, "runtime_mode"))
+
+    if rt_pref == "docker":
+        is_native = False
+    elif rt_pref == "native":
+        is_native = True
+    else:
+        is_native = (
+            native_eng is not None
+            or (managed_dir is not None and (managed_dir / "current").is_symlink())
+            or bool(getattr(args, "tarball", None))
+        )
+
+    # --rollback
+    if bool(getattr(args, "rollback", False)):
+        if is_native and managed_dir is not None and (managed_dir / "previous").is_symlink():
+            try:
+                rb = rollback_native_update(managed_dir, bin_dir=bin_dir)
+            except (OSError, ValueError) as exc:
+                if json_mode:
+                    print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+                else:
+                    print(f"radiance-omni self-update --rollback: error: {exc}", file=sys.stderr)
+                return 1
+            if json_mode:
+                print(json.dumps({"ok": True, "runtime": "native", **rb}, indent=2))
+            else:
+                print(f"Rolled back native Radiance Omni: {managed_dir}/current -> {rb['current']}")
+            return 0
+        # Docker rollback guidance (or missing native previous)
+        if is_native:
+            msg = f"No previous native release found to roll back in {managed_dir or default_native_data_dir()}."
+            if json_mode:
+                print(json.dumps({"ok": False, "runtime": "native", "error": msg}, indent=2))
+            else:
+                print(f"radiance-omni self-update --rollback: error: {msg}", file=sys.stderr)
+            return 1
+        docker_hint = f"radiance-omni run <model> --image ghcr.io/rkcth/radiance-omni:{PINNED_ENGINE_TAG}"
+        if json_mode:
+            print(json.dumps({"ok": True, "runtime": "docker", "rollback_command": docker_hint}, indent=2))
+        else:
+            print("Docker installs use immutable pinned release tags. Roll back by specifying the prior tag:")
+            print(f"  {docker_hint}")
+        return 0
+
+    installed_ver = str(
+        getattr(args, "engine_version", None)
+        or (native_eng["version"] if (is_native and native_eng and native_eng.get("version")) else PINNED_ENGINE_SEMVER)
+    )
+    backend_arg = getattr(args, "backend", "auto")
+    if backend_arg != "auto":
+        eff_backend = backend_arg
+    elif native_eng is not None:
+        eff_backend = native_eng["backend"]
+    else:
+        hw = run_doctor_probe(probe, default_models_dir())
+        eff_backend = str(hw.get("backend", "cpu"))
+
+    # If --apply on native with an already-staged `current.next` and no explicit --tarball:
+    # enforce --allow-major on the staged version, and activate immediately when offline or >= latest!
+    if (
+        bool(getattr(args, "apply", False))
+        and is_native
+        and managed_dir is not None
+        and (managed_dir / "current.next").is_symlink()
+        and not getattr(args, "tarball", None)
+    ):
+        staged_ver = installed_ver
+        try:
+            next_rel = os.readlink(managed_dir / "current.next")
+            next_abs = _validate_managed_rel_target(managed_dir, next_rel)
+            staged_ver = _detect_native_bundle_version(next_abs, probe)
+        except (OSError, ValueError) as exc:
+            if json_mode:
+                print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            else:
+                print(f"radiance-omni self-update --apply: error: {exc}", file=sys.stderr)
+            return 1
+        if _is_major_bump(installed_ver, staged_ver) and not bool(getattr(args, "allow_major", False)):
+            msg = (
+                f"Refusing automatic major version upgrade v{installed_ver} -> v{staged_ver} "
+                f"without explicit --allow-major."
+            )
+            if json_mode:
+                print(json.dumps({"ok": False, "major_bump": True, "error": msg}, indent=2))
+            else:
+                print(f"radiance-omni self-update: {msg}", file=sys.stderr)
+            return 2
+
+        activate_existing = offline
+        if not activate_existing:
+            try:
+                raw_m = probe.fetch_url(args.manifest_url, timeout=AUTO_UPDATE_TIMEOUT_SECONDS)
+                rem_m = validate_manifest(json.loads(raw_m.decode("utf-8")))
+                if parse_semver(staged_ver) >= parse_semver(str(rem_m["latest_engine_semver"])):
+                    activate_existing = True
+            except Exception:
+                # Offline/unreachable remote: still activate already-verified local staged bundle!
+                activate_existing = True
+        if activate_existing:
+            try:
+                act = activate_staged_native_update(
+                    managed_dir,
+                    bin_dir=bin_dir,
+                    allow_major=bool(getattr(args, "allow_major", False)),
+                    allow_downgrade=True,
+                )
+            except (OSError, ValueError) as exc:
+                if json_mode:
+                    print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+                else:
+                    print(f"radiance-omni self-update --apply: error: {exc}", file=sys.stderr)
+                return 1
+            if json_mode:
+                print(json.dumps({"ok": True, "runtime": "native", **(act or {})}, indent=2))
+            else:
+                assert act is not None
+                print(f"Activated staged native release: {managed_dir}/current -> {act['current']}")
+                if act.get("previous"):
+                    print(f"Previous release kept for 1-command rollback (`radiance-omni self-update --rollback`): {act['previous']}")
+            return 0
+
+    # Fail fast before network/tarball work if this is a system-managed (/opt .deb) install without --data-dir.
+    want_stage = bool(getattr(args, "stage", False))
+    want_apply = bool(getattr(args, "apply", False))
+    tarball_src = getattr(args, "tarball", None)
+    if (want_stage or want_apply or tarball_src) and is_native and native_eng is not None and native_eng.get("data_dir") is None and not data_dir_arg:
+        msg = (
+            f"Cannot self-update system-managed install at {native_eng['prefix']}. "
+            f"Upgrade your system package (.deb) or pass --data-dir for a user-managed native install."
+        )
+        if json_mode:
+            print(json.dumps({"ok": False, "runtime": "native", "error": msg}, indent=2))
+        else:
+            print(f"radiance-omni self-update: error: {msg}", file=sys.stderr)
+        return 2
+
+    # Local --tarball staging/apply works even when offline!
+    if tarball_src:
+        target_dd = managed_dir or default_native_data_dir(data_dir_arg)
+        try:
+            staged = stage_native_release(
+                probe,
+                target_dd,
+                tag=PINNED_ENGINE_TAG,
+                backend=eff_backend if eff_backend in ("nvidia", "amd", "cuda12", "rocm") else "cuda12",
+                repo=str(getattr(args, "repo", DEFAULT_REPO)),
+                tarball_src=tarball_src,
+                expected_sha256=getattr(args, "sha256", None),
+            )
+            result: Dict[str, Any] = {"ok": True, "runtime": "native", **staged}
+            if bool(getattr(args, "apply", False)):
+                act = activate_staged_native_update(
+                    target_dd,
+                    bin_dir=bin_dir,
+                    allow_major=bool(getattr(args, "allow_major", False)),
+                    allow_downgrade=True,
+                )
+                result["activated"] = act
+        except (OSError, ValueError, RuntimeError) as exc:
+            if json_mode:
+                print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            else:
+                print(f"radiance-omni self-update: error: {exc}", file=sys.stderr)
+            return 1
+        if json_mode:
+            print(json.dumps(result, indent=2))
+        elif bool(getattr(args, "apply", False)):
+            print(f"Applied native update -> {staged['rel_target']} (SHA-256: {staged['sha256']})")
+        else:
+            print(f"Staged native update -> {target_dd}/current.next -> {staged['rel_target']} (activates on next launch)")
+        return 0
+
+    # Fetch manifest (strictly respecting --offline)
+    manifest: Optional[Dict[str, Any]] = None
+    fetch_err: Optional[str] = None
+    if offline:
+        fetch_err = "offline mode enabled (--offline / RADIANCE_OMNI_OFFLINE=1)"
+    else:
+        try:
+            raw = probe.fetch_url(args.manifest_url, timeout=AUTO_UPDATE_TIMEOUT_SECONDS)
+            manifest = validate_manifest(json.loads(raw.decode("utf-8")))
+            if manifest.get("container_abi") == CONTAINER_ABI and _manifest_version_key(manifest) >= _manifest_version_key(EMBEDDED_MANIFEST):
+                _save_manifest_cache(manifest)
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            TimeoutError,
+            OSError,
+            ValueError,
+            json.JSONDecodeError,
+        ) as exc:
+            fetch_err = str(exc)
+
+    staged_next = (
+        os.readlink(managed_dir / "current.next")
+        if (is_native and managed_dir is not None and (managed_dir / "current.next").is_symlink())
+        else None
+    )
+
+    if manifest is None:
+        info = {
+            "ok": not (bool(getattr(args, "stage", False)) or bool(getattr(args, "apply", False))),
+            "offline": True,
+            "error": fetch_err,
+            "runtime": "native" if is_native else "docker",
+            "installed_engine_semver": installed_ver,
+            "staged_next": staged_next,
+        }
+        if json_mode:
+            print(json.dumps(info, indent=2))
+        else:
+            print(f"Self-update check skipped (offline / unreachable: {fetch_err}).")
+        return 0 if info["ok"] else 1
+
+    latest_ver = str(manifest["latest_engine_semver"])
+    latest_tag = str(manifest.get("latest_engine_tag") or f"v{latest_ver}")
+    abi_ok = manifest.get("container_abi") == CONTAINER_ABI
+    images = manifest.get("images") or {}
+    if eff_backend == "nvidia":
+        docker_img = str(images.get("nvidia", f"ghcr.io/rkcth/radiance-omni:cuda-{latest_tag}"))
+    elif eff_backend == "cpu":
+        docker_img = str(images.get("cpu", f"ghcr.io/rkcth/radiance-omni:{latest_tag}"))
+    else:
+        docker_img = str(images.get("amd", f"ghcr.io/rkcth/radiance-omni:{latest_tag}"))
+
+    # Mirror cmd_run in Docker mode: if latest docker_img is already present locally, report its semver as installed.
+    if not is_native and not getattr(args, "engine_version", None) and probe.which("docker"):
+        img_ver = _extract_image_semver(docker_img)
+        if img_ver and parse_semver(img_ver) > parse_semver(installed_ver):
+            insp = probe.run_cmd(["docker", "image", "inspect", docker_img], timeout=3.0)
+            if insp.returncode == 0:
+                installed_ver = img_ver
+
+    update_avail = parse_semver(latest_ver) > parse_semver(installed_ver)
+    major_bump = _is_major_bump(installed_ver, latest_ver)
+
+    # Record fresh check in update_state.json
+    st = _read_update_state()
+    st.update(
+        {
+            "last_check_epoch": time.time(),
+            "installed_engine_semver": installed_ver,
+            "latest_engine_semver": latest_ver,
+            "latest_engine_tag": latest_tag,
+            "last_error": None,
+        }
+    )
+    _write_update_state(st)
+
+    # --stage or --apply
+    if want_stage or want_apply:
+        if not update_avail:
+            msg = f"Radiance Omni engine is already up to date (v{installed_ver})."
+            if json_mode:
+                print(json.dumps({"ok": True, "up_to_date": True, "installed_engine_semver": installed_ver, "latest_engine_semver": latest_ver}, indent=2))
+            else:
+                print(msg)
+            return 0
+        if (major_bump or not abi_ok) and not bool(getattr(args, "allow_major", False)):
+            reason = (
+                f"major version upgrade v{installed_ver} -> v{latest_ver}"
+                if major_bump
+                else f"breaking container_abi change ({CONTAINER_ABI} -> {manifest.get('container_abi')})"
+            )
+            msg = f"Refusing automatic {reason} without explicit --allow-major."
+            if json_mode:
+                print(json.dumps({"ok": False, "major_bump": major_bump, "abi_compatible": abi_ok, "error": msg}, indent=2))
+            else:
+                print(f"radiance-omni self-update: {msg}", file=sys.stderr)
+            return 2
+
+        if is_native:
+            if native_eng is not None and native_eng.get("data_dir") is None and not data_dir_arg:
+                msg = (
+                    f"Cannot self-update system-managed install at {native_eng['prefix']}. "
+                    f"Upgrade your system package (.deb) or pass --data-dir for a user-managed native install."
+                )
+                if json_mode:
+                    print(json.dumps({"ok": False, "runtime": "native", "error": msg}, indent=2))
+                else:
+                    print(f"radiance-omni self-update: error: {msg}", file=sys.stderr)
+                return 2
+            target_dd = managed_dir or default_native_data_dir(data_dir_arg)
+            try:
+                staged = stage_native_release(
+                    probe,
+                    target_dd,
+                    tag=latest_tag,
+                    backend=eff_backend,
+                    repo=str(getattr(args, "repo", DEFAULT_REPO)),
+                    manifest=manifest,
+                    timeout=15.0,
+                )
+                st["staged_version"] = latest_ver
+                st["staged_target"] = staged["rel_target"]
+                st["staged_sha256"] = staged["sha256"]
+                _write_update_state(st)
+                out_obj: Dict[str, Any] = {"ok": True, "runtime": "native", **staged}
+                if want_apply:
+                    act = activate_staged_native_update(
+                        target_dd,
+                        bin_dir=bin_dir,
+                        allow_major=bool(getattr(args, "allow_major", False)),
+                    )
+                    out_obj["activated"] = act
+            except (OSError, ValueError, RuntimeError, urllib.error.URLError) as exc:
+                if json_mode:
+                    print(json.dumps({"ok": False, "runtime": "native", "error": str(exc)}, indent=2))
+                else:
+                    print(f"radiance-omni self-update: error: {exc}", file=sys.stderr)
+                return 1
+            if json_mode:
+                print(json.dumps(out_obj, indent=2))
+            elif want_apply:
+                print(f"Upgraded native Radiance Omni: v{installed_ver} -> v{latest_ver} ({staged['rel_target']})")
+                print("Rollback anytime with: radiance-omni self-update --rollback")
+            else:
+                print(f"Staged native update v{latest_ver} -> {target_dd}/current.next (activates automatically on next launch)")
+            return 0
+
+        # Docker runtime
+        if want_stage and not want_apply:
+            if json_mode:
+                print(json.dumps({"ok": True, "runtime": "docker", "pull_command": f"docker pull {docker_img}", "image": docker_img}, indent=2))
+            else:
+                print(f"Docker update available (v{installed_ver} -> v{latest_ver}). Pull pinned image with:")
+                print(f"  docker pull {docker_img}")
+            return 0
+        if not probe.which("docker"):
+            msg = "docker CLI not found"
+            if json_mode:
+                print(json.dumps({"ok": False, "runtime": "docker", "error": msg}, indent=2))
+            else:
+                print(f"radiance-omni self-update --apply: error: {msg}", file=sys.stderr)
+            return 1
+        pull_res = probe.run_cmd(["docker", "pull", docker_img], timeout=600.0)
+        if pull_res.returncode != 0:
+            msg = f"docker pull {docker_img} failed (exit {pull_res.returncode}): {pull_res.stderr.strip()}"
+            if json_mode:
+                print(json.dumps({"ok": False, "runtime": "docker", "error": msg, "image": docker_img}, indent=2))
+            else:
+                print(f"radiance-omni self-update --apply: error: {msg}", file=sys.stderr)
+            return pull_res.returncode
+        st["installed_engine_semver"] = latest_ver
+        st.pop("staged_version", None)
+        st.pop("staged_target", None)
+        st.pop("staged_sha256", None)
+        _write_update_state(st)
+        if json_mode:
+            print(json.dumps({"ok": True, "runtime": "docker", "pulled": True, "image": docker_img, "latest_engine_semver": latest_ver}, indent=2))
+        else:
+            print(f"Pulled updated Radiance Omni Docker image: {docker_img}")
+        return 0
+
+    # Default: --check
+    check_payload = {
+        "ok": True,
+        "offline": False,
+        "runtime": "native" if is_native else "docker",
+        "installed_engine_semver": installed_ver,
+        "latest_engine_semver": latest_ver,
+        "latest_engine_tag": latest_tag,
+        "update_available": update_avail,
+        "abi_compatible": abi_ok,
+        "major_bump": major_bump,
+        "staged_next": staged_next,
+        "docker_image": docker_img,
+    }
+    if json_mode:
+        print(json.dumps(check_payload, indent=2))
+        return 0
+    print(f"Radiance Omni Engine Self-Update ({check_payload['runtime']} runtime)")
+    print(f"  Installed: v{installed_ver}")
+    print(f"  Latest:    v{latest_ver} ({latest_tag})")
+    if staged_next:
+        print(f"  Staged:    {staged_next} (ready for atomic swap on next launch or `radiance-omni self-update --apply`)")
+    if update_avail:
+        if major_bump or not abi_ok:
+            label = "MAJOR UPDATE AVAILABLE" if major_bump else "BREAKING ABI UPDATE AVAILABLE"
+            print(f"  Status:    {label} (requires explicit `radiance-omni self-update --apply --allow-major`)")
+        elif is_native:
+            print("  Status:    Update available — run `radiance-omni self-update --stage` or `radiance-omni self-update --apply`.")
+        else:
+            print(f"  Status:    Update available — run `radiance-omni self-update --apply` (pulls `{docker_img}`).")
+    else:
+        print("  Status:    Up to date.")
+    return 0
+
+
+def cmd_rollback(args: argparse.Namespace, probe: SystemProbe) -> int:
+    rb_ns = argparse.Namespace(
+        rollback=True,
+        check=False,
+        stage=False,
+        apply=False,
+        background_check=False,
+        json=bool(getattr(args, "json", False)),
+        offline=True,
+        data_dir=getattr(args, "data_dir", None),
+        bin_dir=getattr(args, "bin_dir", None),
+        manifest_url=DEFAULT_MANIFEST_URL,
+        backend="auto",
+        engine_version=None,
+        allow_major=False,
+        tarball=None,
+        sha256=None,
+        repo=DEFAULT_REPO,
+    )
+    return cmd_self_update(rb_ns, probe)
 
 
 # ---------------------------------------------------------------------------
@@ -3748,21 +7028,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--brief", action="store_true", help="Compact summary for quick post-install checks.")
     p_doc.add_argument("--models-dir", default=None, help="Model cache directory to check disk space on.")
 
-    # list
-    p_list = sub.add_parser("list", help="List curated v3.2.0 .omni bundles, VRAM tiers, and highlights.")
-    p_list.add_argument("--json", action="store_true", help="Output catalog as JSON.")
-    p_list.add_argument("--models-dir", default=None, help=argparse.SUPPRESS)
+    # list / models
+    for cmd_name, help_text in (
+        ("list", "List curated .omni bundles, VRAM tiers, workload profiles, and highlights."),
+        ("models", "List curated .omni models and resolved workload profile settings (alias for list)."),
+    ):
+        p_list = sub.add_parser(cmd_name, help=help_text)
+        p_list.add_argument("--profile", default=None, help="Show resolved settings for workload profile (balanced|quality|multi-agent|long-context; aliases: heavy-multi-agent, agents).")
+        p_list.add_argument("--json", action="store_true", help="Output catalog as JSON.")
+        p_list.add_argument("--offline", action="store_true", help="Do not fetch remote manifest; use cached or bundled manifest only.")
+        p_list.add_argument("--refresh", action="store_true", help="Force refresh cached manifest from GitHub.")
+        p_list.add_argument("--manifest-url", default=DEFAULT_MANIFEST_URL, help=argparse.SUPPRESS)
+        p_list.add_argument("--models-dir", default=None, help=argparse.SUPPRESS)
 
     # run
     p_run = sub.add_parser("run", help="Download (with SHA-256 verification) and run a .omni model.")
     p_run.add_argument("model", help="Short alias (e.g. muse, nemochonk, qwen3.8-27b, qwen4), org/repo:file.omni, or local .omni path.")
+    p_run.add_argument("--profile", default=DEFAULT_WORKLOAD_PROFILE, help="Workload profile: balanced (default), quality, multi-agent (aliases: heavy-multi-agent, agents), or long-context.")
     p_run.add_argument("--host", default="127.0.0.1", help="Bind address for engine (default: 127.0.0.1).")
     p_run.add_argument("--port", type=int, default=8000, help="Radiance server port (default: 8000).")
     p_run.add_argument("--tools-port", type=int, default=None, help="[Deprecated no-op in v3.2.0] Native omni_5 tools now run directly on --port.")
     p_run.add_argument("--variant", default=None, help="Explicit model variant (e.g. 16gb, 32gb, bf16ple, fp8ple).")
     p_run.add_argument("--tp", type=int, default=None, help="Tensor parallelism degree (1..16).")
+    p_run.add_argument("--max-num-seqs", type=int, default=None, help="Override profile max concurrent sequences (--max-num-seqs).")
+    p_run.add_argument("--max-model-len", type=int, default=None, help="Override profile max context length (--max-model-len).")
+    p_run.add_argument("--kv-cache-dtype", default=None, help="Override profile KV cache dtype (e.g. bf16, i8, i6-4r, i6r, i4r, fp8).")
+    p_run.add_argument("--mm-max-patches", type=int, default=None, help="Override profile vision max patches (--mm-max-patches).")
+    p_run.add_argument("--vision-tower-placement", choices=("ram", "vram"), default=None, help="Override profile vision tower placement (ram|vram).")
+    p_run.add_argument("--extra-arg", action="append", default=None, help="Extra engine flag override (repeatable, e.g. --extra-arg='--kv-cache-dtype bf16'); always overrides profile defaults.")
     p_run.add_argument("--with-tools", action="store_true", help="Enable native C++ in-runtime omni_5 offline KB/tools directly on --port (zero Python proxy).")
-    p_run.add_argument("--dry-run", action="store_true", help="Print resolved model, image, and docker command without running.")
+    p_run.add_argument("--dry-run", action="store_true", help="Print resolved model, profile flags, image, and command without running.")
     p_run.add_argument("--no-pull", action="store_true", help="Skip `docker pull` before launching.")
     p_run.add_argument("--models-dir", default=None, help="Directory for cached .omni models (default: ~/.cache/radiance-omni/models).")
     p_run.add_argument("--backend", choices=("auto", "amd", "nvidia", "cpu"), default="auto", help="Override detected GPU backend.")
@@ -3774,8 +7069,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--sha256", default=None, help="Expected 64-hex SHA-256 digest for custom HF/URL .omni artifacts.")
     p_run.add_argument("--allow-unverified", action="store_true", help="Allow launching a custom non-catalog .omni without SHA-256 verification.")
     p_run.add_argument("--refresh", action="store_true", help="Refresh manifest cache and atomically replace outdated same-filename .omni files.")
-    p_run.add_argument("--force", action="store_true", help="Bypass preflight doctor/VRAM fit gates.")
-    p_run.add_argument("--no-update-check", action="store_true", help="Skip quiet startup update check.")
+    p_run.add_argument("--force", action="store_true", help="Bypass preflight doctor/VRAM/engine-version fit gates.")
+    p_run.add_argument("--offline", action="store_true", help="Disable all network manifest refresh & background update checks.")
+    p_run.add_argument("--no-auto-update", action="store_true", help="Skip non-blocking background auto-update check.")
+    p_run.add_argument("--auto-update-now", action="store_true", help="Automatically upgrade engine in foreground when a model requires a newer min_engine_version.")
+    p_run.add_argument("--allow-major", action="store_true", help="Allow major version upgrade (e.g. v3.x -> v4.0) with --auto-update-now.")
+    p_run.add_argument("--no-update-check", action="store_true", help="Skip quiet startup update check (alias for --no-auto-update).")
+    p_run.add_argument("--engine-version", default=None, help=argparse.SUPPRESS)
     p_run.add_argument("--manifest-url", default=DEFAULT_MANIFEST_URL, help=argparse.SUPPRESS)
 
     # update
@@ -3787,7 +7087,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_upd.add_argument("--force", action="store_true", help="Allow overwriting target file when filename changes during --apply.")
     p_upd.add_argument("--fast-weights-check", action="store_true", help="Allow verified sidecar fast-path in omni-cvec patch.")
     p_upd.add_argument("--runtime", choices=("auto", "native", "docker"), default="auto", help="Runtime for omni-cvec patch during --apply.")
-    p_upd.add_argument("--refresh", action="store_true", help="Update the local cached omni_manifest.json when compatible.")
+    p_upd.add_argument("--refresh", action="store_true", help="Update the local cached manifest when compatible.")
+    p_upd.add_argument("--offline", action="store_true", help="Do not contact the network.")
     p_upd.add_argument("--quiet", action="store_true", help="Stay 100%% silent unless a strictly compatible .omni update exists.")
     p_upd.add_argument("--json", action="store_true", help="Output update status as JSON.")
     p_upd.add_argument("--manifest-url", default=DEFAULT_MANIFEST_URL, help="Manifest JSON URL.")
@@ -3795,22 +7096,74 @@ def build_parser() -> argparse.ArgumentParser:
     p_upd.add_argument("--container-abi", type=int, default=CONTAINER_ABI, help="Override local .omni container ABI.")
     p_upd.add_argument("--models-dir", default=None, help="Model directory to scan for local .omni files.")
 
+    # self-update
+    p_self = sub.add_parser("self-update", help="Check, stage, apply, or roll back Radiance Omni engine releases (native & Docker).")
+    p_self.add_argument("--check", action="store_true", help="Check installed vs latest engine release and staged status.")
+    p_self.add_argument("--stage", action="store_true", help="Download, SHA-256 verify, and stage native update into current.next for next-launch swap.")
+    p_self.add_argument("--apply", action="store_true", help="Activate staged native update (or download+swap now), or pull updated Docker image.")
+    p_self.add_argument("--rollback", action="store_true", help="Atomically roll back native current symlink to previous release.")
+    p_self.add_argument("--background-check", action="store_true", help=argparse.SUPPRESS)
+    p_self.add_argument("--detach-worker", action="store_true", help=argparse.SUPPRESS)
+    p_self.add_argument("--runtime-mode", choices=("auto", "native", "docker"), default="auto", help=argparse.SUPPRESS)
+    p_self.add_argument("--offline", action="store_true", help="Do not contact the network.")
+    p_self.add_argument("--json", action="store_true", help="Output structured JSON.")
+    p_self.add_argument("--allow-major", action="store_true", help="Explicitly opt in to breaking major version upgrades (e.g. v3.x -> v4.0).")
+    p_self.add_argument("--data-dir", default=None, help="Native install root (default: ~/.local/share/radiance-omni or ~/.local/opt/radiance-omni).")
+    p_self.add_argument("--bin-dir", default=None, help="Managed bin directory for symlink refresh.")
+    p_self.add_argument("--runtime", choices=("auto", "native", "docker"), default="auto", help="Target runtime (auto, native, or docker).")
+    p_self.add_argument("--backend", choices=("auto", "amd", "nvidia", "cuda12", "rocm"), default="auto", help="Backend override for native tarball selection.")
+    p_self.add_argument("--tarball", default=None, help="Explicit local or HTTPS .tar.zst bundle to stage/apply.")
+    p_self.add_argument("--sha256", default=None, help="Expected 64-hex SHA-256 digest for --tarball.")
+    p_self.add_argument("--repo", default=DEFAULT_REPO, help=argparse.SUPPRESS)
+    p_self.add_argument("--engine-version", default=None, help=argparse.SUPPRESS)
+    p_self.add_argument("--manifest-url", default=DEFAULT_MANIFEST_URL, help=argparse.SUPPRESS)
+
+    # rollback (1-command convenience alias for self-update --rollback)
+    p_rb = sub.add_parser("rollback", help="Atomically roll back native Radiance Omni install to the previous release.")
+    p_rb.add_argument("--json", action="store_true", help="Output structured JSON.")
+    p_rb.add_argument("--data-dir", default=None, help="Native install root.")
+    p_rb.add_argument("--bin-dir", default=None, help="Managed bin directory.")
+
     return ap
+
+
+def _preprocess_extra_arg_argv(argv: Sequence[str]) -> List[str]:
+    """Allow `--extra-arg --flag` (value starting with `--`) without argparse choking on leading dashes."""
+    raw = list(argv)
+    out: List[str] = []
+    idx = 0
+    while idx < len(raw):
+        tok = raw[idx]
+        if tok == "--":
+            out.extend(raw[idx:])
+            break
+        if tok == "--extra-arg" and idx + 1 < len(raw):
+            out.append(f"--extra-arg={raw[idx + 1]}")
+            idx += 2
+            continue
+        out.append(tok)
+        idx += 1
+    return out
 
 
 def main(argv: Optional[Sequence[str]] = None, probe: Optional[SystemProbe] = None) -> int:
     ap = build_parser()
-    args = ap.parse_args(argv)
+    raw_argv = list(sys.argv[1:]) if argv is None else list(argv)
+    args = ap.parse_args(_preprocess_extra_arg_argv(raw_argv))
     p = probe or SystemProbe()
 
     if args.command == "doctor":
         return cmd_doctor(args, p)
-    if args.command == "list":
+    if args.command in ("list", "models"):
         return cmd_list(args, p)
     if args.command == "run":
         return cmd_run(args, p)
     if args.command == "update":
         return cmd_update(args, p)
+    if args.command == "self-update":
+        return cmd_self_update(args, p)
+    if args.command == "rollback":
+        return cmd_rollback(args, p)
 
     ap.print_help()
     return 0
