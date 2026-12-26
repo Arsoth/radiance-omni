@@ -5397,6 +5397,14 @@ const RadBatch* Scheduler::step(int* status) {
 }
 
 /* ------------------------------------------------------------------ media */
+bool Scheduler::prefill_active_locked() const {
+    for (int32_t slot : running_) {
+        const SchedReq& s = *reqs_[(size_t)slot];
+        if (s.req && s.req->n_computed < (int64_t)s.req->prompt.size()) return true;
+    }
+    return false;
+}
+
 bool Scheduler::prefill_continues() const {
     std::lock_guard<std::mutex> lk(mu_);
     /* Only the step being released has a plan to read. Between a commit and the next step (an

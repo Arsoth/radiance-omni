@@ -737,6 +737,9 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
                 if (const int rc = r->mover.reclaim(lender, 0, &r->heat); rc < 0)
                     return refuse(rc, "recalling expert slots failed");
         }
+        /* A prompt chunk cut here left the next chunk's first layers staged in the arena's top,
+         * which is discarded below. */
+        r->stager.forget_ring();
         if (r->heat.enabled())
             if (const int rc = r->mover.drop_slab(&r->heat, &spare); rc < 0)
                 return refuse(rc, "emptying the expert slab failed");
@@ -782,6 +785,11 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
         (void)sched_.drop_vram_prefix_cache();
     } else enc_cache_.clear();
     clear_vision_cache();
+    {
+        std::string merge_err;
+        if (const int mrc = merge_before_park(&merge_err); mrc < 0)
+            return refuse(mrc, ("restoring merged LoRA base weights failed: " + merge_err).c_str());
+    }
     const auto t2 = clk::now();
     const int rc = page_out();
     got->quiet_s = secs(t0, t1);
@@ -1481,6 +1489,7 @@ Engine::~Engine() {
     cvec_views_.clear();
     cast_devs_.clear();
     softshield_scales_host_.clear();
+    merge_release();
     /* --profile-ops prints its final table here, the last point where the program still holds
      * the op table the rows name. */
     if (cfg_.profile_ops) for (auto& r : ranks_) r->ctx.dump_profile();
@@ -5969,7 +5978,7 @@ void Engine::loan_tick(bool idle) {
     const int64_t spare = lead.kv.spare_tokens();
     const int64_t chunk = std::max<int64_t>(cfg_.max_tok, 1);
     int64_t offer = cur;
-    if (spare < cur || spare >= cur + chunk) offer = spare;
+    if (spare < cur || (spare >= cur + chunk && (idle || !sched_.prefill_active_locked()))) offer = spare;
     int64_t held = 0;
     for (auto& r : ranks_) held = std::max(held, r->mover.loan_held(Mover::kLendKV));
 

@@ -10,6 +10,10 @@
 #endif
 #include <dlfcn.h>
 #include "rad_internal.h"
+/* The expert-split grammar and the routed-expert kernels' contract on a per-rank count
+ * (rad_expert_split_kernel_refusal): a split no kernel can serve is refused at startup, not at the
+ * first request. Shared by the core and the architecture plugins as an ABI header. */
+#include <rad_expert_split.h>
 #include "engine_hostmem.h"
 #include "gpu_family.h"
 #include "kld.h"
@@ -320,22 +324,25 @@ static void report_pool_refusal(int rank, int device, const Pools& pools, const 
         bool lifted = false;
         const int64_t cap = amdgpu_pin_cap(&lifted);
         /* With room under both limits the refusal is not about size; do not advise shrinking. */
-        const int64_t pool = cfg.host_pool_total_mib() * 1024 * 1024;
+        const int64_t pool = cfg.host_pool_total_mib_for_rank(rank) * 1024 * 1024;
         std::string tables, advice = "Lower --host-pool-mib";
         if (cfg.embedding_host_mib) {
             tables += fmt(" and the token embedding's %lld MiB", (long long)cfg.embedding_host_mib);
             advice += ", keep the embedding on the card with --embedding-placement vram";
         }
         if (cfg.tower_host_mib) {
-            tables += fmt(" and the encoder towers' %lld MiB", (long long)cfg.tower_host_mib);
+            tables += fmt(" and the encoder towers' %lld MiB (shared)", (long long)cfg.tower_host_mib);
             advice += ", keep the encoder towers on the card with --vision-tower-placement vram";
         }
-        const int64_t want = (int64_t)cfg.tp * pool + pinned + mapped;
+        const int64_t want = (int64_t)cfg.tp * (cfg.host_pool_mib + cfg.embedding_host_mib) * 1024 * 1024 +
+                             cfg.tower_host_mib * 1024 * 1024 + pinned + mapped;
         const bool fits = avail >= 0 && want <= avail && (lifted || (cap > 0 && want <= cap));
         RAD_ERR("host: --host-pool-mib %lld%s is %d rank(s)' pools together, %s pinned; this "
                 "process had taken %s of pinned host memory before rank %d's pool. The amdgpu "
                 "driver caps what every process together pins at %s, and %s of RAM is available. %s",
-                (long long)(cfg.host_pool_mib * cfg.tp), tables.c_str(), cfg.tp, humanb((int64_t)cfg.tp * pool).c_str(),
+                (long long)(cfg.host_pool_mib * cfg.tp), tables.c_str(), cfg.tp,
+                humanb((int64_t)cfg.tp * (cfg.host_pool_mib + cfg.embedding_host_mib) * 1024 * 1024 +
+                       cfg.tower_host_mib * 1024 * 1024).c_str(),
                 humanb(pinned + mapped).c_str(), rank,
                 lifted    ? "no limit (amdgpu.no_system_mem_limit)"
                 : cap > 0 ? fmt("%s (RAM less 1/64 and 1.5 GiB)", humanb(cap).c_str()).c_str()
@@ -699,12 +706,12 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
             }
         } else {
             std::string why;
-            const int64_t pin = (int64_t)cfg_.tp * align_up(tower_max, (int64_t)MiB);
+            const int64_t pin = align_up(tower_max, (int64_t)MiB);
             if (!lockable_room(pin, pools_still + (int64_t)cfg_.tp * cfg_.embedding_host_mib * MiB,
                                host_margin_bytes(), false, &why)) {
                 if (tower_is_omni_auto) {
-                    RAD_INFO("placement: encoder towers (%s a rank): omni-auto ram fallback to vram "
-                             "(host cannot pin: %s)", humanb(tower_max).c_str(), why.c_str());
+                    RAD_INFO("placement: encoder towers (%s, shared across %d rank(s)): omni-auto ram fallback to vram "
+                             "(host cannot pin: %s)", humanb(tower_max).c_str(), cfg_.tp, why.c_str());
                     tw = TablePlacement::Vram;
                     cfg_.tower_placement = TablePlacement::Vram;
                     cfg_.given.erase("--vision-tower-placement");
@@ -713,9 +720,9 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
                                                           /*final_max_ctx=*/0, &resolved_defaults_);
 #endif
                 } else {
-                    RAD_ERR("--vision-tower-placement ram: the encoder towers (%s a rank, pinned on every "
-                            "rank) cannot be held in host memory: %s. Use vram.", humanb(tower_max).c_str(),
-                            why.c_str());
+                    RAD_ERR("--vision-tower-placement ram: the encoder towers (%s, shared across %d "
+                            "rank(s)) cannot be held in host memory: %s. Use vram.",
+                            humanb(tower_max).c_str(), cfg_.tp, why.c_str());
                     return RAD_E_NOMEM;
                 }
             }
@@ -728,8 +735,8 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     std::string ng_why;
     /* The fastest tier with room: the card (every rank holds the whole table), then a RAM copy,
      * then the container. */
-    const int64_t still = (int64_t)cfg_.tp * cfg_.host_pool_total_mib() * MiB +
-                          cfg_.prefix_cache_mib * MiB + host_late;
+    const int64_t still = (int64_t)cfg_.tp * (cfg_.host_pool_mib + cfg_.embedding_host_mib) * MiB +
+                          cfg_.tower_host_mib * MiB + cfg_.prefix_cache_mib * MiB + host_late;
     int64_t need = align_up(ngram_bytes, (int64_t)2 << 20);
     const char* copy = ngram_device ? "a pinned copy the card reads" : "a locked copy";
     /* ram=DIR: the copy is a file other engines map too. One already complete costs this engine
@@ -1127,6 +1134,15 @@ int Engine::read_metadata() {
     meta_.n_expert        = geti("n_expert", 0);
     meta_.n_expert_used   = geti("n_expert_used", 0);
     meta_.n_expert_shared = geti("n_expert_shared", 0);
+    if (meta_.n_expert > 0 && !cfg_.expert_split.empty()) {
+        const std::string why = rad_expert_split_kernel_refusal(
+            meta_.n_expert, cfg_.tp, meta_.n_expert_used, 2, cfg_.expert_split.c_str(),
+            RadExpertLimits{});
+        if (!why.empty()) {
+            RAD_ERR("%s", why.c_str());
+            return RAD_E_INVAL;
+        }
+    }
     meta_.rms_eps         = getf("rms_eps", 1e-6);
     meta_.rope_theta      = getf("rope_theta", 10000.0);
     /* 1 (abi/rad_builder.h): rotary scaling and its type come from the free-form keys. A
@@ -3475,6 +3491,12 @@ int Engine::declare() {
                 (void)promote_omni_cvec_slots(omni_def_hats, omni_cv);
             }
         }
+        if (pb.control_vector_glp && cfg_.control_vector_slots > 0) {
+            RAD_ERR("--control-vector-slots %d: '%s' applies GLP fold-site vectors, which do not "
+                    "run through upload slots", cfg_.control_vector_slots,
+                    plugins_.arch_plugin.c_str());
+            return RAD_E_UNSUPPORTED;
+        }
         if (cfg_.control_vector_slots > 0) {
             /* A table of slots, uploaded to while serving. */
             RAD_TRY(cvec_slots_bringup(proj_path, tried, use_omni_cv ? &omni_cv : nullptr));
@@ -3485,7 +3507,8 @@ int Engine::declare() {
                     cfg_.control_vector.c_str(), tried.c_str());
             return RAD_E_NOTFOUND;
         } else if (control_vector_load(proj_path, arch, meta_.n_embd, meta_.n_layers, &cvec_,
-                                       &why, {}, model_hc_streams(meta_)) != RAD_OK) {
+                                       &why, {}, model_hc_streams(meta_),
+                                       pb.control_vector_glp, meta_.name) != RAD_OK) {
             RAD_ERR("--control-vector %s: %s", cfg_.control_vector.c_str(), why.c_str());
             cvec_ = ControlVector{};
             return RAD_E_INVAL;
@@ -4957,6 +4980,17 @@ int Engine::plan() {
             arena_plan_bytes(r->program, nullptr, &f.arena);
             f.statics = wf.statics;
             f.experts = wf.experts;
+            f.expert_spare = wf.expert_spare;
+            if (wf.routed && meta_.n_expert > 0) {
+                int64_t ne = 0, ne_base = 0;
+                bool given = false;
+                const bool ok = rad_expert_split(
+                    meta_.n_expert, cfg_.tp, r->index, 2,
+                    cfg_.expert_split.empty() ? nullptr : cfg_.expert_split.c_str(),
+                    &ne, &ne_base, &given);
+                if (ok && given) f.expert_count = ne;
+                f.expert_least = std::max<int64_t>(2, meta_.n_expert_used);
+            }
             wfs.push_back(wf);
             /* The cache lends where units move and the pool can return blocks in place. */
             f.lends = VMem::supported() && !cfg_.deterministic &&
@@ -5508,6 +5542,22 @@ int Engine::plan() {
         rank_cfg_.assign(ranks_.size(), cfg_);
         kv_planned_tokens_ = 0;
         constexpr int64_t kMiB = (int64_t)1 << 20;
+        const bool per_card = !vb.per_card.empty();
+        if (per_card) {
+            for (size_t i = 0; i < ranks_.size() && i < vb.per_card.size(); ++i) {
+                const RankBudget& rb = vb.per_card[i];
+                rank_cfg_[i].vram_weights_mib = rb.weights_mib;
+                rank_cfg_[i].vram_kv_mib      = rb.kv_mib;
+                RAD_INFO("vram: card %d sized by its own memory: weights %lld MiB (the common split "
+                         "gave %lld), kv %lld MiB (common); %s of its experts resident%s",
+                         ranks_[i]->device, (long long)rb.weights_mib,
+                         (long long)cfg_.vram_weights_mib, (long long)rb.kv_mib,
+                         humanb(rb.experts).c_str(),
+                         rb.expert_off > 0
+                             ? fmt(", %s off the card", humanb(rb.expert_off).c_str()).c_str()
+                             : ", all of them");
+            }
+        }
         int64_t kv_max = 0;
         for (const VramFacts& f : facts) kv_max = std::max(kv_max, f.kv_ceiling);
         std::vector<size_t> cheaper;
@@ -5561,8 +5611,9 @@ int Engine::plan() {
                 continue;
             }
             const int64_t cap = facts[i].statics + expert_vram_floor(wfs[i], 0);
+            const int64_t from_mib = rank_cfg_[i].vram_weights_mib;
             const RankSplit rs =
-                vram_budget_rank_split(cfg_.vram_weights_mib, cfg_.vram_kv_mib, need, cap);
+                vram_budget_rank_split(from_mib, cfg_.vram_kv_mib, need, cap);
             if (!rs.resplit) {
                 RAD_INFO("%s; its pools stay the common split: it needs all %lld MiB of the common "
                          "pool to page the common %lld tokens", costs.c_str(),
@@ -5575,7 +5626,7 @@ int Engine::plan() {
             RAD_INFO("%s, so its KV pool pages the common %lld tokens in %lld MiB instead of %lld; "
                      "its weights pool grows %lld -> %lld MiB (every weight resident wants %s)%s",
                      costs.c_str(), (long long)T, (long long)rs.kv_mib, (long long)cfg_.vram_kv_mib,
-                     (long long)cfg_.vram_weights_mib, (long long)rs.weights_mib,
+                     (long long)from_mib, (long long)rs.weights_mib,
                      humanb(cap).c_str(),
                      rs.unusable_mib > 0
                          ? fmt(", and %lld MiB stay unclaimed", (long long)rs.unusable_mib).c_str()
@@ -5583,7 +5634,7 @@ int Engine::plan() {
         }
         /* A named card's larger reserve determines the common TP split. Other cards may spend
          * their additional room on experts without changing the KV coverage shared by all ranks. */
-        if (!broker_ && !cfg_.card_headroom_mib.empty() && cfg_.placement == "expert_tiered") {
+        if (!per_card && !broker_ && !cfg_.card_headroom_mib.empty() && cfg_.placement == "expert_tiered") {
             for (size_t i = 0; i < facts.size(); ++i) {
                 const int64_t spare = vram_budget_rank_spare_mib(cfg_, facts, i);
                 const int64_t cap = (facts[i].statics + expert_vram_floor(wfs[i], 0)) / kMiB;
@@ -5613,7 +5664,7 @@ int Engine::plan() {
          * plans no attention buffers) was charged the larger one by the common split. The
          * difference is program arithmetic, not a reading, and goes to its weights pool, up to all
          * of its weights resident: the same move as the KV re-split above. */
-        for (size_t i = 0; i < facts.size() && cfg_.placement == "expert_tiered"; ++i) {
+        for (size_t i = 0; i < facts.size() && !per_card && cfg_.placement == "expert_tiered"; ++i) {
             const int64_t saved = std::max<int64_t>(vb.arena - facts[i].arena, 0) / kMiB;
             const int64_t cap =
                 (facts[i].statics + expert_vram_floor(wfs[i], 0) + kMiB - 1) / kMiB;
@@ -5739,7 +5790,7 @@ int Engine::plan() {
         int s = RAD_OK;
         {
             TpCardPause pause({ r->device });
-            s = r->pools.configure(rc, props.vram_bytes);
+            s = r->pools.configure(rc, props.vram_bytes, nullptr, nullptr, r->index);
         }
         RAD_INFO("pools:\n%s", r->pools.fit_report().c_str());
         if (s < 0) {

@@ -19,6 +19,10 @@
 #include <cstdint>
 #include <cstring>
 
+#ifndef RAD_SHAPES_IS_HALO
+#define RAD_SHAPES_IS_HALO 0
+#endif
+
 #ifndef RAD_SHAPES_PFX
 
 namespace rad_gpu_shapes {
@@ -414,7 +418,7 @@ extern "C" int RAD_SHAPES_FN(shape_moe_mxfp4)(const RadParam* p, int n_p, int op
     const int64_t M = pi(p, n_p, "M"), N = pi(p, n_p, "N"), K = pi(p, n_p, "K");
     const int64_t N1 = rad_param_geti(p, n_p, "N_odd", N), K1 = rad_param_geti(p, n_p, "K_odd", K);
     const int64_t ne = pi(p, n_p, "n_expert"), top = pi(p, n_p, "top_k");
-#if RAD_SHAPES_IS_R4D
+#if RAD_SHAPES_IS_R4D || RAD_SHAPES_IS_HALO
     const int64_t ag = rad_param_geti(p, n_p, "a_group", 128);
     if (ag != 128 && ag != 32) return RAD_E_UNSUPPORTED;
 #endif
@@ -426,7 +430,7 @@ extern "C" int RAD_SHAPES_FN(shape_moe_mxfp4)(const RadParam* p, int n_p, int op
     s0.fill = s1.fill = RAD_FILL_INDEX;
     s0.idx_const = s1.idx_const = 127;
     const RadOpdDesc l[] = { opd((uint32_t)RAD_F8E4M3, ar, nk),
-#if RAD_SHAPES_IS_R4D
+#if RAD_SHAPES_IS_R4D || RAD_SHAPES_IS_HALO
                              opd((uint32_t)RAD_F32, ar, nk / ag),
 #else
                              opd((uint32_t)RAD_F32, ar, nk / 128),
@@ -781,6 +785,16 @@ extern "C" int RAD_SHAPES_FN(shape_router_sigmoid_topk_scatter)(const RadParam* 
                              opd((uint32_t)RAD_BF16, M, 1),
                              opd((uint32_t)RAD_I32, M * k) };
     RAD_SHAPE_PICK(l);
+}
+extern "C" int RAD_SHAPES_FN(shape_router_sigmoid_group_topk_scatter)(const RadParam* p, int n_p,
+                                                                      int operand,
+                                                                      RadOpdDesc* out) {
+    const int64_t ne = pi(p, n_p, "n_expert"), k = pi(p, n_p, "top_k");
+    const int64_t ng = pi(p, n_p, "n_group"), kg = pi(p, n_p, "topk_group");
+    if (ne <= 0 || ne > 512 || k <= 0 || ng <= 0 || ng > 32 || ne % ng || ne / ng < 2 || kg <= 0 ||
+        kg > ng || k > kg * (ne / ng))
+        return RAD_E_UNSUPPORTED;
+    return RAD_SHAPES_FN(shape_router_sigmoid_topk_scatter)(p, n_p, operand, out);
 }
 extern "C" int RAD_SHAPES_FN(shape_router_ernie_topk_scatter)(const RadParam* p, int n_p, int operand,
                                                               RadOpdDesc* out) {
@@ -2253,6 +2267,8 @@ extern "C" int RAD_SHAPES_FN(shape_quant_act_fp8)(const RadParam* p, int n_p, in
     const uint32_t D = dt_act(p, n_p, "dtype");   /* the input's width; the output is E4M3 */
 #if RAD_SHAPES_IS_R4D
     if (g != RAD_SHAPES_SYM(I8_GROUP) && g != 32) return RAD_E_UNSUPPORTED;
+#elif RAD_SHAPES_IS_HALO
+    if (g != RAD_SHAPES_SYM(FP8_BLOCK) && g != 32) return RAD_E_UNSUPPORTED;
 #else
     if (g != RAD_SHAPES_SYM(FP8_BLOCK)) return RAD_E_UNSUPPORTED;
 #endif

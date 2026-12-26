@@ -121,6 +121,12 @@ public:
      * arms for, so this step's trunk pass stages that pass's first layers. */
     void set_next_prefill(bool more) { next_prefill_ = more; }
 
+    /* Between steps, before the ring's memory is given up (Engine::park discards the arena above
+     * its fixed region): the layers staged early go home, so the next pass stages them again
+     * instead of reading what the memory came back with. The caller drains the copies still on
+     * their way. */
+    void forget_ring();
+
     bool    enabled() const { return !layers_.empty(); }
     int64_t ring_bytes() const { return ring_; }
     /* The smallest pass, in tokens, the stager arms for; smaller steps read pooled experts in

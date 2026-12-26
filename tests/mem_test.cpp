@@ -10575,3 +10575,228 @@ TEST(vision_tower_ram_ignore_no_decoder_policy) {
                                               /*mm_auto_disabled_no_decoder=*/true,
                                               /*mm_user_explicit=*/false));
 }
+
+static VramBudget resolve_budget(Config& c, const std::vector<VramFacts>& fs) {
+    VramBudget b;
+    CHECK_OK(vram_budget_resolve(c, fs, &b));
+    return b;
+}
+
+static Config per_card_config(int64_t headroom_mib = 96) {
+    Config c = derive_config();
+    c.gpu_headroom_mib = headroom_mib;
+    c.placement = "expert_tiered";
+    c.per_card_budget = "on";
+    /* A pinned host pool big enough for the pair's off-card experts (24 GiB a rank), so the card the
+     * per-card refusal checks can actually hold its own floor. The fabricated expert_floor of 16 GiB
+     * implies a pool of about this size; with none, 40 GiB of experts on a 32 GiB card is genuinely
+     * unfittable and is refused (correctly). */
+    c.host_pool_mib = 24576;
+    return c;
+}
+
+static VramFacts card_facts(int64_t cap_gib = 32, int64_t held_mib = 512,
+                            int64_t arena_mib = 144) {
+    VramFacts f{};
+    f.capacity = cap_gib << 30;
+    f.free     = f.capacity - (held_mib << 20);
+    f.arena    = arena_mib << 20;
+    return f;
+}
+
+
+static std::vector<VramFacts> uneven_capacity_pair(int64_t big_experts_gib = 40,
+                                                   int64_t big_spare_gib = 0) {
+    constexpr int64_t GiB = 1ll << 30;
+    VramFacts big = card_facts(32);
+    big.statics      = 2 * GiB;
+    big.experts      = big_experts_gib * GiB;
+    big.expert_spare = big_spare_gib * GiB;
+    big.expert_floor = 16 * GiB;
+    big.kv_ceiling   = 8 * GiB;
+    big.kv_one       = 1 * GiB;
+    big.lends        = true;
+    VramFacts small = big;
+    small.capacity   = 16 * GiB;
+    small.free       = small.capacity - (512ll << 20);
+    small.experts    = 8 * GiB;
+    small.expert_floor = 0;
+    big.expert_count   = 448;
+    small.expert_count = 64;
+    big.expert_least   = small.expert_least = 10;
+    return { big, small };
+}
+
+TEST(a_larger_cards_own_capacity_grows_its_weights_pool_by_its_surplus) {
+    constexpr int64_t MiB = 1ll << 20, GiB = 1ll << 30;
+    Config c = per_card_config();
+    VramBudget b = resolve_budget(c, uneven_capacity_pair());
+    REQUIRE_EQ(b.per_card.size(), 2u);
+    const RankBudget& big = b.per_card[0];
+    const RankBudget& small = b.per_card[1];
+    const int64_t common_w = (int64_t)c.vram_weights_mib * MiB;
+    /* Both are given the common pools first. */
+    CHECK_EQ(big.common_weights_mib * MiB, common_w);
+    CHECK_EQ(small.common_weights_mib * MiB, common_w);
+    /* The larger card's surplus is the capacity it has over the smaller one (its fixed terms are
+     * the same), and it all moves to its weights pool. */
+    CHECK_EQ(big.surplus, 16 * GiB);
+    CHECK_EQ(small.surplus, 0);
+    CHECK_EQ(big.weights_mib * MiB, common_w + 16 * GiB);
+    CHECK_EQ(small.weights_mib * MiB, common_w);
+    /* It still streams a good part of its 40 GiB plane: the growth is not all-resident either. */
+    CHECK(big.experts > 0 && big.expert_off > 0);
+    CHECK(!big.all_resident);
+    CHECK_EQ(big.experts + big.expert_off, 40 * GiB);
+    /* The smaller card holds every one of its 8 GiB resin. */
+    CHECK(small.all_resident);
+    CHECK_EQ(small.expert_off, 0ll);
+    CHECK_EQ(small.experts, 8 * GiB);
+    CHECK_EQ(big.unusable_mib, 0ll);
+}
+
+/* The surplus stops at every expert resident plus the slab's spare slots. Anything past that is
+ * reported unusable and never allocated. */
+TEST(a_cards_surplus_stops_at_every_expert_resident_plus_spare_slots) {
+    constexpr int64_t MiB = 1ll << 20, GiB = 1ll << 30;
+    Config c = per_card_config();
+    /* A 20 GiB plane with 1 GiB of spare slots: the cap is 2 + 20 + 1 = 23 GiB, below the 30.25 GiB
+     * the card could grow to. */
+    VramBudget b = resolve_budget(c, uneven_capacity_pair(20, 1));
+    REQUIRE_EQ(b.per_card.size(), 2u);
+    const RankBudget& big = b.per_card[0];
+    const int64_t common_w = (int64_t)c.vram_weights_mib * MiB;
+    CHECK_EQ(big.surplus, 16 * GiB);
+    CHECK_EQ(big.weights_mib * MiB, 23 * GiB);            /* statics + plane + spare, the cap */
+    CHECK_EQ(big.experts, 20 * GiB);                      /* every expert resident */
+    CHECK(big.all_resident);
+    CHECK_EQ(big.expert_off, 0ll);
+    /* The rest of the surplus is reported, not allocated. */
+    CHECK_EQ(big.unusable_mib, (common_w + 16 * GiB - 23 * GiB) / MiB);
+}
+
+/* The KV cache is common: each card gets the same pool, so the same plan carves the same block
+ * count on both (the block table is one per world). */
+TEST(both_cards_keep_the_same_common_kv_pool) {
+    Config c = per_card_config();
+    VramBudget b = resolve_budget(c, uneven_capacity_pair());
+    REQUIRE_EQ(b.per_card.size(), 2u);
+    CHECK_EQ(b.per_card[0].kv_mib, c.vram_kv_mib);
+    CHECK_EQ(b.per_card[1].kv_mib, c.vram_kv_mib);
+    CHECK_EQ(b.per_card[0].kv_mib, b.per_card[1].kv_mib);
+}
+
+/* A card is only ever sized to its own memory: the smaller card's fixed terms, weights pool and
+ * cache together stay within its capacity. */
+TEST(a_card_never_exceeds_its_own_capacity) {
+    constexpr int64_t MiB = 1ll << 20;
+    Config c = per_card_config();
+    VramBudget b = resolve_budget(c, uneven_capacity_pair());
+    REQUIRE(!b.per_card.empty());
+    for (const RankBudget& r : b.per_card)
+        CHECK(r.claimable + (r.capacity - r.claimable) +
+                  (r.weights_mib * MiB + r.kv_mib * MiB - r.claimable) <= r.capacity);
+    const RankBudget& small = b.per_card[1];
+    CHECK(small.weights_mib * MiB + small.kv_mib * MiB <= small.claimable);
+}
+
+/* The pinned host pool is re-split on each rank's new overflow: a card that now holds every expert
+ * has none, and the larger card's overflow is what the pool must hold. */
+TEST(the_host_pool_split_follows_the_per_card_overflow) {
+    constexpr int64_t MiB = 1ll << 20;
+    Config c = per_card_config();
+    VramBudget b = resolve_budget(c, uneven_capacity_pair());
+    /* What Engine::plan's overflow_mib asks for: every weight resident less the weights pool. */
+    std::vector<int64_t> over;
+    for (const RankBudget& r : b.per_card) {
+        const int64_t resident = r.statics + r.experts + r.expert_off;   /* every weight, resident or not */
+        over.push_back(std::max<int64_t>((resident - r.weights_mib * MiB + MiB - 1) / MiB, 0));
+    }
+    REQUIRE_EQ(over.size(), 2u);
+    CHECK_EQ(over[1], 0ll);                      /* the smaller card holds every expert */
+    CHECK(over[0] > 0);                          /* the larger card still streams some */
+    std::vector<int64_t> split;
+    CHECK(vram_budget_host_pool_split(over, 40 * 1024, &split));
+    CHECK_EQ(split[0], over[0]);
+    CHECK_EQ(split[1], 0ll);                     /* an all-resident card gets no host pool */
+}
+
+/* Equal cards budget exactly as before: per-card sizing only applies when the capacities differ, so
+ * `on` and `off` give one and the same split for every card. */
+TEST(equal_cards_budget_exactly_as_before) {
+    /* The same uneven expert split, on two 32 GiB cards. */
+    std::vector<VramFacts> pair = uneven_capacity_pair();
+    pair[1].capacity = pair[0].capacity;
+    pair[1].free     = pair[0].free;
+    Config c = per_card_config();
+    VramBudget b = resolve_budget(c, pair);
+    CHECK(b.per_card.empty());
+    CHECK(b.report.find("each sized by its own capacity") == std::string::npos);
+    /* `off` is the pre-change budget; on equal cards the per-card mode must match it MiB for MiB. */
+    Config co = per_card_config();
+    co.per_card_budget = "off";
+    VramBudget bo = resolve_budget(co, pair);
+    CHECK(bo.per_card.empty());
+    CHECK_EQ(c.vram_weights_mib, co.vram_weights_mib);
+    CHECK_EQ(c.vram_kv_mib, co.vram_kv_mib);
+}
+
+/* An even --expert-split on unequal cards keeps today's smallest-card budget: the cards do not differ
+ * in expert count, so nothing is re-sized. */
+TEST(an_even_split_on_unequal_cards_keeps_the_smallest_cards_budget) {
+    std::vector<VramFacts> pair = uneven_capacity_pair();
+    pair[1].experts = pair[0].experts;          /* the same count on both */
+    pair[1].expert_floor = pair[0].expert_floor;
+    Config c = per_card_config();
+    VramBudget b = resolve_budget(c, pair);
+    CHECK(b.per_card.empty());
+    CHECK(b.report.find("each sized by its own capacity") == std::string::npos);
+    Config co = per_card_config();
+    co.per_card_budget = "off";
+    VramBudget bo = resolve_budget(co, pair);
+    CHECK_EQ(c.vram_weights_mib, co.vram_weights_mib);
+    CHECK_EQ(c.vram_kv_mib, co.vram_kv_mib);
+}
+
+/* --per-card-budget off restores the smallest-card budget for every rank: no card is re-sized, so
+ * both ranks would get the common split, which fits the smaller card. */
+TEST(per_card_budget_off_reproduces_the_smallest_cards_budget) {
+    constexpr int64_t MiB = 1ll << 20;
+    Config off = per_card_config();
+    off.per_card_budget = "off";
+    VramBudget bo = resolve_budget(off, uneven_capacity_pair());
+    CHECK(bo.per_card.empty());
+    CHECK(bo.report.find("each sized by its own capacity") == std::string::npos);
+    const RankBudget small = vram_budget_rank_capacity(
+        16ll << 30, (512ll + 16 + 96 + 144) << 20, 2ll << 30, 8ll << 30, 0,
+        off.vram_weights_mib, off.vram_kv_mib);
+    CHECK(small.weights_mib * MiB + small.kv_mib * MiB <= small.claimable);
+    /* The larger card gets the same, small-card-sized pool as in the enabled mode's common split
+     * (its own per-card growth is what `off` removes). */
+    Config on = per_card_config();
+    VramBudget b = resolve_budget(on, uneven_capacity_pair());
+    CHECK(b.per_card.size() == 2u);
+    CHECK_EQ(off.vram_weights_mib, on.vram_weights_mib);
+    CHECK_EQ(off.vram_kv_mib, on.vram_kv_mib);
+}
+
+/* The default is off: without naming the option, unequal cards under an uneven split keep the
+ * common smallest-card split and resolve exactly as an explicit `off`. */
+TEST(default_per_card_budget_off_leaves_unequal_cards_on_the_common_split) {
+    Config def = derive_config();
+    def.placement = "expert_tiered";
+    def.host_pool_mib = 24576;
+    CHECK_EQ(def.per_card_budget, std::string("off"));
+    Config off = def;
+    off.per_card_budget = "off";
+    VramBudget bdef = resolve_budget(def, uneven_capacity_pair());
+    VramBudget boff = resolve_budget(off, uneven_capacity_pair());
+    CHECK(bdef.per_card.empty());
+    CHECK(boff.per_card.empty());
+    CHECK_EQ(bdef.report, boff.report);
+    CHECK_EQ(bdef.weights, boff.weights);
+    CHECK_EQ(bdef.kv, boff.kv);
+    CHECK_EQ(def.vram_weights_mib, off.vram_weights_mib);
+    CHECK_EQ(def.vram_kv_mib, off.vram_kv_mib);
+}
+

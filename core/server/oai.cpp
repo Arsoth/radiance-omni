@@ -251,6 +251,13 @@ ApiError err_bad(const std::string& param, const std::string& why) {
     return e;
 }
 
+ApiError err_not_found(const std::string& param, const std::string& why) {
+    ApiError e = err_bad(param, why);
+    e.status = 404;
+    e.type = "not_found_error";
+    return e;
+}
+
 ApiError err_unsupported(const std::string& param, const std::string& why) {
     ApiError e = err_bad(param, why);
     e.code = "unsupported_parameter";

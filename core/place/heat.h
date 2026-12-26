@@ -288,6 +288,7 @@ public:
 private:
     HeatParams params_;
     bool       enabled_ = false;
+    bool       has_ssd_ = false;
     int32_t    n_layer_ = 0;
     HeatCounters stats_;
 

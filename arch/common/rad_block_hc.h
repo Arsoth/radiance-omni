@@ -556,6 +556,11 @@ struct HcProject {
 
     bool steered() const { return op != 0; }
 
+    static bool layer_active(const RadControlVector* cv, int64_t layer) {
+        if (!cv || layer <= 0 || layer >= cv->n_layers) return false;
+        return cv->scales && cv->scales[(size_t) layer] != 0.0f;
+    }
+
     /* The per-token switch, declared once per model as a derived buffer. 0 when the deployment has
      * no vector (or one of another width), which leaves every layer unsteered.
      * Rows 0..2 carry up to 3 stacked passes' switches; when conditional projection is enabled

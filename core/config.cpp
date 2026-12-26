@@ -10,6 +10,7 @@
 #include "format/rope_override.h"
 #include "sample/host_ref.h"
 #include "server/oai.h"
+#include "server/loras.h"
 #include "server/http.h"
 #include "diag/diag.h"
 #include "fleet/config.h"
@@ -269,6 +270,15 @@ static const Flag g_flags[] = {
     { "--max-lora-rank",      "R",      "the rank each slot is sized for (default 16 for a text\n"
     "                                    model, 64 for a generator); a text model's larger adapter is\n"
     "                                    refused, a generator's larger combination truncated"},
+    { "--lora-merge",         "MODE",   "image and video generators: off | on | auto. on adds each\n"
+    "                                    request's combination into the bf16 base weights before\n"
+    "                                    its passes (exact at any rank, no per-step cost; requests\n"
+    "                                    with another combination wait for the swap); auto merges\n"
+    "                                    only what the slots would truncate (default off)"},
+    { "--edit-lora",          "ADAPTER", "image generators: NAME or NAME:SCALE, an adapter from\n"
+    "                                    --lora or --lora-dir that every /v1/images/edits request\n"
+    "                                    runs with; an edit that names adapters of its own is\n"
+    "                                    refused. Generations are unchanged"},
     { "--lora-target-modules", "LIST",  "comma-separated HF module leaf names adapters may\n"
     "                                    target (q_proj,k_proj,...). Default: what the --lora\n"
     "                                    adapters target. Needed with --max-loras and no --lora"},
@@ -748,6 +758,11 @@ static const Flag g_flags[] = {
                                         "rank order, even counts summing to the model's (deepseek41,\n"
                                         "glm5next). A rank given few enough to hold them all in VRAM\n"
                                         "streams none over its link. Empty (default): the even split" },
+    { "--per-card-budget",    "MODE",   "under an uneven --expert-split on cards of different capacity,\n"
+                                        "`on` sizes each card by its own memory: a larger card's surplus moves\n"
+                                        "to its weights pool, so it keeps more experts resident. `off` (the\n"
+                                        "default) keeps the smallest card's budget for every rank. Equal cards are\n"
+                                        "unaffected either way" },
     { "--weight-sidecar",     "FILE",   "a second container whose entries replace the model container's\n"
                                         "of the same name and logical shape, in another encoding\n"
                                         "(rad-sidecar writes one). Empty (default): none" },
@@ -1401,6 +1416,21 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
         else if (S("--lora-dir"))              { if (!(v = need(i))) return RAD_E_INVAL; c->lora.dir = v; }
         else if (S("--max-loras"))             { if (!num(0, 64, &c->lora.max_loras)) return RAD_E_INVAL; }
         else if (S("--max-lora-rank"))         { if (!num(1, 512, &c->lora.max_rank)) return RAD_E_INVAL; }
+        else if (S("--lora-merge")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            const std::string m = v;
+            if (m == "off") c->lora.merge = LoraConfig::kMergeOff;
+            else if (m == "on") c->lora.merge = LoraConfig::kMergeOn;
+            else if (m == "auto") c->lora.merge = LoraConfig::kMergeAuto;
+            else { RAD_ERR("--lora-merge wants off, on or auto, got '%s'", v); return RAD_E_INVAL; }
+        }
+        else if (S("--edit-lora")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if (!server::split_lora(v, &c->lora.edit, &c->lora.edit_scale)) {
+                RAD_ERR("--edit-lora wants NAME or NAME:SCALE, got '%s'", v);
+                return RAD_E_INVAL;
+            }
+        }
         else if (S("--lora-target-modules")) {
             /* Module leaf names, as PEFT's target_modules lists them: a dotted path or a pattern
              * would match no leaf and target nothing without a word. */
@@ -2216,6 +2246,14 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
         else if (S("--profile-ops"))           c->profile_ops = true;
         else if (S("--expert-stats"))          { if (!(v = need(i))) return RAD_E_INVAL; c->expert_stats = v; }
         else if (S("--expert-split"))          { if (!(v = need(i))) return RAD_E_INVAL; c->expert_split = v; }
+        else if (S("--per-card-budget"))       {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            if (std::strcmp(v, "on") != 0 && std::strcmp(v, "off") != 0) {
+                RAD_ERR("--per-card-budget: '%s' is not on or off", v);
+                return RAD_E_INVAL;
+            }
+            c->per_card_budget = v;
+        }
         else if (S("--weight-sidecar"))        { if (!(v = need(i))) return RAD_E_INVAL; c->weight_sidecar = v; }
         else if (S("--expert-profile"))        { if (!(v = need(i))) return RAD_E_INVAL; c->expert_profile = v; }
         else if (S("--expert-pin-top"))        {
@@ -2689,6 +2727,14 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
                 return RAD_E_INVAL;
             }
         }
+        if (!L.edit.empty() && L.adapters.empty() && L.dir.empty()) {
+            RAD_ERR("--edit-lora names an adapter, and none is served: give --lora or --lora-dir");
+            return RAD_E_INVAL;
+        }
+        if (!L.edit.empty() && !L.adapters.empty() && L.dir.empty() && !names.count(L.edit)) {
+            RAD_ERR("--edit-lora '%s' is not one of the adapters --lora names", L.edit.c_str());
+            return RAD_E_INVAL;
+        }
         if (!c->kld_lora.empty() && !c->kld()) {
             RAD_ERR("--kld-lora scores through an adapter in KL mode; give --kld-record or "
                     "--kld-ref");
@@ -2978,6 +3024,12 @@ const ShowRow kShow[] = {
           return c.lora.enabled() ? num(c.lora.slots()) : std::string("0 (off)"); } },
     { "--max-lora-rank",      [](const Config& c) {
           return c.lora.max_rank > 0 ? num(c.lora.max_rank) : std::string("auto (16 text, 64 generator)"); } },
+    { "--lora-merge",         [](const Config& c) {
+          return std::string(c.lora.merge == LoraConfig::kMergeOn ? "on" :
+                             c.lora.merge == LoraConfig::kMergeAuto ? "auto" : "off"); } },
+    { "--edit-lora",          [](const Config& c) {
+          return c.lora.edit.empty() ? std::string("none")
+                                     : c.lora.edit + ":" + fnum(c.lora.edit_scale); } },
     { "--lora-target-modules", [](const Config& c) {
           std::string o;
           for (const std::string& t : c.lora.targets) o += (o.empty() ? "" : ",") + t;
@@ -3215,6 +3267,7 @@ const ShowRow kShow[] = {
     { "--profile-ops",        [](const Config& c) { return onoff(c.profile_ops); } },
     { "--expert-stats",       [](const Config& c) { return or_none(c.expert_stats, "off"); } },
     { "--expert-split",       [](const Config& c) { return or_none(c.expert_split, "even"); } },
+    { "--per-card-budget",    [](const Config& c) { return c.per_card_budget; } },
     { "--weight-sidecar",     [](const Config& c) { return or_none(c.weight_sidecar, "none"); } },
     { "--expert-profile",     [](const Config& c) { return or_none(c.expert_profile, "off"); } },
     { "--expert-pin-top",     [](const Config& c) { return fmt("%.4g", c.expert_pin_top); } },

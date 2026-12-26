@@ -146,10 +146,12 @@ public:
     int         declare_generator(const RadGeneratorDecl* d);
     int         declare_restoration(const RadRestorationDecl* d);
     int         declare_audio_generator(const RadAudioGenDecl* d);
+    int         audio_kind(int32_t kind);
     int         audio_voices(const char* const* voices, int32_t n_voices, int32_t voice_free);
     int         declare_video_generator(const RadVideoGenDecl* d);
     int         video_long(int64_t max_long_chunks, int32_t long_overlap_chunks,
                            int32_t keyframes_with_refs);
+    int         gen_recommend(int64_t min_steps, int64_t max_steps, double min_cfg, double max_cfg);
     int         declare_shape_generator(const RadShapeGenDecl* d);
     int         declare_image_filter(const RadImageFilterDecl* d);
     void        note_v       (const char* f, va_list ap);

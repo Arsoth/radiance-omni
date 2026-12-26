@@ -4,6 +4,7 @@
 #include "lq_ggml_planes.h"
 #include "rad_plugin.h"
 #include "../rad_internal.h"
+#include "../lora/scaling.h"
 
 #include "util/json.h"
 
@@ -481,6 +482,30 @@ int meta_from_params_json(const std::string& dir, MetaOwn* out) {
     m.n_expert        = gi("moe.num_experts", 0);
     m.n_expert_used   = gi("moe.num_experts_per_tok", 0);
     m.n_expert_shared = m.n_expert ? gi("moe.num_shared_experts", 0) : 0;
+    /* Validate optional per-layer routed expert width overrides (`moe.expert_hidden_dim_per_layer.<L>`).
+     * The scalar `moe.expert_hidden_dim` stays intact for uniform containers and for shared_ff. */
+    {
+        static constexpr std::string_view kPfx = "moe.expert_hidden_dim_per_layer.";
+        for (size_t i = 0; i < out->keys.size(); ++i) {
+            const std::string& k = out->keys[i];
+            if (!k.starts_with(kPfx)) continue;
+            const char* sfx = k.c_str() + kPfx.size();
+            char* ke = nullptr;
+            const long long lay = std::strtoll(sfx, &ke, 10);
+            if (!*sfx || !ke || *ke || lay < 0) {
+                RAD_ERR("%s: invalid per-layer expert width key '%s'", path.c_str(), k.c_str());
+                return RAD_E_FORMAT;
+            }
+            const char* vs = out->vals[i].c_str();
+            char* ve = nullptr;
+            const long long w = std::strtoll(vs, &ve, 10);
+            if (!*vs || !ve || *ve || w <= 0) {
+                RAD_ERR("%s: '%s' is '%s'; expected a positive integer", path.c_str(), k.c_str(),
+                        vs);
+                return RAD_E_FORMAT;
+            }
+        }
+    }
     m.n_ff            = gi("hidden_dim", 0);
     m.n_vocab     = gi("vocab_size", 0);
     m.n_ctx_train = gi("max_position_embeddings", 0);
@@ -1324,7 +1349,43 @@ int Checkpoint::open_diffusers() {
     if (meta_.arch == "kandinskyimagesr") RAD_TRY(finish_kandinsky_sr());
     if (meta_.arch == "kandinsky6sr") RAD_TRY(finish_kandinsky6_sr());
     if (meta_.arch == "ideogram46") RAD_TRY(finish_ideogram46());
+    if (meta_.arch == "minimaxh3") RAD_TRY(finish_minimaxh3());
     meta_.finish();
+    return RAD_OK;
+}
+
+/* MiniMax-H3 ComfyUI single-file denoiser (e.g. Singularity V3, bf16 / int8 ConvRot / pruned
+ * curve-form int8), either merged with --add (`model.diffusion_model.*`) or placed in
+ * `transformer/`. Records the layout and prefix in metadata, and reads `adaln_t_table`'s grid
+ * and embedding width when a curve-form checkpoint replaces the timestep MLP. */
+int Checkpoint::finish_minimaxh3() {
+    static const char* const kPre[] = {
+        "model.diffusion_model.", "diffusion_model.", "",
+        "transformer.model.diffusion_model.", "transformer.diffusion_model.", "transformer."
+    };
+    for (const char* p : kPre) {
+        const std::string pre = p;
+        if (!find(pre + "condition_proj.weight") ||
+            !find(pre + "blocks.0.attn.qkv_proj.weight") ||
+            !find(pre + "video_patch_proj.weight"))
+            continue;
+        meta_.set("minimaxh3.transformer_layout", "comfy");
+        meta_.set("minimaxh3.transformer_prefix", pre);
+        if (const SrcTensor* tab = find(pre + "adaln_t_table")) {
+            if (tab->shape.size() != 2 || tab->shape[0] < 2 || tab->shape[1] <= 0) {
+                RAD_ERR("%s: '%s' is not a 2-D [grid, width] curve table", path_.c_str(),
+                        tab->name.c_str());
+                return RAD_E_SHAPE;
+            }
+            meta_.set("transformer.adaln_curve_grid", std::to_string(tab->shape[0]));
+            meta_.set("transformer.time_embed_dim", std::to_string(tab->shape[1]));
+            RAD_INFO("minimaxh3: ComfyUI denoiser under '%s' (curve table [%lld, %lld])",
+                     pre.c_str(), (long long)tab->shape[0], (long long)tab->shape[1]);
+        } else {
+            RAD_INFO("minimaxh3: ComfyUI denoiser under '%s'", pre.c_str());
+        }
+        return RAD_OK;
+    }
     return RAD_OK;
 }
 
@@ -1487,6 +1548,18 @@ int Checkpoint::finish_kandinsky_sr() {
                 "transformer of 1 x 2 x 2 patches without visual conditioning)", dir_.c_str());
         return RAD_E_UNSUPPORTED;
     }
+    const bool flash = meta_.get("transformer.flash_layout") != nullptr;
+    if (flash) {
+        SrcTensor* bw = find_t("transformer.bridge.weight");
+        SrcTensor* bb = find_t("transformer.bridge_bias");
+        if (!bw || !bb || bw->shape.size() != 2 || bw->shape[0] != D || bw->shape[1] != D ||
+            bb->numel() != D) {
+            RAD_ERR("%s: Kandinsky ImageSR Flash requires transformer.bridge.weight [%lld, %lld] "
+                    "and transformer.bridge_bias [%lld]", dir_.c_str(), (long long)D,
+                    (long long)D, (long long)D);
+            return RAD_E_FORMAT;
+        }
+    }
     const int64_t n_baked = te->shape[0];
     std::vector<SrcTensor> add;
     auto owned = [&](const std::string& name, std::vector<int64_t> shape, std::vector<float> d) {
@@ -1561,8 +1634,9 @@ int Checkpoint::finish_kandinsky_sr() {
         m.rope_theta = 10000.0f;
         m.rope_scale = 1.0f;
     }
-    RAD_INFO("%s: Kandinsky ImageSR, %lld blocks of %lld, %lld baked timesteps, tiles of %lld "
-             "latents", dir_.c_str(), (long long)geti("transformer.num_visual_blocks", 50),
+    RAD_INFO("%s: Kandinsky ImageSR%s, %lld blocks of %lld, %lld baked timesteps, tiles of %lld "
+             "latents", dir_.c_str(), flash ? " Flash" : "",
+             (long long)geti("transformer.num_visual_blocks", 50),
              (long long)D, (long long)n_baked, (long long)lat);
     return RAD_OK;
 }
@@ -4622,9 +4696,14 @@ int Checkpoint::add_lora(const std::string& path, double strength,
     if (map_json && lora_map_read(*map_json, &strips, &rules) < 0) return RAD_E_FORMAT;
     for (const char* pre : kLoraPrefixes) strips.push_back(pre);
 
-    /* PEFT's `target_parameters` (LoRA on a stacked expert parameter): adapter_config.json beside
-     * the adapter lists the parameters, and the safetensors names only their parent module. */
+    /* PEFT's adapter_config.json beside the adapter. Its `target_parameters` (LoRA on a stacked
+     * expert parameter) list the parameters, and the safetensors names only their parent module.
+     * Its `lora_alpha` (with `r`, `use_rslora`, `rank_pattern`, `alpha_pattern`) states the scale
+     * as the runtime loader reads it (lora::read_adapter_scaling), so a merged adapter runs at the
+     * scale a served one does. */
     std::vector<std::string> tparams;
+    lora::AdapterScaling cfg_scaling;
+    bool has_cfg_scaling = false;
     {
         const std::filesystem::path dir = std::filesystem::is_directory(path, ec)
                                               ? std::filesystem::path(path)
@@ -4633,10 +4712,25 @@ int Checkpoint::add_lora(const std::string& path, double strength,
         if (std::filesystem::exists(cfg, ec)) {
             Json j;
             std::string why;
-            if (read_checkpoint_json(cfg, &j, &why) == RAD_OK && j.is_object() &&
-                j.contains("target_parameters") && j["target_parameters"].is_array())
+            if (read_checkpoint_json(cfg, &j, &why) != RAD_OK || !j.is_object()) {
+                RAD_ERR("lora: %s: %s", cfg.c_str(), why.empty() ? "not a JSON object" : why.c_str());
+                return RAD_E_FORMAT;
+            }
+            if (j.contains("target_parameters") && j["target_parameters"].is_array())
                 for (const auto& t : j["target_parameters"])
                     if (t.is_string()) tparams.push_back(t.get<std::string>());
+            if (j.contains("lora_alpha")) {
+                if (lora::read_adapter_scaling(j, cfg, &cfg_scaling, &why) != RAD_OK) {
+                    RAD_ERR("lora: %s", why.c_str());
+                    return RAD_E_FORMAT;
+                }
+                has_cfg_scaling = true;
+                RAD_INFO("lora     %s: lora_alpha %g, r %lld%s%s from adapter_config.json",
+                         path.c_str(), cfg_scaling.alpha, (long long)cfg_scaling.r,
+                         cfg_scaling.rslora ? ", rsLoRA (alpha / sqrt(r))" : "",
+                         cfg_scaling.rank_pattern.empty() && cfg_scaling.alpha_pattern.empty()
+                             ? "" : ", with rank_pattern / alpha_pattern");
+            }
         }
     }
 
@@ -4771,6 +4865,63 @@ int Checkpoint::add_lora(const std::string& path, double strength,
                 }
             }
         }
+        /* One pair's scale at its tensors' rank r. adapter_config.json's rules when it states
+         * lora_alpha, which a `.alpha` tensor or __metadata__.alpha must then agree with; else
+         * the `.alpha` tensor, else __metadata__.alpha, over r; else 1. Times the strength.
+         * `param` is the parameter's own ".name" when the config lists it in target_parameters
+         * (PEFT matches the patterns against the parameter's full name then), else "". */
+        auto pair_scale = [&](const Pair& p, int64_t r, const std::string& param,
+                              float* scale) -> int {
+            *scale = (float)strength;
+            if (p.al) {
+                const int64_t n_el = p.al->shape.empty() ? 1 : p.al->numel();
+                if (n_el != 1 || !p.al->data ||
+                    (p.al->dtype != RAD_F32 && p.al->dtype != RAD_BF16 && p.al->dtype != RAD_F16)) {
+                    RAD_ERR("lora: '%s.alpha' is not a single number", p.module.c_str());
+                    return RAD_E_FORMAT;
+                }
+            }
+            if (!has_cfg_scaling) {
+                if (p.al)
+                    *scale *= rad_load_f32(p.al->data, p.al->dtype, 0) / (float)r;
+                else if (has_file_alpha)
+                    *scale *= (float)(file_alpha / (double)r);
+                return RAD_OK;
+            }
+            /* The module as the runtime loader names it: the first base_model.model. removed. */
+            std::string mod = p.module;
+            if (const size_t at = mod.find("base_model.model."); at != std::string::npos)
+                mod.erase(at, 17);
+            mod += param;
+            const int64_t cr = cfg_scaling.rank_of(mod);
+            const double  ca = cfg_scaling.alpha_of(mod);
+            if (cr != r) {
+                RAD_ERR("lora: '%s' has rank %lld, but adapter_config.json states %lld "
+                        "(r / rank_pattern)", p.module.c_str(), (long long)r, (long long)cr);
+                return RAD_E_FORMAT;
+            }
+            /* The config's alpha as the stated one is stored (bf16 / f16 / f32), so an alpha that
+             * only rounds differently is not a disagreement. */
+            const uint32_t sdt = p.al ? p.al->dtype : (uint32_t)RAD_F32;
+            uint8_t cb[4];
+            rad_store_f32(cb, sdt, 0, (float)ca);
+            const float stated = p.al ? rad_load_f32(p.al->data, p.al->dtype, 0)
+                                      : (float)file_alpha;
+            if ((p.al || has_file_alpha) && rad_load_f32(cb, sdt, 0) != stated) {
+                RAD_ERR("lora: '%s' states alpha %g in %s but %g in adapter_config.json; which "
+                        "one the adapter was trained at is not known; correct or remove the wrong one",
+                        p.module.c_str(), (double)stated,
+                        p.al ? "its .alpha tensor" : "__metadata__", ca);
+                return RAD_E_FORMAT;
+            }
+            *scale *= (float)cfg_scaling.scale(ca, r);
+            if (!std::isfinite(*scale)) {
+                RAD_ERR("lora: module %s: alpha %g over rank %lld is no finite f32 scale "
+                        "(at strength %g)", p.module.c_str(), ca, (long long)r, strength);
+                return RAD_E_FORMAT;
+            }
+            return RAD_OK;
+        };
         for (Pair& p : pairs) {
             if (!p.a && !p.b) continue;
             if (!p.b) {
@@ -4846,6 +4997,7 @@ int Checkpoint::add_lora(const std::string& path, double strength,
              * a rank-3 [E, N, K] tensor, A [E r, K] and B [N, E r]. */
             if (tg.empty() && !tparams.empty()) {
                 const SrcTensor* X = nullptr;
+                std::string param;
                 int hits = 0;
                 for (const std::string& tp : tparams)
                     for (const std::string* m : { &norm, &norm2 })
@@ -4856,7 +5008,7 @@ int Checkpoint::add_lora(const std::string& path, double strength,
                             if (!W)
                                 for (const char* pre : kLoraCkptPrefixes)
                                     if ((W = find(std::string(pre) + tp)) != nullptr) break;
-                            if (W && W != X) { X = W; ++hits; }
+                            if (W && W != X) { X = W; param = tp.substr(m->size()); ++hits; }
                             break;
                         }
                 if (hits > 1) {
@@ -4895,16 +5047,8 @@ int Checkpoint::add_lora(const std::string& path, double strength,
                         return RAD_E_UNSUPPORTED;
                     }
                     const int64_t r = A.shape[0] / E;
-                    float scale = (float)strength;
-                    if (p.al) {
-                        if (!p.al->data || (p.al->shape.empty() ? 1 : p.al->numel()) != 1) {
-                            RAD_ERR("lora: '%s.alpha' is not a single number", p.module.c_str());
-                            return RAD_E_FORMAT;
-                        }
-                        scale *= rad_load_f32(p.al->data, p.al->dtype, 0) / (float)r;
-                    } else if (has_file_alpha) {
-                        scale *= (float)(file_alpha / (double)r);
-                    }
+                    float scale = 0.0f;
+                    RAD_TRY(pair_scale(p, r, param, &scale));
                     LoraPatch lp{ &A, &B, 0, K, scale };
                     lp.n_expert = E;
                     lp.r = r;
@@ -4974,18 +5118,13 @@ int Checkpoint::add_lora(const std::string& path, double strength,
                         (long long)B.shape[0]);
                 return RAD_E_FORMAT;
             }
-            float scale = (float)strength;
-            if (p.al) {
-                const int64_t n_el = p.al->shape.empty() ? 1 : p.al->numel();
-                if (n_el != 1 || !p.al->data ||
-                    (p.al->dtype != RAD_F32 && p.al->dtype != RAD_BF16 && p.al->dtype != RAD_F16)) {
-                    RAD_ERR("lora: '%s.alpha' is not a single number", p.module.c_str());
-                    return RAD_E_FORMAT;
-                }
-                scale *= rad_load_f32(p.al->data, p.al->dtype, 0) / (float)r;
-            } else if (has_file_alpha) {
-                scale *= (float)(file_alpha / (double)r);
-            }
+            /* target_parameters may also name a plain module's `weight`, in full or by its end. */
+            std::string param;
+            for (const std::string& tp : tparams)
+                if (tp.ends_with(".weight") && ("." + norm2 + ".weight").ends_with("." + tp))
+                    param = ".weight";
+            float scale = 0.0f;
+            RAD_TRY(pair_scale(p, r, param, &scale));
             /* Record lazy LoraPatch descriptors instead of materializing W + scale * B @ A into
              * `owned_`. `piece_f32` / `ckpt_plane_rows` evaluate them on the fly in row bands. */
             int64_t off = 0;
@@ -4999,11 +5138,17 @@ int Checkpoint::add_lora(const std::string& path, double strength,
         }
         opened.push_back(std::move(st));
     }
+    float lo = staged.empty() ? (float)strength : staged.front().patch.scale, hi = lo;
+    for (const StagedPatch& sp : staged) {
+        lo = std::min(lo, sp.patch.scale);
+        hi = std::max(hi, sp.patch.scale);
+    }
     for (auto& st : opened) lora_files_.push_back(std::move(st));
     for (const StagedPatch& sp : staged) tensors_[sp.tensor_idx].loras.push_back(sp.patch);
     if (merged)
         merged->insert(merged->end(), staged_merged.begin(), staged_merged.end());
-    RAD_INFO("lora     %s: %d tensor(s) merged at strength %g", path.c_str(), n_merged, strength);
+    RAD_INFO("lora     %s: %d tensor(s) merged at strength %g, effective scale %s", path.c_str(),
+             n_merged, strength, lo == hi ? fmt("%g", lo).c_str() : fmt("%g to %g", lo, hi).c_str());
     return RAD_OK;
 }
 
@@ -5024,6 +5169,7 @@ int Checkpoint::add_file(const std::string& path) {
     } else {
         RAD_TRY(add_shard(path));
     }
+    if (meta_.arch == "minimaxh3") RAD_TRY(finish_minimaxh3());
     meta_.finish();
     return RAD_OK;
 }
@@ -5089,6 +5235,7 @@ const SrcTensor* Checkpoint::slice(const SrcTensor& st, int index, const char* d
     v.shape.assign(st.shape.begin() + 1, st.shape.end());
     v.bytes     = st.bytes / n;
     v.data      = (const uint8_t*)st.data + (size_t)index * (size_t)v.bytes;
+    v.convrot_group = st.convrot_group;
     if (!st.loras.empty()) {
         v.loras = st.loras;
         const int64_t stride =
@@ -5132,10 +5279,18 @@ const SrcTensor* Checkpoint::rows(const SrcTensor& st, int64_t r0, int64_t n, co
     v.shape[0]  = n;
     v.bytes     = rb * n;
     v.data      = (const uint8_t*)st.data + (size_t)(r0 * rb);
+    v.convrot_group = st.convrot_group;
     if (!st.loras.empty()) {
         v.loras = st.loras;
         for (LoraPatch& lp : v.loras) lp.b_row_off += r0;
     }
+    sliced_.push_back(std::move(v));
+    return &sliced_.back();
+}
+
+const SrcTensor* Checkpoint::with_convrot(const SrcTensor& st, int32_t group) {
+    SrcTensor v = st;
+    v.convrot_group = group;
     sliced_.push_back(std::move(v));
     return &sliced_.back();
 }
@@ -5644,6 +5799,67 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
                             [](char c) { return c >= '0' && c <= '9'; }))
                 if ((sc = ck.find(n.substr(0, at) + ".weight_scale"))) shard_scaled = true;
         }
+        /* ComfyUI comfy_quant companion (`X.comfy_quant` UTF-8 JSON U8 tensor beside `X.weight`
+         * and `X.weight_scale`): int8_tensorwise, optionally with ConvRot grouped regular
+         * Hadamard rotation along K. Decoded to f32 on read so a recipe rule can quantise or cast
+         * it; never served raw. */
+        if (!sc && st) {
+            std::string base;
+            if (weight_base(s1.name, &base)) {
+                if (const SrcTensor* cq = ck.find(base + ".comfy_quant")) {
+                    if (st->rad_dtype != RAD_I8)
+                        return refuse(RAD_E_FORMAT, "'" + st->name + "' has a comfy_quant "
+                                                    "descriptor beside non-int8 data");
+                    if (cq->rad_dtype != RAD_U8 || !cq->data || cq->bytes <= 0)
+                        return refuse(RAD_E_FORMAT, "'" + cq->name + "' is not a U8 JSON "
+                                                    "descriptor");
+                    bool over = false, deep = false;
+                    const std::string raw(static_cast<const char*>(cq->data), (size_t)cq->bytes);
+                    const Json j = Json::parse_container(raw, &over, &deep);
+                    if (over || deep || j.is_discarded() || !j.is_object())
+                        return refuse(RAD_E_FORMAT, "'" + cq->name + "' is not a valid JSON object");
+                    const auto fit = j.find("format");
+                    if (fit == j.end() || !fit->is_string())
+                        return refuse(RAD_E_FORMAT, "'" + cq->name + "' names no format");
+                    const std::string fmt = fit->get<std::string>();
+                    if (fmt != "int8_tensorwise")
+                        return refuse(RAD_E_UNSUPPORTED, "'" + cq->name + "' uses comfy_quant "
+                                                         "format '" + fmt + "', which this reader "
+                                                         "does not decode (int8_tensorwise is "
+                                                         "supported)");
+                    bool convrot = false;
+                    if (const auto cit = j.find("convrot"); cit != j.end()) {
+                        if (!cit->is_boolean())
+                            return refuse(RAD_E_FORMAT, "'" + cq->name + "': convrot is not a bool");
+                        convrot = cit->get<bool>();
+                    }
+                    int32_t cg = 0;
+                    if (convrot) {
+                        int64_t gs = 256;
+                        if (const auto git = j.find("convrot_groupsize"); git != j.end()) {
+                            if (!git->is_number_integer())
+                                return refuse(RAD_E_FORMAT, "'" + cq->name + "': convrot_groupsize "
+                                                            "is not an integer");
+                            gs = git->get<int64_t>();
+                        }
+                        int64_t p = 4;
+                        while (p < gs && p <= (int64_t)INT32_MAX / 4) p *= 4;
+                        if (gs < 4 || p != gs)
+                            return refuse(RAD_E_FORMAT, "'" + cq->name + "': convrot_groupsize " +
+                                                        std::to_string(gs) + " is not a power of 4");
+                        if (st->shape.size() != 2 || st->shape[1] <= 0 || st->shape[1] % gs != 0)
+                            return refuse(RAD_E_SHAPE, "'" + st->name + "' columns do not divide "
+                                                       "by convrot_groupsize " + std::to_string(gs));
+                        cg = (int32_t)gs;
+                    }
+                    sc = ck.find(base + ".weight_scale");
+                    if (!sc)
+                        return refuse(RAD_E_FORMAT, "'" + st->name + "' has comfy_quant but no '" +
+                                                    base + ".weight_scale'");
+                    if (cg > 0) st = ck.with_convrot(*st, cg);
+                }
+            }
+        }
         /* A weight shipped in an imported form is read through that form's views. A row piece
          * of an NVFP4 import (e2m1 codes beside an f32 scale plane with one row a weight row, as
          * import_piece makes ModelOpt's and compressed-tensors' NVFP4) takes those rows of both
@@ -5724,6 +5940,8 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
                     sc = ck.rows(*sc, r0 / br, (nrows + br - 1) / br, name.c_str());
                 } else if (srows == whole_rows) {
                     sc = ck.rows(*sc, r0, nrows, name.c_str());
+                } else if (per_tensor_scale(*sc, whole_rows)) {
+                    /* A single scale covers every row slice as-is. */
                 } else {
                     return refuse(RAD_E_SHAPE, "'" + sc->name + "' has " + std::to_string(srows) +
                                                " rows for the " + std::to_string(whole_rows) +
@@ -6037,6 +6255,44 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
             set_enc("affine", dt, sdt, n_row || n_rowblk ? 1 : br,
                     n_row ? 0 : bc);
         }
+    } else if (dt == RAD_I8 && scaled) {
+        /* ComfyUI int8_tensorwise (with or without ConvRot): signed int8 codes beside a per-row
+         * ([N] or [N, 1]) or per-tensor float scale. Never served raw; ckpt_rows_f32 dequantises
+         * and un-rotates it for a recipe rule to quantise or cast. */
+        const uint32_t sdt = out->scales[0]->rad_dtype;
+        bool bad = sdt != RAD_F32 && sdt != RAD_BF16 && sdt != RAD_F16;
+        if (bad) out->why = "its int8 scale plane is not f32, bf16 or f16";
+        bool any_rot = false;
+        for (size_t k = 0; k < out->pieces.size() && !bad; ++k) {
+            const SrcTensor& pk = *out->pieces[k];
+            const SrcTensor& sk = *out->scales[k];
+            if (pk.convrot_group > 0) any_rot = true;
+            int64_t r = 0, c = 0;
+            rad_enc_view((uint32_t)pk.shape.size(), pk.shape.data(), &r, &c);
+            int64_t sr = 0, scl = 0;
+            rad_enc_view((uint32_t)sk.shape.size(), sk.shape.data(), &sr, &scl);
+            const bool one = per_tensor_scale(sk, r);
+            const bool row1 = sk.shape.size() == 1 && sk.shape[0] == r;
+            const bool row2 = sk.shape.size() >= 2 && sr == r && scl == 1;
+            if (sk.rad_dtype != sdt) {
+                bad = true;
+                out->why = "its int8 pieces' scale planes differ in dtype";
+            } else if (!(one || row1 || row2)) {
+                bad = true;
+                out->why = "'" + sk.name + "' is neither a per-row nor per-tensor scale of '" +
+                           pk.name + "'";
+            }
+        }
+        if (!bad && d != 0 && out->pieces.size() > 1) {
+            bad = true;
+            out->why = "its int8 pieces are joined along a column, across their scale planes";
+        }
+        if (!bad) {
+            set_enc("affine", RAD_I8, sdt, 1, 0);
+            out->why = std::string("it is ComfyUI int8_tensorwise") +
+                       (any_rot ? " (convrot)" : "") +
+                       ", which no kernel serves as stored; a recipe rule re-quantises or casts it";
+        }
     } else if (p0.ct_group) {
         /* CT-INT4: one group throughout, joined only along rows, as GPTQ. A symmetric weight's
          * codes become signed i4 (the offset removed at relayout); an asymmetric one keeps its u4
@@ -6307,6 +6563,29 @@ int walk_padded(const CkptWeight& w, int64_t pos, int64_t end, OnValid&& on_vali
     return RAD_OK;
 }
 
+/* Inverse (and forward: H4 is symmetric and orthogonal) of ComfyUI's ConvRot regular Hadamard
+ * transform over one g-element group (g a power of 4): Kronecker product of
+ *   1/2 * [[ 1,  1,  1, -1],
+ *          [ 1,  1, -1,  1],
+ *          [ 1, -1,  1,  1],
+ *          [-1,  1,  1,  1]]. */
+void convrot_hadamard_inplace(float* v, int64_t g) {
+    for (int64_t s = 1; s < g; s *= 4) {
+        for (int64_t b = 0; b < g; b += 4 * s) {
+            for (int64_t i = 0; i < s; ++i) {
+                const double a0 = v[b + i];
+                const double a1 = v[b + s + i];
+                const double a2 = v[b + 2 * s + i];
+                const double a3 = v[b + 3 * s + i];
+                v[b + i]         = (float)(0.5 * ( a0 + a1 + a2 - a3));
+                v[b + s + i]     = (float)(0.5 * ( a0 + a1 - a2 + a3));
+                v[b + 2 * s + i] = (float)(0.5 * ( a0 - a1 + a2 + a3));
+                v[b + 3 * s + i] = (float)(0.5 * (-a0 + a1 + a2 + a3));
+            }
+        }
+    }
+}
+
 }  /* namespace */
 
 int ckpt_rows_f32(const CkptWeight& w, int64_t r0, int64_t nr, float* out, std::string* why) {
@@ -6426,6 +6705,27 @@ int ckpt_rows_f32(const CkptWeight& w, int64_t r0, int64_t nr, float* out, std::
                                      one ? 0 : ((r - base) / br) * sc + c / bc);
                     out[(r - r0) * w.cols + c] *= lv;
                 }
+            base += pr;
+        }
+    }
+    /* Undo ComfyUI's ConvRot grouped regular Hadamard rotation along K per piece after scaling. */
+    {
+        int64_t base = 0;
+        for (size_t k = 0; k < w.pieces.size(); ++k) {
+            const SrcTensor& pk = *w.pieces[k];
+            int64_t pr = 0, pc = 0;
+            rad_enc_view((uint32_t)pk.shape.size(), pk.shape.data(), &pr, &pc);
+            if (pk.convrot_group > 0) {
+                const int64_t g = pk.convrot_group;
+                if (w.cols % g != 0)
+                    return refuse(RAD_E_SHAPE, "'" + pk.name + "' width does not divide by "
+                                               "convrot_groupsize " + std::to_string(g));
+                for (int64_t r = std::max(r0, base); r < std::min(r0 + nr, base + pr); ++r) {
+                    float* row = out + (r - r0) * w.cols;
+                    for (int64_t col = 0; col < w.cols; col += g)
+                        convrot_hadamard_inplace(row + col, g);
+                }
+            }
             base += pr;
         }
     }

@@ -762,6 +762,10 @@ int Engine::run_server() {
             return gen_lora_validate(uses, err);
         };
         o.gen_loras = [this] { return gen_loras(); };
+        o.gen_max_loras = cfg_.lora.slots();
+        o.gen_max_lora_rank = cfg_.lora.rank(true);
+        o.gen_lora_merge = cfg_.lora.merge != LoraConfig::kMergeOff;
+        if (!cfg_.lora.edit.empty()) o.gen_edit_loras = { { cfg_.lora.edit, cfg_.lora.edit_scale } };
         auto verify_lora_in_dir = [this](const std::string& d, std::string* resolved,
                                          std::string* e) -> bool {
             if (cfg_.lora.dir.empty()) { *resolved = d; return true; }
@@ -1242,11 +1246,17 @@ int Engine::run_server() {
         // A JOINT_STEP image template declares grounded vision plus latent references (Krea)
         // unless vit_ref_area selects dual-resolution independent reference sizing (Qwen-Image-Edit).
         in.refs_fit_output = gd.layout == RAD_GEN_LAYOUT_JOINT_STEP && !in.refs_encoder_only &&
-                             gd.vit_ref_area <= 0;
+                             gd.vit_ref_area <= 0 && gd.vit_short_max <= 0;
         in.max_refs = mm_proc || in.refs_encoder_only ? gen::refs_within(gd, o.max_ctx) : 0;
         in.ref_shrink_only = gd.ref_shrink_only != 0;
         in.ref_area = gd.ref_area;
         in.vit_ref_area = gd.vit_ref_area;
+        in.min_gen_area = gd.min_gen_area;
+        in.ref_short_min = gd.ref_short_min;
+        in.ref_short_max = gd.ref_short_max;
+        in.vit_short_min = gd.vit_short_min;
+        in.vit_short_max = gd.vit_short_max;
+        in.ref_crop_top_left = gd.ref_crop_top_left != 0;
         in.ref_multiple = gd.ref_latent_scale > 0 ? gd.ref_latent_scale : gd.size_multiple;
         in.default_width = gd.default_width;
         in.default_height = gd.default_height;
@@ -1257,10 +1267,12 @@ int Engine::run_server() {
         in.fixed_steps = (int64_t)pg.gen_str.sigmas.size();
         in.default_cfg = gd.default_cfg;
         in.cfg_original = gd.cfg_original != 0;
+        in.recommended = pg.gen_recommended;
         in.has_default_negative = pg.gen_str.has_default_negative;
         in.default_negative = pg.gen_str.default_negative;
         in.min_tokens = gd.min_tokens;
         in.pad_token = gd.pad_token;
+        in.max_text_tokens = gd.max_text_tokens;
         in.aux_tokens = gd.aux_tokens != 0;
         in.aux_max_tokens = gd.aux_max_tokens;
         if (in.aux_tokens) {
@@ -1273,7 +1285,7 @@ int Engine::run_server() {
             RAD_TRY(image_bridge.aux.init(aux_vocab_));
             image_bridge.has_aux = true;
         }
-        in.samplers = gd.train_steps > 0 ? gd.samplers : 0;
+        in.samplers = gd.samplers;
         in.default_sampler = gd.default_sampler;
         in.default_scheduler = gd.default_scheduler;
         in.chunk_tokens = gd.chunk_tokens;
@@ -1351,6 +1363,11 @@ int Engine::run_server() {
         in.ref_max = ad.ref_max;
         in.ref_pad_left = ad.ref_pad_left != 0;
         in.split_words = ad.split_words;
+        in.voices = pg.agen_str.voices;
+        in.voice_free = pg.audio_voice_free != 0;
+        in.kind = pg.audio_kind == RAD_AUDIO_MUSIC    ? "music"
+                  : pg.audio_kind == RAD_AUDIO_SPEECH ? "speech"
+                                                      : "";
         audio_bridge.drv = aud_gen_;
         audio_bridge.plugins = &plugins_;
         d.audio = &audio_bridge;
@@ -1438,6 +1455,9 @@ int Engine::run_server() {
         in.frames_tail = vd.frames_tail;
         in.min_chunks = vd.min_chunks;
         in.max_chunks = vd.max_chunks;
+        in.max_long_chunks = pg.video_long.max_long_chunks;
+        in.keyframes_with_refs = pg.video_long.keyframes_with_refs != 0;
+        in.recommended = pg.gen_recommended;
         in.size_multiple = vd.size_multiple;
         in.min_side = vd.min_side;
         in.max_area = vd.max_area;

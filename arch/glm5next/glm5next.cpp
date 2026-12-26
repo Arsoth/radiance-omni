@@ -28,7 +28,7 @@
 #include "rad_block_glm_vision.h"
 #include <arch/rad_block_mlp_q.h>
 #include <arch/rad_block_moe_q.h>
-#include <arch/rad_expert_split.h>
+#include <rad_expert_split.h>
 #include <cstdio>
 #include <memory>
 
@@ -109,17 +109,24 @@ static thread_local std::unique_ptr<Model> probe_model;
  * bf16 expert is served only whole. No answer means no container entry, and what is not known to
  * be MXFP4 stays whole. */
 /* Whether every routed expert can be split by width over the ranks: MXFP4 (format 8) or the IQR
- * computed trellis (format 11), each a scale a row and K in whole 128-wide units, so a rank's 512
- * columns of an expert's down projection are four whole units and its gate/up rows whole rows. */
-static bool experts_split_by_width(RadBuilder* b, Names& nm, Names* mtp_nm = nullptr) {
+ * computed trellis (format 11), each a scale a row and K in whole 128-wide units, and for trellis
+ * gate_up the rank's per-part width must be a whole multiple of the trellis run length so no run
+ * is sliced across ranks (e.g. GLM-5.3-Flash TP8 has width 256 < run 512 and uses whole experts). */
+static bool experts_split_by_width(RadBuilder* b, Names& nm, int world, Names* mtp_nm = nullptr) {
+    const int64_t width = GlmTp::expert_width(world);
     auto check_layer = [&](Names& n, int l) {
         for (int ge = 0; ge < 288; ++ge)
-            for (const char* fmt : { "blk.%d.ffn_gate_up_exps.%d.weight",
-                                     "blk.%d.ffn_down_exps.%d.weight" }) {
+            for (int p = 0; p < 2; ++p) {
+                const char* fmt = p == 0 ? "blk.%d.ffn_gate_up_exps.%d.weight"
+                                         : "blk.%d.ffn_down_exps.%d.weight";
                 RadEncoding e{};
                 if (!weight_enc(b, n.f(fmt, l, ge), &e)) return false;
                 const int f = MoeQ::format_of(e);
                 if (f != 8 && f != 11) return false;
+                if (f == 11 && p == 0) {
+                    const RadEncPlane* tp = rad_enc_plane(&e, "trellis");
+                    if (!tp || tp->block[0] <= 0 || (width % tp->block[0]) != 0) return false;
+                }
             }
         return true;
     };
@@ -287,12 +294,13 @@ static int indexer_buffers(RadBuilder* b, Model& m) {
     c.unscored = decl_b(b, nm.f("index_unscored"), RAD_F32, { T, std::min<int64_t>(513, blocks) });
     c.selected = m.aw.core.selected;
     c.length = m.aw.core.length;
-    c.nsel = decl_b(b, nm.f("selected_count"), RAD_I32, { T });
+    c.nsel = decl_b(b, nm.f("selected_count"), RAD_I32, { TQ });
     /* The MLA block's resolve count: qsa_select's second output, never `length`. */
     m.aw.core.nsel = c.nsel;
     if (g.world > 1) {
         c.cu_part = decl_b(b, nm.f("index_part_bounds"), RAD_I32, { g.max_seqs + 1 });
         c.sel_part = decl_b(b, nm.f("selected_part"), RAD_I32, { part, 513 });
+        c.nsel_part = decl_b(b, nm.f("selected_count_part"), RAD_I32, { part });
         c.len_part = decl_b(b, nm.f("length_part"), RAD_I32, { part });
     }
     return RAD_OK;
@@ -372,7 +380,7 @@ static int kv_groups(RadBuilder* b, Model& m, const RadBuildCtx* ctx) {
      * RadBuildCtx::state_dtype). The live state is rounded at every token, unlike the checkpoint
      * snapshots' --checkpoint-dtype: halving it halves the state traffic and changes the text. */
     d.kind = RAD_KV_LINEAR;
-    d.dtype = ctx && rad_state_dtype_base(ctx->state_dtype) == RAD_F16 ? RAD_F16 : RAD_F32;
+    d.dtype = ctx && ctx->state_dtype == RAD_F16 ? RAD_F16 : RAD_F32;
     m.state_dtype = d.dtype;
     if (d.dtype == RAD_F16) rad_note(b, "KDA state cache f16 (--state-cache-dtype f16)");
     d.n_head_kv = GlmTp::heads(g.world);
@@ -543,6 +551,7 @@ static int geometry(Geom& g, const RadModelMeta* meta, const RadBuildCtx* ctx, i
      * the ring. */
     g.kv_resident = ctx->kv_resident_blocks;
     g.kv_host_tokens = ctx->kv_host_tokens;
+    g.kv_stream_layers = meta->n_layers;
     g.max_logit_rows = std::min<int64_t>(g.max_tok, g.max_seqs * (g.max_spec + 1));
     if (ctx->max_out_rows > g.max_logit_rows) g.max_logit_rows = ctx->max_out_rows;
     g.eps = meta->rms_eps;
@@ -614,7 +623,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const bool want_mtp = rad_ctx_draft_head(ctx) != 0;
     m.whole_experts = world == 2 || (world > 2 && (ctx->expert_file_tier ||
                                                    !experts_split_by_width(
-                                                       b, nm, want_mtp ? &m.mtp.nm : nullptr)));
+                                                       b, nm, world,
+                                                       want_mtp ? &m.mtp.nm : nullptr)));
     if (m.whole_experts) {
         /* Even counts, as the quantised GEMM's two parity tables need. A rank given few enough
          * experts to hold them all in VRAM streams none over its link. */

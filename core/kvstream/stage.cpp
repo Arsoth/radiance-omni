@@ -241,6 +241,7 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
                 return;
             }
             kb->handoff_runs.clear();
+            kb->handoff_valid = false;
             if (blocks > 0 && layers > 0 && ks->slots > 0 && ks->slots < blocks) {
                 if (!wipe_maps()) {
                     close_all_cov_gates();
@@ -294,7 +295,7 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
                     return;
                 }
                 kb->stage_dirty = false;
-                if (was_dirty) {
+                if (was_dirty && kb->handoff_valid) {
                     bool partial = false, ident = false;
                     int64_t filled = 0;
                     /* Warm the ring from the previous stage pass's runs as a best-effort cache
@@ -314,6 +315,7 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
                 kb->maps_suspect = false;
             }
             kb->handoff_runs.clear();
+            kb->handoff_valid = false;
         } else if (kb->depth == 1 && b->draft_pass == 0) {
             /* Entering Stage view from Ring view (or after a suspect wipe): wipe stale ring
              * residency maps (`res[blk]`) before any staged store runs so streamed store kernels
@@ -343,6 +345,7 @@ void kvstream_enter(Ctx* c, const RadBatch* b) {
                     st.src.bytes > 0) {
                     if (kb->handoff_pass_id != st.pass_id) {
                         kb->handoff_runs = kb->stage_runs;
+                        kb->handoff_valid = b->n_out > 0;
                         kb->handoff_pass_id = st.pass_id;
                     }
                     kb->stage_dirty = true;
@@ -846,6 +849,8 @@ int kvstage_run(Ctx* c, int group, int layer, bool after) {
         }
         if (kb->handoff_pass_id != st.pass_id) {
             kb->handoff_runs = kb->stage_runs;
+            if (!b || b->draft_pass == 0 || b->n_out > 0)
+                kb->handoff_valid = (b && b->n_out > 0);
             kb->handoff_pass_id = st.pass_id;
         }
         kb->stage_dirty = true;

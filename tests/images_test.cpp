@@ -128,9 +128,10 @@ TEST(an_image_model_names_the_images_endpoints_and_its_capabilities) {
     CHECK(!caps.value("grammar", true));
     CHECK(!caps.value("video", true));
     CHECK(!caps.value("loras", true));
+    CHECK(!caps.contains("max_loras"));
 }
 
-/* A generator started with adapters says so on its card. */
+/* A generator started with adapters says so on its card, with its slots and their rank. */
 TEST(an_image_model_with_adapters_states_loras_on_its_card) {
     FakeImageGen image;
     Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
@@ -138,8 +139,13 @@ TEST(an_image_model_with_adapters_states_loras_on_its_card) {
         o.image_model = true;
         o.gen_lora_acquire = [](const auto&, int32_t*, std::shared_ptr<void>*, std::string*,
                                 std::string*) { return RAD_OK; };
+        o.gen_max_loras = 2;
+        o.gen_max_lora_rank = 64;
     }});
-    CHECK(json::parse(f.get("/v1/models").body)["data"][0]["capabilities"].value("loras", false));
+    const json caps = json::parse(f.get("/v1/models").body)["data"][0]["capabilities"];
+    CHECK(caps.value("loras", false));
+    CHECK_EQ(caps.value("max_loras", 0), 2);
+    CHECK_EQ(caps.value("max_lora_rank", 0), 64);
 }
 
 /* ================================================================== the request handed over */
@@ -211,6 +217,7 @@ TEST(usage_counts_each_pictures_tokens_in_every_branch) {
  * prompt shorter than the model's minimum after the fixed prefix is padded with its padding token
  * (an empty prompt is one, and is not turned into " " first). */
 TEST(a_second_tokenizer_and_a_minimum_prompt_reach_the_generator) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
     Images s;
     s.img.inf.aux_tokens = true;
     s.img.inf.aux_max_tokens = 4;
@@ -246,6 +253,7 @@ TEST(a_second_tokenizer_and_a_minimum_prompt_reach_the_generator) {
  * after the template's fixed prefix, and a prompt that fills its last window exactly takes no
  * empty one after it. */
 TEST(a_discrete_model_takes_its_sampler_and_reads_the_prompt_in_windows) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
     Images s;
     const json flow = s.gen({ { "prompt", "x" }, { "sampler", "euler" } }, 400);
     CHECK_EQ(str_at(flow["error"], "param"), std::string("sampler"));
@@ -278,10 +286,56 @@ TEST(a_discrete_model_takes_its_sampler_and_reads_the_prompt_in_windows) {
     CHECK_EQ(str_at(badk["error"], "param"), std::string("scheduler"));
 }
 
+/* A model that cuts its prompt (RadGeneratorDecl::max_text_tokens) has it cut after the fixed
+ * prefix before the deployment's length check reads it, so a prompt longer than that limit is
+ * truncated as the reference tokenizer does, not refused, and the response says how many tokens
+ * the model did not read. */
+TEST(a_prompt_past_the_models_token_limit_is_cut_before_the_length_check) {
+    Images s;
+    s.img.inf.max_cond_tokens = 6;
+    const json longp = s.gen({ { "prompt", "abcdefghij" } }, 400);
+    CHECK_EQ(str_at(longp["error"], "param"), std::string("prompt"));
+    CHECK(s.img.got.empty());
+    s.img.inf.max_text_tokens = 2;
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
+    const json cut = s.gen({ { "prompt", "abcdefghij" }, { "negative_prompt", "abc" },
+                             { "true_cfg_scale", 4.0 } });
+    REQUIRE(!s.img.got.empty());
+    CHECK(s.last().pos.tokens == std::vector<int32_t>({ '<', 's', '>', 'a', 'b' }));
+    CHECK_EQ(s.last().pos.n_drop, (int32_t)3);
+    CHECK_EQ(cut.value("prompt_truncated_tokens", (int64_t)0), (int64_t)8);
+    CHECK_EQ(cut.value("negative_prompt_truncated_tokens", (int64_t)0), (int64_t)1);
+    /* A prompt within the limit is left whole. */
+    const json whole = s.gen({ { "prompt", "a" } });
+    CHECK(s.last().pos.tokens == std::vector<int32_t>({ '<', 's', '>', 'a' }));
+    CHECK(!whole.contains("prompt_truncated_tokens"));
+}
+
+/* An image card states the recommended ranges the plugin gave, and the values `rebalance` takes
+ * where the model has it: the presets only on a model that declares them. */
+TEST(an_image_card_states_its_recommendations_and_rebalance_values) {
+    Images s;
+    const auto caps = [&] { return json::parse(s.f->get("/v1/models").body)["data"][0]["capabilities"]; };
+    json c = caps();
+    CHECK(!c.contains("image_recommended_steps"));
+    CHECK(!c.contains("image_recommended_guidance"));
+    CHECK(!c.contains("image_rebalance"));
+    s.img.inf.recommended = { 20, 40, 3.5, 5.5 };
+    s.img.inf.cond_opts = RAD_GEN_COND_REBALANCE;
+    c = caps();
+    CHECK_EQ(c["image_recommended_steps"], json::array({ 20, 40 }));
+    CHECK_EQ(c["image_recommended_guidance"], json::array({ 3.5, 5.5 }));
+    CHECK_EQ(c["image_rebalance"], json::array({ false, true, "legacy" }));
+    s.img.inf.cond_opts = RAD_GEN_COND_REBALANCE | RAD_GEN_COND_REBALANCE_PRESET;
+    CHECK_EQ(caps()["image_rebalance"],
+             json::array({ false, true, "legacy", "balanced", "detail", "subtle" }));
+}
+
 /* `rebalance` is a boolean, JSON or form ("true", "1", "false", "0"). `true` reaches the generator
  * as RAD_GEN_COND_REBALANCE only on a model that declares it, and is a 400 naming the field on
  * one that does not; `false` is accepted by every model. */
 TEST(rebalance_reaches_a_model_that_declares_it_and_is_refused_by_one_that_does_not) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
     Images s;
     const json no = s.gen({ { "prompt", "x" }, { "rebalance", true } }, 400);
     CHECK_EQ(str_at(no["error"], "param"), std::string("rebalance"));
@@ -319,6 +373,7 @@ TEST(rebalance_reaches_a_model_that_declares_it_and_is_refused_by_one_that_does_
  * form. A model whose rebalance declares no presets takes `true` and "legacy" and refuses the
  * others with a 400 naming the field; an unknown name is a 400 everywhere. */
 TEST(rebalance_presets_reach_a_model_that_declares_them) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
     Images s;
     const int32_t R = RAD_GEN_COND_REBALANCE, sh = RAD_GEN_COND_REBALANCE_PRESET_SHIFT;
     s.img.inf.cond_opts = RAD_GEN_COND_REBALANCE;
@@ -359,6 +414,7 @@ TEST(rebalance_presets_reach_a_model_that_declares_them) {
  * prompt, handed on as s + 1; `guidance_scale` is the same field as `true_cfg_scale`, 0 turns it
  * off, and naming both is refused. An RGB model refuses a transparent background. */
 TEST(guidance_follows_the_model_cards_terms_and_its_default_negative) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
     Images s;
     s.img.inf.cfg_original = true;
     s.img.inf.default_cfg = 4.5;
@@ -431,6 +487,141 @@ TEST(mask_discovery_matches_image_edit_admission) {
     s.img.inf.max_refs = 0;
     CHECK_EQ(caps()["image_edit_mask"], false);
     CHECK_EQ(s.post("/v1/images/edits", body).status, 501);
+}
+
+/* `strength` below 1 on an edit starts the image from the first picture: unmasked, its mask is
+ * all 1 and nothing is pasted back; masked, the mask stands. A generation, a model without
+ * RAD_GEN_COND_INIT and a strength outside (0, 1] are refused. */
+TEST(strength_starts_an_edit_from_its_first_picture) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
+    Images s;
+    const json body = { { "prompt", "x" }, { "size", "64x64" }, { "strength", 0.4 },
+                        { "image", data_url(png(64, 64, 255, 255)) } };
+    auto caps = [&] {
+        return json::parse(s.f->get("/v1/models").body)["data"][0]["capabilities"];
+    };
+    CHECK_EQ(caps()["image_edit_strength"], false);
+    auto r = s.post("/v1/images/edits", body);
+    CHECK_EQ(r.status, 400);
+    CHECK_EQ(str_at(json::parse(r.body)["error"], "param"), std::string("strength"));
+    s.img.inf.cond_opts = RAD_GEN_COND_INPAINT | RAD_GEN_COND_INIT;
+    CHECK_EQ(caps()["image_edit_strength"], true);
+    REQUIRE_EQ(s.post("/v1/images/edits", body).status, 200);
+    CHECK(s.last().inpaint);
+    CHECK_EQ(s.last().strength, 0.4);
+    CHECK_EQ(s.last().cond_opts, (int32_t)(RAD_GEN_COND_INPAINT | RAD_GEN_COND_INIT));
+    CHECK_EQ(s.last().inp_src.w, 64);
+    REQUIRE_EQ(s.last().inp_mask.size(), (size_t)16);
+    CHECK_EQ(s.last().inp_mask.back(), 1.0f);
+    json masked = body;
+    masked["mask"] = data_url(png(64, 64, 0, 255));
+    REQUIRE_EQ(s.post("/v1/images/edits", masked).status, 200);
+    CHECK_EQ(s.last().inp_mask.back(), 0.0f);
+    json full = body;
+    full["strength"] = 1.0;
+    REQUIRE_EQ(s.post("/v1/images/edits", full).status, 200);
+    CHECK(!s.last().inpaint);
+    json zero = body;
+    zero["strength"] = 0.0;
+    CHECK_EQ(s.post("/v1/images/edits", zero).status, 400);
+    const json g = s.gen({ { "prompt", "x" }, { "strength", 0.5 } }, 400);
+    CHECK_EQ(str_at(g["error"], "param"), std::string("strength"));
+}
+
+/* `mask_feather` blurs the mask's edge: the tokens either side of it are partly repainted, the
+ * seam is blended between the model's pixels and the picture's, and pixels farther than the
+ * radius from the mask are still the model's or the picture's exactly. A feather without a mask is
+ * refused. */
+TEST(mask_feather_weights_the_latent_mask_and_blends_the_seam) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
+    Images s;
+    s.img.inf.cond_opts = RAD_GEN_COND_INPAINT;
+    CHECK_EQ(json::parse(s.f->get("/v1/models").body)["data"][0]["capabilities"]
+                 ["image_edit_mask_feather"], true);
+    json body = { { "prompt", "x" }, { "size", "64x64" }, { "mask_feather", 8 },
+                  { "image", data_url(png(64, 64, 255, 255)) },
+                  { "mask", data_url(png(64, 64, 0, 255)) } };
+    const HttpResponse res = s.post("/v1/images/edits", body);
+    REQUIRE_EQ(res.status, 200);
+    const std::vector<float>& m = s.last().inp_mask;
+    REQUIRE_EQ(m.size(), (size_t)16);
+    CHECK_EQ(m[0], 1.0f);
+    CHECK(m[1] > 0.5f && m[1] < 1.0f);
+    CHECK(m[2] > 0.0f && m[2] < 0.5f);
+    CHECK_EQ(m[3], 0.0f);
+    std::vector<uint8_t> file;
+    REQUIRE(base64_decode(json::parse(res.body)["data"][0]["b64_json"].get<std::string>(), &file));
+    mm::FrameRGBA out;
+    std::string why;
+    REQUIRE_EQ(mm::decode_image_rgba(file.data(), file.size(), 64 * 64, &out, &why), RAD_OK);
+    const auto red = [&](int x) { return (int)out.rgba[((size_t)10 * 64 + x) * 4]; };
+    CHECK_EQ(red(23), 0);
+    CHECK(red(28) > 0 && red(28) < red(32) && red(32) < red(36) && red(36) < 200);
+    CHECK_EQ(red(40), 200);
+    body.erase("mask");
+    const HttpResponse bad = s.post("/v1/images/edits", body);
+    CHECK_EQ(bad.status, 400);
+    CHECK_EQ(str_at(json::parse(bad.body)["error"], "param"), std::string("mask_feather"));
+}
+
+/* `mask_crop` makes the mask's box, grown by the padding, at the model's area at the box's aspect
+ * and puts it back into the picture at its own size: the repainted pixels are the model's and
+ * every other pixel, inside the box or out, is the picture's byte for byte. A size, a padding
+ * without a crop and a crop without a mask are refused. */
+TEST(mask_crop_makes_the_masks_box_and_keeps_the_rest_of_the_picture_exact) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
+    Images s;
+    s.img.inf.cond_opts = RAD_GEN_COND_INPAINT;
+    CHECK_EQ(json::parse(s.f->get("/v1/models").body)["data"][0]["capabilities"]
+                 ["image_edit_mask_crop"], true);
+    /* 200 x 100, red its x, alpha 0 inside [x0, x1) x [y0, y1). */
+    auto pic = [](int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+        std::vector<uint8_t> px((size_t)200 * 100 * 4, 255);
+        for (int32_t y = 0; y < 100; ++y)
+            for (int32_t x = 0; x < 200; ++x) {
+                px[((size_t)y * 200 + x) * 4] = (uint8_t)x;
+                if (x >= x0 && x < x1 && y >= y0 && y < y1) px[((size_t)y * 200 + x) * 4 + 3] = 0;
+            }
+        std::vector<uint8_t> file;
+        std::string why;
+        mm::encode_image(px.data(), 200, 100, 4, "png", 0, &file, &why);
+        return data_url(std::string(file.begin(), file.end()));
+    };
+    json body = { { "prompt", "x" }, { "image", pic(0, 0, 0, 0) },
+                  { "mask", pic(100, 40, 120, 60) }, { "mask_crop", true },
+                  { "mask_crop_padding", 10 } };
+    const HttpResponse res = s.post("/v1/images/edits", body);
+    REQUIRE_EQ(res.status, 200);
+    CHECK_EQ(s.last().width, 192);
+    CHECK_EQ(s.last().height, 192);
+    CHECK_EQ(s.last().inp_src.w, 192);
+    const json answer = json::parse(res.body);
+    CHECK_EQ(answer.value("size", ""), std::string("200x100"));
+    std::vector<uint8_t> file;
+    REQUIRE(base64_decode(answer["data"][0]["b64_json"].get<std::string>(), &file));
+    mm::FrameRGBA out;
+    std::string why;
+    REQUIRE_EQ(mm::decode_image_rgba(file.data(), file.size(), 256 * 256, &out, &why), RAD_OK);
+    REQUIRE_EQ(out.w, 200);
+    const auto red = [&](int x, int y) { return (int)out.rgba[((size_t)y * 200 + x) * 4]; };
+    CHECK_EQ(red(110, 50), 0);
+    CHECK_EQ(red(95, 50), 95);
+    CHECK_EQ(red(125, 35), 125);
+    CHECK_EQ(red(10, 10), 10);
+    CHECK_EQ(red(199, 99), 199);
+    json sized = body;
+    sized["size"] = "256x128";
+    HttpResponse bad = s.post("/v1/images/edits", sized);
+    CHECK_EQ(bad.status, 400);
+    CHECK_EQ(str_at(json::parse(bad.body)["error"], "param"), std::string("mask_crop"));
+    json uncropped = body;
+    uncropped.erase("mask_crop");
+    bad = s.post("/v1/images/edits", uncropped);
+    CHECK_EQ(str_at(json::parse(bad.body)["error"], "param"), std::string("mask_crop_padding"));
+    json unmasked = body;
+    unmasked.erase("mask");
+    bad = s.post("/v1/images/edits", unmasked);
+    CHECK_EQ(str_at(json::parse(bad.body)["error"], "param"), std::string("mask_crop"));
 }
 
 /* ================================================================== failures */
@@ -1207,6 +1398,7 @@ TEST(multi_ref_multipart_size_auto_uses_last_ref_aspect) {
 }
 
 TEST(null_compression_and_partial_images_do_not_leak_previous_int) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
     Images s;
     /* output_compression: 95 followed by partial_images: null must not leak 95 into previews, and
      * n: 2 followed by output_compression: null, partial_images: null must not reject a
@@ -1230,6 +1422,7 @@ TEST(null_compression_and_partial_images_do_not_leak_previous_int) {
 }
 
 TEST(null_image_and_mask_fields_on_generations_are_ignored) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
     Images s;
     const HttpResponse r = s.post("/v1/images/generations",
                                   { { "prompt", "cat" },
@@ -1237,6 +1430,139 @@ TEST(null_image_and_mask_fields_on_generations_are_ignored) {
                                     { "images", nullptr },
                                     { "mask", nullptr } });
     REQUIRE_EQ(r.status, 200);
+}
+
+/* A model with a minimum generation area makes a small request on a canvas of its aspect, the
+ * sides rounded to the multiple, and answers at the size asked for; a large one as asked. */
+TEST(a_small_request_is_made_on_a_canvas_and_resized_back) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
+    Images s;
+    s.img.inf.min_gen_area = 512 * 512;
+    const json answer = s.gen({ { "prompt", "x" }, { "size", "256x128" } });
+    CHECK_EQ(s.last().width, 736);    /* 256 sqrt(8) = 724.1 */
+    CHECK_EQ(s.last().height, 352);   /* 128 sqrt(8) = 362.0 */
+    std::vector<uint8_t> bytes;
+    REQUIRE(base64_decode(answer["data"][0]["b64_json"].get<std::string>(), &bytes));
+    mm::FrameRGBA image;
+    std::string why;
+    REQUIRE_EQ(mm::decode_image_rgba(bytes.data(), bytes.size(), 1024 * 1024, &image, &why), RAD_OK);
+    CHECK_EQ(image.w, 256);
+    CHECK_EQ(image.h, 128);
+    s.gen({ { "prompt", "x" }, { "size", "512x512" } });
+    CHECK_EQ(s.last().width, 512);
+    CHECK_EQ(s.last().height, 512);
+}
+
+/* References sized by their short edge: a short one scaled up to the lower bound, a long one down
+ * to the upper, one inside kept and cut to the multiple from its top-left corner; the vision
+ * tower's copy at its exact short edge. */
+TEST(references_are_sized_by_their_short_edge) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
+    Images s;
+    s.img.inf.max_refs = 3;
+    s.img.inf.ref_area = 512 * 512;
+    s.img.inf.ref_short_min = 64;
+    s.img.inf.ref_short_max = 128;
+    s.img.inf.vit_short_min = 96;
+    s.img.inf.vit_short_max = 96;
+    s.img.inf.ref_crop_top_left = true;
+    const HttpResponse r = s.post("/v1/images/edits",
+                                  { { "prompt", "x" }, { "size", "256x256" },
+                                    { "image", json::array({ data_url(png(48, 100, 255, 255)),
+                                                             data_url(png(200, 150, 255, 255)),
+                                                             data_url(png(100, 70, 0, 255)) }) } });
+    REQUIRE_EQ(r.status, 200);
+    const auto& refs = s.last().refs;
+    REQUIRE_EQ(refs.size(), (size_t)3);
+    CHECK_EQ(refs[0].w, 64);
+    CHECK_EQ(refs[0].h, 128);
+    CHECK_EQ(refs[1].w, 160);
+    CHECK_EQ(refs[1].h, 128);
+    CHECK_EQ(refs[2].w, 96);
+    CHECK_EQ(refs[2].h, 64);
+    /* Column 48 is the picture's own: transparent, where a centred cut would read column 50. */
+    CHECK_EQ(refs[2].bf16[(size_t)48 * refs[2].ch + 3], (uint16_t)0xBF80);   /* -1 in bf16 */
+    REQUIRE_EQ(s.img.frames.size(), (size_t)3);
+    CHECK_EQ(s.img.frames[0].first, 96);
+    CHECK_EQ(s.img.frames[0].second, 192);
+    CHECK_EQ(s.img.frames[1].first, 128);
+    CHECK_EQ(s.img.frames[1].second, 96);
+    CHECK_EQ(s.img.frames[2].first, 128);
+    CHECK_EQ(s.img.frames[2].second, 96);
+}
+
+/* Hostile-bounds ASan+UBSan tests for Wave 2C mask_feather & mask_crop crop-and-stitch hardening. */
+TEST(image_edit_hostile_mask_feather_and_crop_bounds) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
+    Images s;
+    s.img.inf.max_refs = 1;
+    s.img.inf.cond_opts = RAD_GEN_COND_INPAINT | RAD_GEN_COND_INIT;
+    s.img.inf.size_multiple = 16;
+
+    /* 1. Negative / non-finite / out-of-range mask_feather refused with 400 (no crash/UB). */
+    for (const json& bad_f : { json(-1), json(-0.5), json(1e300), json("not_a_num") }) {
+        const HttpResponse r = s.post("/v1/images/edits",
+            { { "prompt", "x" }, { "size", "64x64" },
+              { "image", data_url(png(64, 64, 255, 255)) },
+              { "mask", data_url(png(64, 64, 0, 0)) },
+              { "mask_feather", bad_f } });
+        CHECK_EQ(r.status, 400);
+    }
+
+    /* 2. Negative / huge / invalid mask_crop_padding refused or safely clamped without OOB. */
+    {
+        const HttpResponse r = s.post("/v1/images/edits",
+            { { "prompt", "x" },
+              { "image", data_url(png(64, 64, 255, 255)) },
+              { "mask", data_url(png(64, 64, 0, 0)) },
+              { "mask_crop", true },
+              { "mask_crop_padding", -5 } });
+        CHECK_EQ(r.status, 400);
+    }
+
+    /* 3. Extreme valid feather (>= image width) and fully-transparent mask with large padding
+     *    must complete cleanly without signed overflow or OOB access under ASan/UBSan. */
+    {
+        const HttpResponse r = s.post("/v1/images/edits",
+            { { "prompt", "x" },
+              { "image", data_url(png(64, 64, 128, 255)) },
+              { "mask", data_url(png(64, 64, 0, 0)) },
+              { "mask_feather", 512 },
+              { "mask_crop", true },
+              { "mask_crop_padding", 512 } });
+        CHECK_EQ(r.status, 200);
+    }
+
+    /* 4. Tiny non-square crop with boundary mask + feather + crop-and-stitch back into canvas. */
+    {
+        /* 64x48 mask: only top-left corner (0,0) transparent (editable), rest opaque (keep). */
+        std::vector<uint8_t> px((size_t)64 * 48 * 4, 255);
+        px[3] = 0;   /* single pixel at (0, 0) editable */
+        std::vector<uint8_t> mask_file;
+        std::string why;
+        REQUIRE_EQ(mm::encode_image(px.data(), 64, 48, 4, "png", 0, &mask_file, &why), RAD_OK);
+        const std::string mask_png(mask_file.begin(), mask_file.end());
+        const HttpResponse r = s.post("/v1/images/edits",
+            { { "prompt", "x" },
+              { "image", data_url(png(64, 48, 200, 255)) },
+              { "mask", data_url(mask_png) },
+              { "mask_feather", 12 },
+              { "mask_crop", true },
+              { "mask_crop_padding", 0 } });
+        CHECK_EQ(r.status, 200);
+    }
+
+    /* 5. Fully opaque mask (0 editable pixels) with mask_crop: must be cleanly refused with 400
+     *    (zero-width crop box never reaches crop_at / stitch). */
+    {
+        const HttpResponse r = s.post("/v1/images/edits",
+            { { "prompt", "x" },
+              { "image", data_url(png(64, 64, 128, 255)) },
+              { "mask", data_url(png(64, 64, 255, 255)) },
+              { "mask_crop", true },
+              { "mask_crop_padding", 16 } });
+        CHECK_EQ(r.status, 400);
+    }
 }
 
 RAD_TEST_MAIN()

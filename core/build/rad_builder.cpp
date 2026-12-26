@@ -2080,6 +2080,20 @@ int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
 /* Validated at declare for the reasons the other generators are: an output buffer too small for
  * the largest chunk or the longest soundtrack, or a geometry whose frame count does not follow
  * from its chunks, would otherwise show at the first request. */
+int Builder::audio_kind(int32_t kind) {
+    if (finished_) { err(RAD_E_STATE, "audio_kind after declare finished"); return RAD_E_STATE; }
+    if (!prog_.is_audio_generator()) {
+        err(RAD_E_STATE, "audio_kind before an audio generator is declared");
+        return RAD_E_STATE;
+    }
+    if (kind != RAD_AUDIO_SPEECH && kind != RAD_AUDIO_MUSIC) {
+        err(RAD_E_INVAL, "audio_kind %d: RAD_AUDIO_SPEECH or RAD_AUDIO_MUSIC", (int)kind);
+        return RAD_E_INVAL;
+    }
+    prog_.audio_kind = kind;
+    return RAD_OK;
+}
+
 int Builder::audio_voices(const char* const* voices, int32_t n_voices, int32_t voice_free) {
     if (finished_) { err(RAD_E_STATE, "audio_voices after declare finished"); return RAD_E_STATE; }
     if (!prog_.is_audio_generator()) {
@@ -2131,6 +2145,22 @@ int Builder::video_long(int64_t max_long_chunks, int32_t long_overlap_chunks,
     prog_.video_long.max_long_chunks = max_long_chunks;
     prog_.video_long.long_overlap_chunks = long_overlap_chunks;
     prog_.video_long.keyframes_with_refs = keyframes_with_refs;
+    return RAD_OK;
+}
+
+int Builder::gen_recommend(int64_t min_steps, int64_t max_steps, double min_cfg, double max_cfg) {
+    if (finished_) { err(RAD_E_STATE, "gen_recommend after declare finished"); return RAD_E_STATE; }
+    if (!prog_.is_generator() && !prog_.is_video_generator()) {
+        err(RAD_E_STATE, "gen_recommend before an image or video generator is declared");
+        return RAD_E_STATE;
+    }
+    const bool unguided = min_cfg < 0 && max_cfg < 0;
+    if (min_steps < 1 || max_steps < min_steps ||
+        !(unguided || (min_cfg >= 0 && max_cfg >= min_cfg && std::isfinite(max_cfg)))) {
+        err(RAD_E_INVAL, "gen_recommend: bad step or guidance range");
+        return RAD_E_INVAL;
+    }
+    prog_.gen_recommended = { min_steps, max_steps, min_cfg, max_cfg };
     return RAD_OK;
 }
 
@@ -3754,8 +3784,8 @@ int rad_declare_audio_generator(RadBuilder* b, const RadAudioGenDecl* d) {
 }
 
 int rad_audio_kind(RadBuilder* b, int32_t kind) {
-    if (!b || kind < 0) return RAD_E_INVAL;
-    return RAD_E_UNSUPPORTED;
+    if (!b) return RAD_E_INVAL;
+    return B(b)->audio_kind(kind);
 }
 
 int rad_audio_voices(RadBuilder* b, const char* const* voices, int32_t n_voices,
@@ -3766,9 +3796,8 @@ int rad_audio_voices(RadBuilder* b, const char* const* voices, int32_t n_voices,
 
 int rad_gen_recommend(RadBuilder* b, int64_t min_steps, int64_t max_steps, double min_cfg,
                       double max_cfg) {
-    (void)min_steps; (void)max_steps; (void)min_cfg; (void)max_cfg;
     if (!b) return RAD_E_INVAL;
-    return RAD_E_UNSUPPORTED;
+    return B(b)->gen_recommend(min_steps, max_steps, min_cfg, max_cfg);
 }
 
 int rad_declare_video_generator(RadBuilder* b, const RadVideoGenDecl* d) {

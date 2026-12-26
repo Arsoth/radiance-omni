@@ -41,6 +41,8 @@
 #include <atomic>
 #include <functional>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace rad {
@@ -336,6 +338,12 @@ struct MoverConfig {
      * seeded from the slab at load if resident, so a demotion is a copyless drop -- no D2H. The
      * planner charges both the slab and the host copy. Off by default (classic overflow pool). */
     bool copyless_residents = false;
+
+    /* Shared pinned host slots for replicated read-only encoder towers (populated by rank 0,
+     * reused by ranks 1..tp-1 without allocating duplicate host memory). Keyed by the unit's
+     * first weight name; values are {host_ptr, device_ptr}. Null disables sharing. */
+    std::unordered_map<std::string, std::pair<const void*, const void*>>* shared_towers = nullptr;
+    int  rank = 0;
 
     /* The container, for the file tier. Empty means no file tier; a unit planned there is then
      * an error. `container_offset` is 0 for .rad or the WEIGHTS slice offset (4096) for .omni. */
@@ -651,12 +659,15 @@ public:
     /* Each class's pinned pool as the card addresses it: [lo, hi) and the unit stride. At most `max`. */
     int pool_ranges(uint64_t* lo, uint64_t* hi, uint64_t* stride, int max) const {
         int n = 0;
-        for (const ClassPools& cp : pools_)
-            if (cp.pool_dev && cp.stride > 0 && n < max) {
-                lo[n] = (uint64_t)(uintptr_t)cp.pool_dev;
-                hi[n] = lo[n] + (uint64_t)cp.pool.size() * (uint64_t)cp.stride;
-                stride[n] = (uint64_t)cp.stride;
-                ++n;
+        for (int pass = 0; pass < 2; ++pass)
+            for (const ClassPools& cp : pools_) {
+                if ((cp.slab_base != nullptr) != (pass == 0) || n >= max) continue;
+                if (cp.pool_dev && cp.stride > 0 && cp.pool.size() > 0) {
+                    lo[n] = (uint64_t)(uintptr_t)cp.pool_dev;
+                    hi[n] = lo[n] + (uint64_t)cp.pool.size() * (uint64_t)cp.stride;
+                    stride[n] = (uint64_t)cp.stride;
+                    ++n;
+                }
             }
         return n;
     }
@@ -813,6 +824,10 @@ private:
          * slab slot and left there. Eviction is bookkeeping (kind Evict): re-tier to SSD, free
          * the slot, publish null — the container is ground truth. */
         bool    hot = false;
+        /* Set on rank > 0 for replicated encoder-tower units pointing into rank 0's pinned
+         * host pool (zero-copy read across all GPUs in UVA, never moved or freed here). */
+        const void* shared_host = nullptr;
+        const void* shared_dev  = nullptr;
     };
 
     /* One weight class's memory. Budgeted slots sit at a fixed stride from one base in the

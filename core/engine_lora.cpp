@@ -295,6 +295,7 @@ static int run_rank_copy_stream(size_t ri, int device, int slot, const char* wha
 
 int Engine::lora_copy(int slot, const std::vector<std::vector<lora::PackedSite>>& packed,
                       std::string* err, const LoraReplacements* replacements) {
+    EngineScope es(owner_, cfg_.served_model_name.c_str());
     /* Each rank on a stream of its own: the compute stream may be recording a pass. */
     for (size_t ri = 0; ri < ranks_.size(); ++ri) {
         Rank& r = *ranks_[ri];
@@ -631,7 +632,16 @@ int Engine::snapshot_gen_adapter(const std::string& path,
         *err = "adapter source is missing or incomplete";
         return RAD_E_IO;
     }
-    if (!lockable_room(static_cast<int64_t>(revision.bytes), 0, host_margin_bytes(), false, err)) return RAD_E_NOMEM;
+    /* A pageable copy read while the model serves: it keeps this engine's headroom, not the fleet's
+     * floor for loads, which the fleet fills host memory down to when it places a large model. */
+    const int64_t need = static_cast<int64_t>(revision.bytes);
+    const int64_t margin = host_headroom_bytes();
+    if (!lockable_room(need, 0, margin, false, err)) {
+        if (!broker_) return RAD_E_NOMEM;
+        const bool reclaimed = broker_->reclaim_host_room(need, margin);
+        if (!lockable_room(need, 0, margin, false, err) || !reclaimed) return RAD_E_NOMEM;
+        if (err) err->clear();
+    }
     auto source = std::make_shared<lora::AdapterFile>();
     const int status = source->open_snapshot(path, revision.bytes, err, expected);
     if (status == RAD_E_FULL) return RAD_E_STATE; // File grew after stat, no slot wait can help.
@@ -660,9 +670,9 @@ int Engine::gen_lora_validate(const std::vector<LoraUse>& uses, std::string* err
     return gen_lora_request(uses, &slot, &hold, nullptr, err, true);
 }
 
-int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
-                             std::shared_ptr<void>* hold, std::string* note, std::string* err,
-                             bool validate_only) {
+int Engine::gen_lora_slot(const std::vector<LoraUse>& uses_in, int32_t* slot,
+                          std::shared_ptr<void>* hold, std::string* note, std::string* err,
+                          bool validate_only) {
     *slot = -1;
     hold->reset();
     if (note) note->clear();
@@ -675,6 +685,12 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
             return RAD_E_INVAL;
         }
         by[u.name] += u.weight;
+    }
+    for (const auto& [n, w] : by) {
+        if (!std::isfinite(w) || std::fabs(w) > 16.0) {
+            *err = fmt("adapter '%s': summed strength %g is outside [-16, 16]", n.c_str(), w);
+            return RAD_E_INVAL;
+        }
     }
     std::vector<LoraUse> uses;
     for (const auto& [n, w] : by) if (w != 0.0) uses.push_back({ n, w });
