@@ -79,6 +79,7 @@ namespace hyv3_gguf = hyv3;
 #include "hyv3_bf16_fixture.h"
 /* The LLaMA family from a dense checkpoint: served by llama_fp8 via multi-claim. */
 namespace llama_dense_fp8 = llama_fp8;
+#include "../arch/minicpm5moe/minicpm5moe.cpp"
 /* EmbeddingGemma 2: a pooled encoder with no logits. */
 #include "../arch/embgemma2/embgemma2.cpp"
 /* Nomic BERT: a pooled encoder with dense and routed post-norm layers. */
@@ -12261,11 +12262,11 @@ TEST(qwen35_w8a8_feeds_its_rotated_codes_from_the_producers_where_libr4d_serves_
  * the 36 trunk linears stay gemm_nt_q i8a8h. An adapter on o_proj switches only the two attention
  * outputs; one on out_proj switches only the six delta-net outputs. q_proj is a target the blocks
  * do not detour, and a drafter source of the same leaf is not a trunk target. */
-TEST(qwen35_w8a8_plain_bf16_view_follows_the_runtime_lora_target) {
+TEST(qwen35_w8a8_runtime_lora_keeps_the_rotated_int8_gemms) {
     MetaKV mk = q35w8a8_meta();
     RadBuildCtx ctx = build_ctx();
     auto count = [&](const std::set<std::string>& targets) {
-        struct C { int rc = 0, rot = 0, view_o = 0, view_ssm = 0; };
+        struct C { int rc = 0, rot = 0, plain = 0; };
         C c;
         RadBuilder b;
         w8a8_encs(&b);
@@ -12276,8 +12277,8 @@ TEST(qwen35_w8a8_plain_bf16_view_follows_the_runtime_lora_target) {
             if (o.op == "gemm_nt_q" && pstr(&o, "dtype") == "i8a8h") ++c.rot;
             if (o.op != "gemm_nt" || o.w.empty() || !o.w[0]) continue;
             const std::string& n = b.weights[o.w[0] - 1].name;
-            c.view_o += n.find("attn_output.weight") != std::string::npos;
-            c.view_ssm += n.find("ssm_out.weight") != std::string::npos;
+            c.plain += n.find("attn_output.weight") != std::string::npos ||
+                       n.find("ssm_out.weight") != std::string::npos;
         }
         return c;
     };
@@ -12285,22 +12286,19 @@ TEST(qwen35_w8a8_plain_bf16_view_follows_the_runtime_lora_target) {
     const auto none = count({});
     REQUIRE_EQ(none.rc, RAD_OK);
     CHECK_EQ(none.rot, trunk);
-    CHECK_EQ(none.view_o, 0);
-    CHECK_EQ(none.view_ssm, 0);
+    CHECK_EQ(none.plain, 0);
     const auto q = count({ "q_proj" });
     REQUIRE_EQ(q.rc, RAD_OK);
     CHECK_EQ(q.rot, trunk);
-    CHECK_EQ(q.view_o, 0);
+    CHECK_EQ(q.plain, 0);
     const auto o = count({ "o_proj" });
     REQUIRE_EQ(o.rc, RAD_OK);
-    CHECK_EQ(o.view_o, 2);
-    CHECK_EQ(o.view_ssm, 0);
-    CHECK_EQ(o.rot, trunk - 2);
+    CHECK_EQ(o.plain, 0);
+    CHECK_EQ(o.rot, trunk);
     const auto ssm = count({ "out_proj" });
     REQUIRE_EQ(ssm.rc, RAD_OK);
-    CHECK_EQ(ssm.view_o, 0);
-    CHECK_EQ(ssm.view_ssm, 6);
-    CHECK_EQ(ssm.rot, trunk - 6);
+    CHECK_EQ(ssm.plain, 0);
+    CHECK_EQ(ssm.rot, trunk);
 }
 
 /* What the int8 build refuses: a trunk that is not int8 (no stated encoding, which a block-fp8
@@ -12928,7 +12926,7 @@ TEST(qwen35moe_w8a8_refuses_another_format_by_name) {
  * taken at that first probe, or layer 0's consumer reads a plane the gate was told not to write.
  * With no adapter the stock int8 form is kept. A 384-wide TP shard also needs its weight's
  * group 128, rather than the IQ8R trunk's 256, in either case. */
-TEST(qwen35moe_w8a8_shared_view_preserves_its_producer_and_quant_group) {
+TEST(qwen35moe_w8a8_shared_down_keeps_its_producer_and_quant_group) {
     for (bool targeted : { false, true }) for (int shared_width : {512, 768}) for (int world : {1, 2})
         for (int rank = 0; rank < world; ++rank) {
             MetaKV mk = q35moe_w8a8_meta();
@@ -12940,12 +12938,10 @@ TEST(qwen35moe_w8a8_shared_view_preserves_its_producer_and_quant_group) {
             REQUIRE_EQ(qwen35moe_w8a8::declare(&b, mk.meta(), &ctx), RAD_OK);
             const auto& model = qwen35moe_w8a8::g_model[rad_build_slot(&ctx)];
             CHECK(model.layers[0].mlp.sh_down.reads_x);
-            CHECK_EQ(model.layers[0].mlp.sh_down.probed_i8, !targeted);
-            CHECK_EQ(model.layers[0].mlp.sh_down.viewed, targeted);
+            CHECK(model.layers[0].mlp.sh_down.probed_i8);
             /* The gate's code pair keeps the shared weight's group 128, not the trunk's 256. */
             CHECK_EQ(model.a_sff.g8, (int64_t)128);
-            /* The trunk's shared downs take the plain view only when targeted; the MTP head's
-             * (past n_main) is never a LoRA target and stays the int8 GEMM either way. */
+            /* The trunk's shared downs and the MTP head's (past n_main) stay the int8 GEMM. */
             int trunk_views = 0, trunk_i8 = 0, mtp_i8 = 0;
             for (const RecOp& o : b.ops) {
                 if (o.w.empty() || !o.w[0]) continue;
@@ -12956,8 +12952,8 @@ TEST(qwen35moe_w8a8_shared_view_preserves_its_producer_and_quant_group) {
                 if (layer < model.n_main) { trunk_views += o.op == "gemm_nt"; trunk_i8 += i8op; }
                 else mtp_i8 += i8op;
             }
-            CHECK_EQ(trunk_views > 0, targeted);
-            CHECK_EQ(trunk_i8 > 0, !targeted);
+            CHECK_EQ(trunk_views, 0);
+            CHECK(trunk_i8 > 0);
             CHECK(mtp_i8 > 0);
             const auto decode = kit(b, {1, 1}, {});
             const auto prefill = kit(b, {}, {32});
@@ -14753,10 +14749,10 @@ struct ArchCases {
             qwen35moe_fp8::step, 3, {}, 0x325d0299495a0dd8ull);
         add("qwen4exp_fp8", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 1); return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0x69fc69bf1ca020fcull);
+            qwen4exp_fp8::step, 3, {}, 0xd386649b73a44919ull);
         add("qwen4exp_fp8, two ranks", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 2); return qwen4exp_fp8::declare(b, &q4, &c); },
-            nullptr, 3, { "ar_hc_write" }, 0x459ec896f40bb9b1ull);
+            nullptr, 3, { "ar_hc_write" }, 0xa2ba494cde2b9ba4ull);
         /* The cache dtype stated rather than left to the plugin's default. The streamed store and
          * the prologue that folds it are declared only where the vocabulary has them, and both are
          * written at the KV group's dtype -- bf16 being the copy-only one, and it is what
@@ -14768,7 +14764,7 @@ struct ArchCases {
                 auto c = q4_ctx(0, 1);
                 c.kv_dtype = RAD_BF16;
                 return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0x69fc69bf1ca020fcull);
+            qwen4exp_fp8::step, 3, {}, 0xd386649b73a44919ull);
         add("lfm2_bf16", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 0); return lfm2_bf16::declare(b, &lfm, &c); },
             lfm2_bf16::step, 0, {}, 0x5bce917918dbd478ull);
@@ -16269,11 +16265,11 @@ TEST(a_4096_budget_without_a_span_is_the_pinned_graph_and_steps) {
          * front of q|gate, the indexer's keys behind the attention's launches and, at the verify,
          * the shared down projection in front of the routed one. Prefill and mixed steps, past
          * the bound, issue everything a layer in declared order. */
-        { "qwen4exp_fp8", 1, 0, 0x66581ca5af5121bbull, 0x8cd0950f663b280cull },
-        { "qwen4exp_fp8", 2, 0, 0x38046a9626cb6bbdull, 0xc2577371fa41bd95ull },
-        { "qwen4exp_fp8", 2, 1, 0x1c729a7f79f0219eull, 0x2b7f4091e8382557ull },
-        { "qwen4exp_fp8", 4, 0, 0xbf5ada6f94126e37ull, 0x5bdf5136a34efda9ull },
-        { "qwen4exp_fp8", 4, 3, 0x6e0f13f731261835ull, 0x7a913c36cade049dull },
+        { "qwen4exp_fp8", 1, 0, 0x7586d37b22aa8d16ull, 0xe8fdbc79af0d59aeull },
+        { "qwen4exp_fp8", 2, 0, 0xfb48e9af97c8529cull, 0xf505b72a8801d79full },
+        { "qwen4exp_fp8", 2, 1, 0x968946a023f2b1b7ull, 0x5231693b6774415dull },
+        { "qwen4exp_fp8", 4, 0, 0xd670a1ab9036ed16ull, 0xb38cd8a0a9d17837ull },
+        { "qwen4exp_fp8", 4, 3, 0x22507c0383fa5f40ull, 0xc1695ec53661c8bfull },
         { "qwen35_fp8", 1, 0, 0x0f08ba5027cba71aull, 0x776be1540ef188c9ull },
         { "qwen35_fp8", 2, 1, 0xe7780f241685a18bull, 0x1c9f3c2b1c54cd56ull },
         { "qwen35moe_fp8", 1, 0, 0xb1e6173bd121dc2aull, 0x9dc60f26e39217efull },
@@ -19257,10 +19253,10 @@ TEST(qwen4exp_mtp_draft_head_q2_option) {
         CHECK(find_b(b, "mtp_hout") != nullptr);
         CHECK_EQ(find_b(b, "mtp_dlog") != nullptr, expect_q2);
         CHECK_EQ(find_b(b, "mtp_didx") != nullptr, expect_q2);
-        /* Verify #1388: mtp_enter uses flat wide-row norm (ngroup == 1). */
+        /* Verify #1469: mtp_enter uses per-stream norm (ngroup == hc == 4). */
         const auto* mtp_enter = find_op(b, "mtp_enter");
         REQUIRE(mtp_enter != nullptr);
-        CHECK_EQ(pint(mtp_enter, "ngroup"), 1);
+        CHECK_EQ(pint(mtp_enter, "ngroup"), 4);
     };
 
     run_case(3, nullptr, 0, true,  RAD_OK);             /* default ("on") keeps Q2 at tp=3 */
@@ -19271,4 +19267,277 @@ TEST(qwen4exp_mtp_draft_head_q2_option) {
     run_case(1, "off",   0, false, RAD_OK);             /* off skips Q2 at tp=1 */
     run_case(3, "auto",  1, false, RAD_E_UNSUPPORTED);  /* coupling refused cleanly */
     run_case(1, "off",   1, false, RAD_E_UNSUPPORTED);
+}
+
+namespace {
+
+static RadEncoding iqr_v4(uint32_t width) {
+    RadEncoding tq{};
+    rad_enc_clear(&tq);
+    rad_enc_copy_str(tq.scheme, "trellis");
+    rad_enc_add_plane(&tq, "codes", width, 1, 1);
+    rad_enc_add_plane(&tq, "scale", RAD_F32, 1, 0);
+    const int tt = rad_enc_add_table(&tq, "trellis", RAD_I8, 1 << 16, 1);
+    tq.plane[tt].block[0] = 128;
+    rad_enc_add_table(&tq, "trellis.mad", RAD_U32, 2, 1);
+    rad_enc_add_plane(&tq, "scale.col", RAD_F32, 0, 128);
+    rad_enc_copy_str(tq.transform, "fwht128");
+    return tq;
+}
+
+MetaKV minicpm5moe_test_meta() {
+    RadModelMeta base{};
+    base.arch_id         = "minicpm5moe";
+    base.name            = "test-minicpm5moe";
+    base.n_layers        = 2;
+    base.n_embd          = 256;
+    base.n_head          = 4;
+    base.n_head_kv       = 2;
+    base.head_dim        = 128;
+    base.n_ff            = 512;
+    base.n_vocab         = 512;
+    base.n_ctx_train     = 4096;
+    base.n_expert        = 4;
+    base.n_expert_used   = 2;
+    base.n_expert_shared = 1;
+    base.rms_eps         = 1e-6f;
+    base.rope_theta      = 5000000.0f;
+    MetaKV mk(base);
+    mk.set("model_type", "minicpm5_moe")
+      .set("first_k_dense_replace", "1")
+      .set("n_routed_experts", "4")
+      .set("num_experts_per_tok", "2")
+      .set("n_shared_experts", "1")
+      .set("moe_intermediate_size", "256")
+      .set("routed_scaling_factor", "3.66")
+      .set("norm_topk_prob", "true")
+      .set("n_group", "1")
+      .set("topk_group", "1")
+      .set("use_gated_attention", "true")
+      .set("attention_bias", "false");
+    return mk;
+}
+
+std::vector<std::pair<std::string, RadEncoding>> minicpm5moe_encs(
+        const RadEncoding& trunk, const RadEncoding& sh_dn, const RadEncoding& exp,
+        const RadEncoding& head, const RadEncoding* dspark_i8 = nullptr) {
+    std::vector<std::pair<std::string, RadEncoding>> m = {
+        { "blk.0.attn_qg.weight", trunk }, { "blk.0.attn_k.weight", trunk },
+        { "blk.0.attn_v.weight", trunk }, { "blk.0.attn_output.weight", sh_dn },
+        { "blk.1.attn_qg.weight", trunk }, { "blk.1.attn_k.weight", trunk },
+        { "blk.1.attn_v.weight", trunk }, { "blk.1.attn_output.weight", sh_dn },
+        { "blk.0.ffn_gate_up.weight", trunk }, { "blk.0.ffn_down.weight", trunk },
+        { "blk.1.ffn_gate_up_shexp.weight", trunk }, { "blk.1.ffn_down_shexp.weight", sh_dn },
+        { "blk.1.ffn_gate_up_exps", exp }, { "blk.1.ffn_down_exps", exp },
+        { "output.weight", head },
+    };
+    if (dspark_i8) {
+        RadEncoding dh = rad_enc_affine(RAD_U2, RAD_F16, 1, 128);
+        rad_enc_add_plane(&dh, "zero", RAD_U8, 1, 128);
+        m.push_back({ "dspark.draft_head.weight", dh });
+        m.push_back({ "dspark.fc.weight", *dspark_i8 });
+        for (const char* w : {
+                 "dspark.blk.0.attn_q.weight", "dspark.blk.0.attn_k.weight",
+                 "dspark.blk.0.attn_v.weight", "dspark.blk.0.attn_output.weight",
+                 "dspark.blk.0.ffn_gate_up.weight", "dspark.blk.0.ffn_down.weight",
+                 "dspark.blk.1.attn_q.weight", "dspark.blk.1.attn_k.weight",
+                 "dspark.blk.1.attn_v.weight", "dspark.blk.1.attn_output.weight",
+                 "dspark.blk.1.ffn_gate_up.weight", "dspark.blk.1.ffn_down.weight" })
+            m.push_back({ w, *dspark_i8 });
+    }
+    return m;
+}
+
+}  // namespace
+
+TEST(minicpm5moe_declares_bf16_and_iq8r_graphs_and_lints) {
+    MetaKV mk = minicpm5moe_test_meta();
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
+    RadEncoding iq8r = rad_enc_affine(RAD_I8, RAD_U8, 1, rad::arch::RAD_I8_GROUP_WIDE);
+    rad_enc_add_plane(&iq8r, "scale.1", RAD_BF16, 1, 0);
+    rad_enc_copy_str(iq8r.transform, "fwht128");
+    const RadEncoding exp_i8 = fwht_enc(RAD_I8, RAD_BF16, 128);
+    const RadEncoding head_i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+
+    for (int mode : { 0, 1, 2 }) {
+        const bool use_rot = mode > 0;
+        const RadEncoding trunk_enc = (mode == 2) ? exp_i8 : iq8r;
+        for (int world : { 1, 2 }) {
+            for (int rank = 0; rank < world; ++rank) {
+                RadBuilder b;
+                if (use_rot)
+                    b.encs = minicpm5moe_encs(trunk_enc, exp_i8, exp_i8, head_i8);
+                else
+                    b.encs = { { "", plain } };
+                if (declare_ok(minicpm5moe::declare, b, mk.meta(), rank, world) < 0) continue;
+                const auto& m = minicpm5moe::g_model[rank];
+                CHECK_EQ(m.g.w_bf16, !use_rot);
+                CHECK_EQ(m.trunk_rot, use_rot);
+                CHECK(m.layers[0].dense);
+                CHECK(!m.layers[1].dense);
+                CHECK(!m.layers[0].attn.head_norms);
+                CHECK(m.layers[0].attn.op_qlift != 0);
+                CHECK_EQ(m.layers[0].attn.op_q_norm, 0u);
+                CHECK_EQ(m.layers[0].attn.op_k_norm, 0u);
+                CHECK_EQ(m.layers[0].attn.op_fused != 0, use_rot);
+                CHECK_EQ(m.layers[0].attn.op_fused_kv != 0, use_rot);
+                CHECK_EQ(m.layers[1].moe.c.sigmoid_router, 1);
+                CHECK_EQ(m.layers[1].moe.c.norm_topk, 1);
+                CHECK_EQ(m.layers[1].moe.c.shared_ungated, 1);
+                CHECK(std::fabs(m.layers[1].moe.c.route_scale - 3.66) < 1e-6);
+
+                StepRun dec = run_decode(b, minicpm5moe::step, rank, world);
+                if (use_rot) {
+                    CHECK_EQ(count_issued_op(b, dec.c, "rope_table"), 1);
+                    CHECK_EQ(count_issued_op(b, dec.c, "qk_norm_rope_gate_kv_store"), 2);
+                    CHECK_EQ(count_issued_op(b, dec.c, "cast"), 0);
+                    CHECK_EQ(count_issued_op(b, dec.c, "rope"), 0);
+                    CHECK_EQ(count_issued_op(b, dec.c, "kv_store"), 0);
+                    CHECK_EQ(count_issued_op(b, dec.c, "attn_paged_gate_had_quant"), 2);
+                    if (mode == 2) {
+                        CHECK_EQ(count_issued_op(b, dec.c, "gemm_nt_q_multi"), 2);
+                        CHECK_EQ(count_issued_op(b, dec.c, "gemm_nt_q_gated"), 1);
+                        const auto pre = kit(b, {}, { 80 });
+                        const auto vp = run_passes(b, minicpm5moe::step, { pre.get() }, rank, world);
+                        CHECK_PASSES(b, vp);
+                        CHECK_EQ(count_issued_op(b, *vp[0], "cast"), 2);
+                        CHECK_EQ(count_issued_op(b, *vp[0], "rope"), 4);
+                        CHECK_EQ(count_issued_op(b, *vp[0], "kv_store"), 2);
+                        if (rank == 0) {
+                            RadBuilder pb;
+                            pb.encs = b.encs;
+                            RadBuildCtx pctx = build_ctx(rank, world);
+                            pctx.max_tok = 256;
+                            pctx.shape_probe = 1;
+                            REQUIRE_EQ(minicpm5moe::declare(&pb, mk.meta(), &pctx), RAD_OK);
+                            CHECK_EQ(minicpm5moe::g_model[rank].g.max_tok,
+                                     build_ctx(rank, world).max_tok);
+                        }
+                    }
+                } else {
+                    CHECK_EQ(count_issued_op(b, dec.c, "cast"), 2);
+                    CHECK_EQ(count_issued_op(b, dec.c, "rope"), 4);
+                    CHECK_EQ(count_issued_op(b, dec.c, "attn_paged"), 2);
+                    CHECK_EQ(count_issued_op(b, dec.c, "sigmoid"), 2);
+                }
+            }
+        }
+    }
+    {
+        RadBuilder b;
+        b.encs = minicpm5moe_encs(head_i8, plain, plain, head_i8);
+        REQUIRE(declare_ok(minicpm5moe::declare, b, mk.meta(), 0, 1) >= 0);
+        const auto& m = minicpm5moe::g_model[0];
+        CHECK(!m.g.w_bf16 && !m.trunk_rot);
+        CHECK(m.attn.q != 0 && m.attn.s != 0);
+        CHECK(m.attn.q8 != 0 && m.attn.s8 != 0);
+        run_decode(b, minicpm5moe::step, 0, 1);
+    }
+}
+
+TEST(minicpm5moe_refuses_invalid_config_and_mismatched_rotation) {
+    {
+        MetaKV mk = minicpm5moe_test_meta();
+        mk.set("use_gated_attention", "false");
+        RadBuilder b;
+        b.encs = { { "", rad_enc_plain(RAD_BF16) } };
+        RadBuildCtx ctx = build_ctx();
+        CHECK_EQ(stderr_of_rc([&] { return minicpm5moe::declare(&b, mk.meta(), &ctx); }),
+                 RAD_E_UNSUPPORTED);
+    }
+    {
+        MetaKV mk = minicpm5moe_test_meta();
+        mk.set("n_group", "2");
+        RadBuilder b;
+        b.encs = { { "", rad_enc_plain(RAD_BF16) } };
+        RadBuildCtx ctx = build_ctx();
+        CHECK_EQ(stderr_of_rc([&] { return minicpm5moe::declare(&b, mk.meta(), &ctx); }),
+                 RAD_E_UNSUPPORTED);
+    }
+    {
+        MetaKV mk = minicpm5moe_test_meta();
+        RadEncoding iq8r = rad_enc_affine(RAD_I8, RAD_U8, 1, rad::arch::RAD_I8_GROUP_WIDE);
+        rad_enc_add_plane(&iq8r, "scale.1", RAD_BF16, 1, 0);
+        rad_enc_copy_str(iq8r.transform, "fwht128");
+        RadBuilder b;
+        b.encs = {
+            { "blk.0.attn_qg.weight", iq8r },
+            { "blk.1.ffn_gate_up_exps", rad_enc_plain(RAD_BF16) },
+        };
+        RadBuildCtx ctx = build_ctx();
+        CHECK_EQ(stderr_of_rc([&] { return minicpm5moe::declare(&b, mk.meta(), &ctx); }),
+                 RAD_E_UNSUPPORTED);
+    }
+}
+
+TEST(minicpm5moe_declares_iqr_v4_and_w4nl64_experts_without_q_gated) {
+    MetaKV mk = minicpm5moe_test_meta();
+    const RadEncoding exp_i8 = fwht_enc(RAD_I8, RAD_BF16, 128);
+    const RadEncoding head_i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    const RadEncoding iqr = iqr_v4(RAD_U4);
+    REQUIRE(rad_enc_valid(&iqr));
+
+    RadEncoding w4 = rad_enc_affine(RAD_U4, RAD_F8E4M3, 1, 64);
+    rad_enc_add_plane(&w4, "scale.1", RAD_F32, 0, 0);
+    rad_enc_add_table(&w4, "table", RAD_F32, 1, 16);
+    rad_enc_copy_str(w4.transform, "fwht128");
+    REQUIRE(rad_enc_valid(&w4));
+
+    for (const RadEncoding& exp_enc : { iqr, w4 }) {
+        RadBuilder b;
+        b.encs = minicpm5moe_encs(exp_i8, exp_i8, exp_enc, head_i8);
+        REQUIRE(declare_ok(minicpm5moe::declare, b, mk.meta(), 0, 1) >= 0);
+        StepRun dec = run_decode(b, minicpm5moe::step, 0, 1);
+        CHECK_EQ(count_issued_op(b, dec.c, "moe_gemm_q_gated"), 0);
+        CHECK_EQ(count_issued_op(b, dec.c, "moe_gemm_q"), 2);
+    }
+}
+
+TEST(minicpm5moe_declares_and_steps_dspark_drafter) {
+    MetaKV mk = minicpm5moe_test_meta();
+    mk.set("draft.architectures", "Qwen3DSparkModel")
+      .set("draft.num_hidden_layers", "2")
+      .set("draft.head_dim", "128")
+      .set("draft.num_attention_heads", "4")
+      .set("draft.num_key_value_heads", "2")
+      .set("draft.intermediate_size", "512")
+      .set("draft.rms_norm_eps", "1e-06")
+      .set("draft.rope_theta", "5000000")
+      .set("draft.vocab_size", "512")
+      .set("draft.target_layer_ids", "0 1")
+      .set("draft.block_size", "7")
+      .set("draft.mask_token_id", "5")
+      .set("draft.markov_rank", "64")
+      .set("draft.markov_head_type", "vanilla");
+
+    RadArchProbe pr{};
+    REQUIRE_EQ(minicpm5moe::probe(mk.meta(), &pr), RAD_OK);
+    CHECK_EQ(pr.draft_depth, 7);
+    CHECK_EQ(pr.draft_depth_fixed, 1);
+    CHECK_EQ(pr.shape_probe_ok, 1);
+
+    const RadEncoding exp_i8 = fwht_enc(RAD_I8, RAD_BF16, 128);
+    const RadEncoding head_i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+
+    for (int world : { 1, 2 }) {
+        for (int rank = 0; rank < world; ++rank) {
+            RadBuilder b;
+            b.encs = minicpm5moe_encs(exp_i8, exp_i8, exp_i8, head_i8, &exp_i8);
+            RadBuildCtx ctx = spec_ctx(rank, world, 7);
+            REQUIRE_EQ(minicpm5moe::declare(&b, mk.meta(), &ctx), RAD_OK);
+            CHECK_EQ((int)b.drafter.kind, (int)RAD_DRAFT_BLOCK);
+            CHECK_EQ(b.drafter.depth, 7);
+            CHECK_EQ(b.drafter.block, 7);
+            CHECK_EQ(b.drafter.mask_token, 5);
+            CHECK(minicpm5moe::g_model[rank].have_ds);
+
+            const auto ver = kit(b, { 8 }, {});
+            const auto ctxp = context_pass(b, *ver);
+            const auto qry = query_pass(b, 1, 7, 7);
+            const auto v = run_passes(b, minicpm5moe::step, { ver.get(), ctxp.get(), qry.get() },
+                                      rank, world);
+            CHECK_PASSES(b, v);
+            CHECK_EQ(count_issued_op(b, *v[0], "cast"), 2);
+        }
+    }
 }

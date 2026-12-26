@@ -417,6 +417,12 @@ HttpResponse Server::handle_tokenizer_info(const HttpRequest& req) {
 /* ================================================================== capabilities */
 std::string Server::capabilities_json() const { return capabilities().dump(); }
 
+void Server::recommended_caps(json& caps, const char* kind, const Program::GenRecommended& r) {
+    const std::string k(kind);
+    if (r.min_steps > 0) caps[k + "_recommended_steps"] = { r.min_steps, r.max_steps };
+    if (r.min_cfg >= 0) caps[k + "_recommended_guidance"] = { r.min_cfg, r.max_cfg };
+}
+
 json Server::capabilities() const {
     json caps;
     const bool rerank = is_reranker(deps_.embed);
@@ -439,10 +445,18 @@ json Server::capabilities() const {
     caps["logprobs"]  = opt_.supports_logprobs;
     /* An image or video request may name adapters in `loras`, and GET /v1/loras lists them. */
     caps["loras"]     = opt_.gen_lora_acquire != nullptr;
+    if (opt_.gen_lora_acquire) {
+        caps["max_loras"]     = opt_.gen_max_loras;
+        caps["max_lora_rank"] = opt_.gen_max_lora_rank;
+    }
     caps["image_generation"] = deps_.images != nullptr;
     caps["image_edit"]       = deps_.images != nullptr && deps_.images->info().max_refs > 0;
     caps["image_edit_mask"]  = deps_.images != nullptr && deps_.images->info().max_refs > 0 &&
                                (deps_.images->info().cond_opts & RAD_GEN_COND_INPAINT);
+    caps["image_edit_mask_feather"] = caps["image_edit_mask"].get<bool>();
+    caps["image_edit_mask_crop"] = caps["image_edit_mask"].get<bool>();
+    caps["image_edit_strength"] = deps_.images != nullptr && deps_.images->info().max_refs > 0 &&
+                                  (deps_.images->info().cond_opts & RAD_GEN_COND_INIT);
     if (deps_.images) {
         const ImageGenInfo& info = deps_.images->info();
         caps["image_max_batch"] = info.max_lanes;
@@ -461,15 +475,25 @@ json Server::capabilities() const {
             caps["image_default_steps"] = info.default_steps;
             caps["image_max_steps"] = ImageGenInfo::max_steps;
         }
+        recommended_caps(caps, "image", info.recommended);
+        if (info.cond_opts & RAD_GEN_COND_REBALANCE) {
+            json rb = { false, true, kRebalancePresets[0] };
+            if (info.cond_opts & RAD_GEN_COND_REBALANCE_PRESET)
+                for (size_t i = 1; i < std::size(kRebalancePresets); ++i) rb.push_back(kRebalancePresets[i]);
+            caps["image_rebalance"] = rb;
+        }
     }
     caps["audio_generation"] = deps_.audio != nullptr;
     caps["video_generation"] = deps_.videos != nullptr;
     caps["shape_generation"] = deps_.shapes != nullptr;
     caps["image_upscale"]    = deps_.filter != nullptr;
+    const bool clips = deps_.restoration && mm::h264_roundtrip_available();
+    caps["video_upscale"]    = clips;
     /* The decision protocol /v1/systemone serves (ServerOptions::decision_type), so a proxy can
      * route to a decision model without trying a generation; null when it serves none. */
     caps["decision"] = opt_.decision_type.empty() ? json(nullptr) : json(opt_.decision_type);
     /* What a video request may carry. */
+    if (deps_.audio) audio_caps(caps);
     if (deps_.videos) video_caps(caps, deps_.videos);
     if (deps_.shapes) shape_caps(caps, deps_.shapes);
     if (deps_.filter) {

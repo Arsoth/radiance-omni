@@ -459,14 +459,17 @@ static void emit(const SelJob& j, const uint32_t* key, int64_t n, int64_t s, uin
     }
 #elif AVX_LEVEL == 2
     /* Keys are below 2^31, so the signed compare orders them; signed-order keys take the scalar
-     * loop. */
-    const __m256i vt = _mm256_set1_epi32((int)thr - 1);
-    for (; !j.sgn && b + 8 <= n && (og < gt || ot < ties); b += 8) {
-        const __m256i k = _mm256_loadu_si256((const __m256i*)(key + b));
-        unsigned hit = (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(k, vt)));
-        while (hit) {
-            one(b + __builtin_ctz(hit));
-            hit &= hit - 1;
+     * loop. Guard before computing thr - 1 so signed-order keys (thr == 0x80000000u) cannot
+     * trigger signed overflow UB. */
+    if (!j.sgn) {
+        const __m256i vt = _mm256_set1_epi32((int)(thr - 1u));
+        for (; b + 8 <= n && (og < gt || ot < ties); b += 8) {
+            const __m256i k = _mm256_loadu_si256((const __m256i*)(key + b));
+            unsigned hit = (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(k, vt)));
+            while (hit) {
+                one(b + __builtin_ctz(hit));
+                hit &= hit - 1;
+            }
         }
     }
 #endif

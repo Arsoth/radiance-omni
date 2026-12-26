@@ -394,6 +394,37 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
         op_merge_     = op_cand("sample_merge_topk");
     }
 
+    short_ = {};
+    if (trav_ && vocab_parallel() && ncand > compact_width) {
+        constexpr int64_t width = compact_width;
+        const int64_t m = std::min<int64_t>(rows, compact_rows);
+        RadParam pc[] = {
+            RadParam{ "M", RAD_P_RANGE, 1, m, nullptr },
+            RadParam{ "n_cand", RAD_P_INT, width, 0, nullptr },
+            RadParam{ "n_vocab", RAD_P_INT, (long long)cfg_.n_vocab, 0, nullptr },
+        };
+        RadParam ag[] = {
+            RadParam{ "world_size", RAD_P_INT, cfg_.world_size, 0, nullptr },
+            RadParam{ "numel", RAD_P_INT, m * width * 2, 0, nullptr },
+            RadParam{ "dtype", RAD_P_STR, 0, 0, "f32" },
+            RadParam{ "row", RAD_P_INT, width * 2, 0, nullptr },
+        };
+        auto& f = short_;
+        f.gather = rad_decl_op(b, "all_gather", ag, 4, nullptr, 0);
+        f.merge = rad_decl_op(b, "sample_merge_topk", pc, 2, nullptr, 0);
+        f.topp = rad_decl_op(b, "sample_topp", pc, 2, nullptr, 0);
+        f.pick = rad_decl_op(b, "sample_pick", pc, 2, nullptr, 0);
+        f.verify = rad_decl_op(b, "mtp_trav_verify", pc, 3, nullptr, 0);
+        if (f.gather && f.merge && f.topp && f.pick && f.verify) {
+            f.ids = decl("sampler.short_idx", RAD_I32, m, width, RAD_BUF_PERSIST);
+            f.vals = decl("sampler.short_val", RAD_F32, m, width, RAD_BUF_PERSIST);
+            f.pairs = decl("sampler.short_pairs", RAD_U32, m, 2 * width, RAD_BUF_PERSIST);
+            f.gathered = decl("sampler.short_gathered", RAD_U32, m, 2 * width * cfg_.world_size,
+                              RAD_BUF_PERSIST);
+            if (!f.ids || !f.vals || !f.pairs || !f.gathered) return RAD_E_NOMEM;
+        }
+    }
+
     /* Optional zero-sync GPU multilingual guard ops via RAD_OP_OPT (zero device_holes on backends
      * that do not register them). */
     mguard_gpu_ready_ = false;
@@ -1121,6 +1152,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
     any_reject_probs_ = false;
     any_reject_idx_ = false;
     cur_stage_ = params_stage_;
+    short_.issued = false;
     if (row_grammar_active_.size() < (size_t)cap) row_grammar_active_.resize((size_t)cap, 0u);
     std::fill(row_grammar_active_.begin(), row_grammar_active_.end(), 0u);
     lp_rows_.clear();
@@ -2344,6 +2376,31 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
     if (any_temp) RAD_TRY(issue(op_temp_, { o_logits, o_params }));
     if (any_mask && !any_greedy)
         RAD_TRY(issue(op_mask_, { o_logits, o_params, o_mask }));
+
+    // Each rank contributes at most top_k live entries. Make the collective
+    // choice from the same staged request metadata on every rank. Keep the
+    // full planes for unrestricted top-k, extra filters, rejection sampling,
+    // and logprob readback.
+    const bool compact = has_compact_traversal() && cur_stage_ == params_stage_ &&
+        any_couple_ && any_chain && !any_greedy && !any_mask && !any_penalty && !any_dry &&
+        !any_ngram && !any_minp && !any_typ && !any_xtc && !late && !use_reject &&
+        lp_rows_.empty() &&
+        compact_traversal(cur_stage_, n_seq_, couple_build_.rows, couple_build_.seqs.size());
+    if (compact) {
+        const auto& f = short_;
+        const auto ci = opd_rows(f.ids, n_seq_), cv = opd_rows(f.vals, n_seq_);
+        const auto pairs = opd_rows(f.pairs, n_seq_), all = opd_rows(f.gathered, n_seq_);
+        RAD_TRY(issue(op_topk_, { o_logits, o_params, ci, cv, pairs }));
+        RAD_TRY(issue(f.gather, { pairs, all }));
+        RAD_TRY(issue(f.merge, { all, o_params, ci, cv }));
+        if (any_topp) RAD_TRY(issue(f.topp, { ci, cv, o_params }));
+        RAD_TRY(issue(f.pick, { ci, cv, o_params, o_tok }));
+        RAD_TRY(issue(f.verify, { ci, cv, o_params, opd_rows(buf_couple_, n_seq_), o_tok,
+                                  opd_rows(buf_trav_, n_seq_) }));
+        short_.issued = true;
+        couple_issued_step_ = couple_build_.step;
+        return RAD_OK;
+    }
 
     /* Top-k reduces the vocabulary to the candidate set the rest works on; under tensor parallel
      * it is per shard and the sets are merged below (spec §9). Always issued when the chain runs:

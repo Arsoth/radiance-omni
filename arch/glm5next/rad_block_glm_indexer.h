@@ -30,8 +30,8 @@ struct DsaCache {
         /* A taking-all step's zero scores, [max_tok, topk + 1]: such a step does not split, and
          * the score plane holds only a run of rows when the step may. */
         rad_buf unscored = 0;
-        /* TP only: a rank's rebased bounds, page tables and lengths before the gathers. */
-        rad_buf cu_part = 0, sel_part = 0, len_part = 0;
+        /* TP only: a rank's rebased bounds, page tables, selection counts and lengths before the gathers. */
+        rad_buf cu_part = 0, sel_part = 0, nsel_part = 0, len_part = 0;
     };
     /* The narrower of the two gathered rows, one i32 length a query row (the page table's 513 a
      * row is a multiple of it), so a run is whole 16-byte words of both: a multiple of four rows.
@@ -48,7 +48,7 @@ struct DsaCache {
     rad_weight ape = 0;
     rad_op op_query = 0, op_work = 0, op_pool = 0, op_tail = 0, op_score = 0, op_select = 0;
     rad_op op_unscored = 0, op_select_all = 0;
-    rad_op op_score_part = 0, op_select_part = 0, op_gather_sel = 0, op_gather_len = 0;
+    rad_op op_score_part = 0, op_select_part = 0, op_gather_sel = 0, op_gather_nsel = 0, op_gather_len = 0;
 
     int declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Config& cfg,
                 const Wire& wire, rad_kvgroup attn, rad_kvgroup tail_group,
@@ -134,7 +134,7 @@ struct DsaCache {
                       { w.codes, w.scales, w.gate, w.nc }, { w.score });
         const bool split = g.world > 1;
         const int64_t part = split ? part_rows(g.max_tok, g.world) : 0;
-        if (split && (!w.cu_part || !w.sel_part || !w.len_part)) return RAD_E_INVAL;
+        if (split && (!w.cu_part || !w.sel_part || !w.nsel_part || !w.len_part)) return RAD_E_INVAL;
         if (split)
             op_score_part =
                 rw(b,
@@ -168,7 +168,7 @@ struct DsaCache {
                                   RAD_INT("topk", 512), RAD_INT("ratio", 4),
                                   RAD_INT("seqs", g.max_seqs), RAD_INT("signed", 1)),
                        RAD_NOWEIGHTS),
-                { w.score, w.nc, w.cu_part }, { w.sel_part, w.nsel, w.len_part });
+                { w.score, w.nc, w.cu_part }, { w.sel_part, w.nsel_part, w.len_part });
             op_gather_sel = rw(b,
                                RAD_OP(b, "all_gather",
                                       RAD_PARAMS(RAD_INT("world_size", g.world),
@@ -176,6 +176,13 @@ struct DsaCache {
                                                  RAD_STR("dtype", "f32")),
                                       RAD_NOWEIGHTS),
                                { w.sel_part }, { w.selected });
+            op_gather_nsel = rw(b,
+                                RAD_OP(b, "all_gather",
+                                       RAD_PARAMS(RAD_INT("world_size", g.world),
+                                                  RAD_RANGE("numel", 4, part),
+                                                  RAD_STR("dtype", "f32")),
+                                       RAD_NOWEIGHTS),
+                                { w.nsel_part }, { w.nsel });
             op_gather_len = rw(b,
                                RAD_OP(b, "all_gather",
                                       RAD_PARAMS(RAD_INT("world_size", g.world),
@@ -183,7 +190,8 @@ struct DsaCache {
                                                  RAD_STR("dtype", "f32")),
                                       RAD_NOWEIGHTS),
                                { w.len_part }, { w.length });
-            if (!op_score_part || !op_select_part || !op_gather_sel || !op_gather_len)
+            if (!op_score_part || !op_select_part || !op_gather_sel || !op_gather_nsel ||
+                !op_gather_len)
                 return RAD_E_INVAL;
         }
         return op_query && op_work && op_tail && op_unscored && op_score && op_select &&
@@ -305,8 +313,9 @@ struct DsaCache {
         RAD_ISSUE_N(ctx, op_select_part, rows, bcol_at(w.score, 0, c.blocks, 0, live, rows),
                     praw2(ab->block_table, RAD_I32, S, ab->block_table_pitch), brows(w.nc, S),
                     praw(batch->positions + p0, RAD_I32, rows), brows(w.cu_part, S + 1),
-                    brows(w.sel_part, rows), brows(w.nsel, rows), brows(w.len_part, rows));
+                    brows(w.sel_part, rows), brows(w.nsel_part, rows), brows(w.len_part, rows));
         RAD_ISSUE_N(ctx, op_gather_sel, R * 513, brows(w.sel_part, R), brows(w.selected, W * R));
+        RAD_ISSUE_N(ctx, op_gather_nsel, R, brows(w.nsel_part, R), brows(w.nsel, W * R));
         RAD_ISSUE_N(ctx, op_gather_len, R, brows(w.len_part, R), brows(w.length, W * R));
     }
 };

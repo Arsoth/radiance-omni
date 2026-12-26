@@ -10,6 +10,7 @@
 #include "text/tokenizer.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstring>
@@ -348,6 +349,7 @@ namespace {
 struct PackageJson {
     int                      first = 0, last = -1;   /* -1: not stated */
     float                    scale = 1.0f;
+    bool                     has_scale = false;      /* a GLP file's alpha is its own unless this is set */
     CvecMode                 mode  = CvecMode::Project;
     /* Optional conditional projection fields (mode == Project; condition_layer < 0 => unconditional). */
     int                      condition_layer     = -1;
@@ -601,6 +603,7 @@ int parse_package_json(const Json& j, const std::string& path, PackageJson* out,
                 return RAD_E_FORMAT;
             }
             out->scale = (float) sv;
+            out->has_scale = true;
         }
         if (const auto cl = j.find("condition_layer"); cl != j.end() && !cl->is_null()) {
             if (!cl->is_number_integer()) {
@@ -1887,6 +1890,7 @@ struct CvecSource {
     std::string                             model_hint;
     bool                                    per_stream_kv    = false;
     bool                                    is_hats          = false;
+    const GgufFile*                         gguf             = nullptr;
     uint32_t                                artifact_version = 0;
     std::string                             artifact_semver;
 
@@ -1900,6 +1904,7 @@ struct CvecSource {
     static bool from_gguf(const GgufFile& f, const std::string& path, CvecSource* out,
                           std::string* err) {
         *out = CvecSource{};
+        out->gguf = &f;
         std::string a;
         if (!f.get_str("general.architecture", &a) || a != "controlvector") {
             if (err) *err = "control vector " + path + ": general.architecture is '" + a +
@@ -2014,10 +2019,83 @@ bool decode_dir_tensor(const CvecSource& f, const CvecTensor& t, size_t want,
     return true;
 }
 
+/* GLP (weightless's docs/spec/GLP.md) states its operation in the vector file's own `glp.*` keys.
+ * A plugin that applies GLP's `hc_fold_pre_engram` site (RadArchProbe::control_vector_glp) takes
+ * these files and no others, held to the reader rules that site needs: the `project` mode, format
+ * version 3 (the version that defines the site), one direction a layer at one alpha. The keys that
+ * change the operation in other versions -- version 2's per-direction and per-layer scales, version
+ * 4's clamps, stream conventions, biases and oblique probes -- are refused rather than skipped, as
+ * the format requires: a reader that ignores one steers differently from what the file was tuned
+ * on. Keys that only describe the file, such as glp.content_sha256 and glp.layer_ids_zero_based,
+ * are not read. Sets `*alpha` to the package JSON's `scale` when it states one, else
+ * `glp.alpha_default`. */
+int read_glp(const GgufFile& f, const std::string& path, const PackageJson& pj, float* alpha,
+             std::string* err, const char* model) {
+    const auto fail = [err, &path](const std::string& why) {
+        if (err) *err = "control vector " + path + ": " + why;
+        return RAD_E_INVAL;
+    };
+    std::string hook, mode, derived;
+    int64_t version = 0, rank = 1;
+    f.get_str("glp.hook_point", &hook);
+    if (hook != "hc_fold_pre_engram")
+        return fail("this model applies GLP files at hc_fold_pre_engram only, and the file's "
+                    "glp.hook_point is '" + hook + "'");
+    if (!f.get_str("glp.mode", &mode) || mode != "project")
+        return fail("glp.mode is '" + (mode.empty() ? std::string("add") : mode) +
+                    "'; only 'project' is implemented at the fold site");
+    if (!f.get_i64("glp.spec_version", &version) || version != 3)
+        return fail("glp.spec_version is " + std::to_string(version) + "; this reader implements "
+                    "version 3, the one that defines hc_fold_pre_engram");
+    if (f.find("glp.rank")) {
+        if (!f.get_i64("glp.rank", &rank) || rank != 1)
+            return fail("glp.rank must be integer 1; only rank 1 is implemented");
+    }
+    for (const char* k : {"glp.dir_scales", "glp.layer_scales", "glp.clamp", "glp.clamp_tau",
+                          "glp.layer_taus", "glp.stream_convention", "glp.layer_biases",
+                          "glp.orientation_margin", "glp.probe_sha256"})
+        if (f.find(k))
+            return fail(std::string(k) + " is not implemented by this reader");
+    double a = 1.0;
+    if (f.find("glp.alpha_default") && !f.get_f64("glp.alpha_default", &a))
+        return fail("glp.alpha_default is not a numeric value");
+    *alpha = pj.has_scale ? pj.scale : (float) a;
+    if (!std::isfinite(*alpha) || *alpha < 0.0f)
+        return fail("its alpha is not a finite number >= 0");
+    if (f.get_str("glp.derived_at", &derived) && derived != hook)
+        RAD_WARN("control vector: %s: derived at %s and applied at %s", path.c_str(),
+                 derived.c_str(), hook.c_str());
+    /* A direction belongs to the checkpoint it was derived on (glp.base_model at
+     * glp.base_revision). A .rad carries its model's name and no revision, so a name that is
+     * clearly another model's -- neither one's letters and digits, after any "org/", contain the
+     * other's -- is a loud warning rather than a refusal (GLP.md leaves that to the reader). */
+    std::string base, rev;
+    if (f.get_str("glp.base_model", &base) && model && *model) {
+        const auto key = [](const std::string& s) {
+            std::string k;
+            const size_t slash = s.rfind('/');
+            const std::string tail = (slash == std::string::npos) ? s : s.substr(slash + 1);
+            for (unsigned char ch : tail)
+                if (std::isalnum(ch)) k += (char) std::tolower(ch);
+            return k;
+        };
+        const std::string fk = key(base), mk = key(model);
+        if (!fk.empty() && !mk.empty() && fk.find(mk) == std::string::npos &&
+            mk.find(fk) == std::string::npos) {
+            f.get_str("glp.base_revision", &rev);
+            RAD_WARN("control vector: %s: derived on %s%s%s, and this model is '%s' -- applied "
+                     "to another checkpoint, its directions are undefined", path.c_str(),
+                     base.c_str(), rev.empty() ? "" : " at ", rev.c_str(), model);
+        }
+    }
+    return RAD_OK;
+}
+
 int read_vector(const CvecSource& f, const std::string& path, const PackageJson& pj,
                 const std::string& pj_why, bool upload, const std::string& arch, int64_t n_embd,
                 int64_t n_model_layers, const CvecTune& tune, ControlVector* out,
-                std::string* err, int64_t n_hc = 1) {
+                std::string* err, int64_t n_hc = 1, const char* glp = nullptr,
+                const char* model = nullptr) {
     const auto fail = [err](const std::string& why) {
         if (err) *err = why;
         return RAD_E_INVAL;
@@ -2026,12 +2104,18 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
 
     /* The hint is optional, but when a file states one it must be this model's architecture: a
      * direction is a basis vector inferred from that architecture's residual stream.
-     * Normalize `qwen4_moe` / `qwen4moe` -> `qwen4exp` to match Checkpoint's arch canonicalization. */
+     * Normalize `qwen4_moe` / `qwen4moe` -> `qwen4exp` to match Checkpoint's arch canonicalization.
+     * A GLP file may name it in GLP's words instead: the plugin's GLP name, alone or followed by
+     * a release ("dsv41-flash-1214"). */
     auto norm_arch = [](const std::string& a) -> std::string {
         if (a == "qwen4_moe" || a == "qwen4moe") return "qwen4exp";
         return a;
     };
-    if (!f.model_hint.empty() && !arch.empty() && norm_arch(f.model_hint) != norm_arch(arch))
+    const bool glp_named = glp && !f.model_hint.empty() &&
+                           (f.model_hint == glp ||
+                            f.model_hint.rfind(std::string(glp) + "-", 0) == 0);
+    if (!glp_named && !f.model_hint.empty() && !arch.empty() &&
+        norm_arch(f.model_hint) != norm_arch(arch))
         return fail("control vector " + path + ": the vector is for architecture '" + f.model_hint +
                     "', this container is '" + arch + "' -- a direction from another model's "
                     "residual basis would move hidden states along a meaningless axis");
@@ -2039,7 +2123,7 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
     if (!pj_why.empty()) return fail(pj_why);
 
     /* ---- CAST auto-routing package (mode == "cast") ---- */
-    if (pj.mode == CvecMode::Cast) {
+    if (!glp && pj.mode == CvecMode::Cast) {
         if (pj.condition_layer >= 0 || pj.condition_layer2_set || pj.condition_threshold_set ||
             pj.condition_invert || pj.condition_threshold2_set || pj.condition_invert2_set ||
             pj.condition_has_mu2 ||
@@ -3572,7 +3656,7 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
     const CvecTensor* t_cond_w2  = nullptr;
     const CvecTensor* t_cond_mu2 = nullptr;
     for (const CvecTensor& t : f.tensors()) {
-        if (t.name == "condition.w" || t.name == "condition.w2") {
+        if (!glp && (t.name == "condition.w" || t.name == "condition.w2")) {
             const bool w_1d_ok = (t.n_dims == 1) &&
                                  ((t.ne[0] == n_embd) || (hc_max > 1 && t.ne[0] == hc_max * n_embd));
             const bool w_2d_ok = (hc_max > 1 && t.n_dims == 2 &&
@@ -3585,7 +3669,7 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
             else                         t_cond_w2 = &t;
             continue;
         }
-        if (t.name == "condition.mu" || t.name == "condition.mu2") {
+        if (!glp && (t.name == "condition.mu" || t.name == "condition.mu2")) {
             if (t.n_dims != 1 || t.ne[0] != n_embd || t.rad_dtype != RAD_F32)
                 return fail("control vector " + path +
                             ": " + t.name + " must be a 1D F32 tensor of width n_embd");
@@ -3593,7 +3677,7 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
             else                          t_cond_mu2 = &t;
             continue;
         }
-        if (t.name.rfind("direction2.", 0) == 0) {
+        if (!glp && t.name.rfind("direction2.", 0) == 0) {
             const std::string num = t.name.substr(11);
             int64_t layer = 0;
             if (!parse_plain_layer_index(num, &layer))
@@ -3628,7 +3712,7 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
         const bool plain = !num.empty() && num.size() <= 9 && !(num.size() > 1 && num[0] == '0') &&
                            num.find_first_not_of("0123456789") == std::string::npos;
         int64_t layer = 0;
-        bool numbered = !upload || plain;
+        bool numbered = (!upload && !glp) || plain;
         if (numbered) {
             try {
                 layer = std::stoll(num);
@@ -3671,6 +3755,10 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
         if (t.rad_dtype != RAD_F32 && t.rad_dtype != RAD_F16)
             return fail("control vector " + path + ": " + t.name +
                         " is neither F32 nor F16 -- directions are stored as f32 or f16");
+        if (glp && t.rad_dtype != RAD_F32)
+            return fail("control vector " + path + ": " + t.name + " is not F32, as GLP requires");
+        if (glp && eff_w != n_embd)
+            return fail("control vector " + path + ": " + t.name + " is not 1D [n_embd], as GLP requires");
         if (dir_first < 0 || layer < dir_first) dir_first = layer;
         if (layer > dir_last)                  dir_last  = layer;
         ++n_dir;
@@ -3684,8 +3772,15 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
     /* The package's parameters: its JSON, else every direction the file carries at scale 1, as
      * llama.cpp applies a control vector given no layer range. The caller's own come first. */
     if (!pj_why.empty()) return fail(pj_why);
+    float alpha = 0.0f;
+    if (glp) {
+        if (!f.gguf)
+            return fail("control vector " + path + ": GLP fold-site vectors must be GGUF files");
+        RAD_TRY(read_glp(*f.gguf, path, pj, &alpha, err,
+                         model && arch != model ? model : nullptr));
+    }
     int first = pj.first, last = pj.last;
-    float scale = pj.scale;
+    float scale = glp ? alpha : pj.scale;
     CvecMode mode = pj.mode;
     int cond_layer = pj.condition_layer;
     float cond_tau = pj.condition_threshold;
@@ -3718,7 +3813,12 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
         return fail("control vector " + path + ": the layer range " + std::to_string(first) + ":" +
                     std::to_string(last) + " runs past this model's " +
                     std::to_string(n_model_layers) + " layers");
-    if (mode == CvecMode::Project) {
+    if (glp) {
+        if (mode != CvecMode::Project)
+            return fail("control vector " + path + ": a GLP fold-site file only projects");
+        if (!(scale >= 0.0f) || !std::isfinite(scale))
+            return fail("control vector " + path + ": its alpha is not a finite number >= 0");
+    } else if (mode == CvecMode::Project) {
         if (!(scale > 0.0f) || !std::isfinite(scale))
             return fail("control vector " + path + ": its scale is not a positive number");
     } else {
@@ -3765,6 +3865,18 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
             return fail("control vector " + path + ": " + t->name + " has no direction");
 
         float* dst = &out->dir[(size_t) (l * dir_w)];
+        /* GLP's directions are applied as stored, with alpha as the layer's scale: the format
+         * ships them unit and forbids folding alpha into the data, so one that is not unit is
+         * refused rather than renormalised. */
+        if (glp) {
+            if (std::fabs(max_norm - 1.0) > 1e-4)
+                return fail("control vector " + path + ": " + t->name + " has length " +
+                            std::to_string(max_norm) + "; GLP directions are unit");
+            std::memcpy(dst, row.data(), (size_t) n_embd * sizeof(float));
+            out->norms[(size_t) l] = (float) max_norm;
+            out->scales[(size_t) l] = (l >= first && l <= last) ? scale : 0.0f;
+            continue;
+        }
         bool finite = std::isfinite((float) max_norm) && std::isfinite((float) max_norm * scale);
         for (int64_t s = 0; s < streams; ++s) {
             const double ns = snorm[(size_t) s];
@@ -3797,7 +3909,7 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
         if (l >= first && l <= last) worst = std::max(worst, std::fabs(max_norm - 1.0));
     }
     for (int64_t l = first; l <= last; ++l)
-        if (out->scales[(size_t) l] == 0.0f)
+        if (out->norms[(size_t) l] == 0.0f)
             return fail("control vector " + path + ": the range " + std::to_string(first) + ":" +
                         std::to_string(last) + " includes layer " + std::to_string(l) +
                         ", which has no direction in the file");
@@ -4006,10 +4118,10 @@ int read_vector(const CvecSource& f, const std::string& path, const PackageJson&
 
 int control_vector_load(const std::string& path, const std::string& arch, int64_t n_embd,
                         int64_t n_model_layers, ControlVector* out, std::string* err,
-                        const CvecTune& tune, int64_t n_hc) {
+                        const CvecTune& tune, int64_t n_hc, const char* glp, const char* model) {
     if (!out) return RAD_E_INVAL;
     *out = ControlVector{};
-    if (hats_file_is_magic(path)) {
+    if (!glp && hats_file_is_magic(path)) {
         HatsFile hf;
         std::string herr;
         if (hf.open(path, /*verify_sha256=*/true, /*check_finite=*/true, &herr) != RAD_OK) {
@@ -4037,7 +4149,8 @@ int control_vector_load(const std::string& path, const std::string& arch, int64_
     PackageJson pj;
     std::string why;
     if (read_package_json(path, &pj, &why) == RAD_OK) why.clear();
-    return read_vector(src, path, pj, why, false, arch, n_embd, n_model_layers, tune, out, err, n_hc);
+    return read_vector(src, path, pj, why, false, arch, n_embd, n_model_layers, tune, out, err,
+                       n_hc, glp, model);
 }
 
 namespace {
@@ -4074,13 +4187,19 @@ int check_upload_strength(const ControlVector& cv, const std::string& label, std
 
 int load_buffer(std::vector<uint8_t> bytes, const std::string& label, const PackageJson& pj,
                 const std::string& arch, int64_t n_embd, int64_t n_model_layers,
-                const CvecTune& tune, ControlVector* out, std::string* err, int64_t n_hc = 1) {
+                const CvecTune& tune, ControlVector* out, std::string* err, int64_t n_hc = 1,
+                const char* glp = nullptr, const char* model = nullptr) {
     if ((int64_t) bytes.size() > kCvecUploadMaxBytes) {
         if (err) *err = "control vector " + label + ": larger than " +
                         std::to_string(kCvecUploadMaxBytes >> 20) + " MiB";
         return RAD_E_INVAL;
     }
     if (hats_is_magic(bytes.data(), bytes.size())) {
+        if (glp && *glp) {
+            if (err) *err = "control vector " + label +
+                            ": this model applies GLP fold-site GGUF vectors only, not HATS bundles";
+            return RAD_E_INVAL;
+        }
         HatsFile hf;
         std::string herr;
         if (hf.open_owned(std::move(bytes), label, /*verify_sha256=*/true, /*check_finite=*/true,
@@ -4100,7 +4219,7 @@ int load_buffer(std::vector<uint8_t> bytes, const std::string& label, const Pack
     CvecSource src;
     if (!CvecSource::from_gguf(f, label, &src, err)) return RAD_E_INVAL;
     RAD_TRY(read_vector(src, label, pj, std::string(), true, arch, n_embd, n_model_layers, tune,
-                        out, err, n_hc));
+                        out, err, n_hc, glp, model));
     return check_upload_strength(*out, label, err);
 }
 
@@ -4119,13 +4238,18 @@ int control_vector_load_bytes(std::vector<uint8_t> bytes, const std::string& lab
 int control_vector_load_memory(const uint8_t* data, size_t size, const std::string& label,
                                const std::string& arch, int64_t n_embd, int64_t n_model_layers,
                                ControlVector* out, std::string* err, const CvecTune& tune,
-                               int64_t n_hc) {
+                               int64_t n_hc, const char* glp, const char* model) {
     if (!out || !data || size == 0) {
         if (err) *err = "control vector " + label + ": empty memory buffer";
         return RAD_E_INVAL;
     }
     *out = ControlVector{};
     if (hats_is_magic(data, size)) {
+        if (glp && *glp) {
+            if (err) *err = "control vector " + label +
+                            ": this model applies GLP fold-site GGUF vectors only, not HATS bundles";
+            return RAD_E_INVAL;
+        }
         HatsFile hf;
         std::string herr;
         if (hf.open_memory(data, size, label, /*verify_sha256=*/true, /*check_finite=*/true,
@@ -4138,7 +4262,7 @@ int control_vector_load_memory(const uint8_t* data, size_t size, const std::stri
     }
     std::vector<uint8_t> copy(data, data + size);
     return load_buffer(std::move(copy), label, PackageJson{}, arch, n_embd, n_model_layers, tune,
-                       out, err, n_hc);
+                       out, err, n_hc, glp, model);
 }
 
 bool control_vector_extract_auto_refusal(const ControlVector& cast_cv, ControlVector* out) {

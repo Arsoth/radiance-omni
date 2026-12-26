@@ -3038,7 +3038,8 @@ int Processor::video_gemma4(const Video& v, std::shared_ptr<Item>* out, std::str
     return RAD_OK;
 }
 
-int Processor::video_from(const Video& v, std::shared_ptr<Item>* out, std::string* why) const {
+int Processor::video_from(const Video& v, std::shared_ptr<Item>* out, std::string* why,
+                          int64_t max_frame_pixels) const {
     const VisionConfig& c = cfg_;
     if (c.family == Family::Gemma4) return video_gemma4(v, out, why);
     if (c.family == Family::Radio) return video_radio(v, out, why);
@@ -3070,6 +3071,11 @@ int Processor::video_from(const Video& v, std::shared_ptr<Item>* out, std::strin
         const int64_t per = std::max<int64_t>(std::min(cap, share),
                                               (int64_t)((double)c.video_min_pixels * 1.05));
         max_px = per * nf;
+    }
+    if (max_frame_pixels > 0) {
+        const int64_t floor_per = (int64_t)((double)c.video_min_pixels * 1.05);
+        const int64_t per = std::max<int64_t>(max_frame_pixels, floor_per);
+        max_px = std::min(max_px, per * nf);
     }
     int64_t h = 0, w = 0;
     RAD_TRY(smart_resize_video(nf, v.frames[0].h, v.frames[0].w, c.temporal, c.factor(),
@@ -3313,7 +3319,7 @@ std::vector<int64_t> muse_sample_cb(const VideoInfo& info, const void* user) {
 }  /* namespace */
 
 int Processor::video(const uint8_t* bytes, size_t n, std::shared_ptr<Item>* out,
-                     std::string* why) const {
+                     std::string* why, int64_t max_frame_pixels) const {
     if (cfg_.family != Family::QwenVL && cfg_.family != Family::Gemma4 &&
         cfg_.family != Family::Radio && cfg_.family != Family::MuseGlimmer) {
         if (why) *why = "this model's processor takes pictures, not video";
@@ -3323,12 +3329,12 @@ int Processor::video(const uint8_t* bytes, size_t n, std::shared_ptr<Item>* out,
     if (cfg_.family == Family::MuseGlimmer) {
         const SampleArgs a{ cfg_.fps, cfg_.min_frames, cfg_.max_frames, false, cfg_.temporal };
         RAD_TRY(decode_video(bytes, n, muse_sample_cb, &a, cfg_.max_source_pixels, &v, why));
-        return video_from(v, out, why);
+        return video_from(v, out, why, max_frame_pixels);
     }
     const SampleArgs a{ cfg_.fps, cfg_.min_frames, cfg_.max_frames,
                         cfg_.family == Family::Gemma4, cfg_.temporal };
     RAD_TRY(decode_video(bytes, n, sample_cb, &a, cfg_.max_source_pixels, &v, why));
-    return video_from(v, out, why);
+    return video_from(v, out, why, max_frame_pixels);
 }
 
 /* ================================================================== audio */

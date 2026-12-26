@@ -154,6 +154,12 @@ struct RadBuilder {
     /* The image generator's declaration (rad_declare_generator), if any. */
     RadGeneratorDecl generator{};
     std::string      generator_name;
+    /* The image filter's declaration (rad_declare_image_filter), if any. */
+    RadImageFilterDecl filter{};
+    std::string        filter_name;
+    /* rad_gen_recommend's steps and guidance; steps 0 when not called. */
+    int64_t rec_steps[2] = { 0, 0 };
+    double  rec_cfg[2] = { -1.0, -1.0 };
 
     /* Adapter key names (rad_lora_root, rad_lora_alias): (native, spellings), and each alias as
      * (native, from, to, from_lo, from_hi, to_lo). Runtime targets (rad_lora_source_targeted):
@@ -224,9 +230,6 @@ extern "C" int rad_same_bf16_matrix(RadBuilder* b, const char* lhs, const char* 
     return b && b->same_bf16 && b->same_bf16(lhs, rhs, rows, cols);
 }
 extern "C" int rad_audio_voices(RadBuilder*, const char* const*, int32_t, int32_t) {
-    return RAD_OK;
-}
-extern "C" int rad_video_long(RadBuilder*, int64_t, int32_t, int32_t) {
     return RAD_OK;
 }
 
@@ -433,6 +436,26 @@ extern "C" int rad_declare_generator(RadBuilder* b, const RadGeneratorDecl* d) {
     if (!b || !d || !d->image_out || b->logits || b->pooled) return RAD_E_INVAL;
     b->generator = *d;
     b->generator_name = d->name ? d->name : "";
+    return RAD_OK;
+}
+
+/* An image filter's declaration, recorded whole; it too excludes logits. */
+extern "C" int rad_declare_image_filter(RadBuilder* b, const RadImageFilterDecl* d) {
+    if (!b || !d || !d->image_out || b->logits || b->pooled) return RAD_E_INVAL;
+    b->filter = *d;
+    b->filter_name = d->name ? d->name : "";
+    return RAD_OK;
+}
+
+/* Recorded: a generator's recommended ranges. */
+extern "C" int rad_gen_recommend(RadBuilder* b, int64_t min_steps, int64_t max_steps,
+                                 double min_cfg, double max_cfg) {
+    if (!b || min_steps <= 0 || max_steps < min_steps) return RAD_E_INVAL;
+    if (max_cfg >= 0.0 && (min_cfg < 0.0 || max_cfg < min_cfg)) return RAD_E_INVAL;
+    b->rec_steps[0] = min_steps;
+    b->rec_steps[1] = max_steps;
+    b->rec_cfg[0] = min_cfg;
+    b->rec_cfg[1] = max_cfg;
     return RAD_OK;
 }
 

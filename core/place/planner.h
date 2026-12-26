@@ -50,7 +50,7 @@ struct Budgets {
     int64_t host_pool = 0;       /* bytes; the pinned host tier. 0 = no host tier */
     bool    ssd = false;         /* --weights-disk-tier was given */
 
-    static Budgets from(const Config& c);
+    static Budgets from(const Config& c, int rank = 0);
 };
 
 /* ------------------------------------------------------------------ the movement unit */
@@ -87,6 +87,8 @@ struct MoveUnit {
     bool    pinned = false;      /* a decode-hot resident --expert-pin-top kept: heat never demotes it */
     bool    host_forced = false; /* a placement flag put it in the pinned pool: the embedding's,
                                   * the encoder tower's or the draft head's experts' */
+    bool    shared_tower = false; /* replicated read-only encoder tower unit pinned once on rank 0
+                                   * and shared across all TP ranks in device-mapped host memory */
 
     /* Placed before any strategy runs, so every assignment pass skips it and no VRAM total counts
      * it: the mapped tier, --embedding-placement ram and --vision-tower-placement ram. */
@@ -351,7 +353,7 @@ private:
     void build_units(const Program& prog, Plan* p);
     int  pin_mapped(const Program& prog, Plan* p);
     int  pin_embedding(const Program& prog, const Config& cfg, Plan* p) const;
-    int  pin_towers(const Config& cfg, Plan* p) const;
+    int  pin_towers(const Program& prog, const Config& cfg, Plan* p) const;
     int  pin_draft_experts(const Program& prog, const Config& cfg, Plan* p) const;
     void pin_hot(const Config& cfg, Plan* p) const;
     void build_classes(Plan* p);
@@ -416,6 +418,9 @@ struct WeightFootprint {
     /* The part of `tower` that is also `embedding`: a tower's model-level table read once a
      * request and only by embed_lookup (Gemma 4's patch-position tables). See tower_pin_bytes. */
     int64_t tower_lookup = 0;
+    /* Any sharded (non-replicated) part of `tower` that cannot be shared from rank 0. */
+    int64_t tower_sharded = 0;
+    int64_t tower_sharded_lookup = 0;
     /* A device kernel reads the n-gram table, so it can be on the card or read over the link from
      * pinned host memory; without one only the host gather reads it, from RAM or the container. */
     bool    ngram_device = false;
@@ -437,6 +442,10 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
  * comes up short by those tables. */
 inline int64_t tower_pin_bytes(const WeightFootprint& wf, TablePlacement embedding) {
     return embedding == TablePlacement::Ram ? wf.tower - wf.tower_lookup : wf.tower;
+}
+inline int64_t tower_sharded_pin_bytes(const WeightFootprint& wf, TablePlacement embedding) {
+    return embedding == TablePlacement::Ram ? wf.tower_sharded - wf.tower_sharded_lookup
+                                            : wf.tower_sharded;
 }
 
 /* Pinned staging the file tier takes out of --host-pool-mib before any unit is placed:

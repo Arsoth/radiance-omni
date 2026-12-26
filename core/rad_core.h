@@ -532,6 +532,8 @@ public:
         std::vector<std::string> voices;    /* rad_audio_voices */
     } agen_str;
     bool is_audio_generator() const { return audio_gen.max_lanes != 0; }
+    /* What it makes (rad_audio_kind): RAD_AUDIO_SPEECH or RAD_AUDIO_MUSIC, 0 when not stated. */
+    int32_t audio_kind = 0;
     /* rad_audio_voices: 1 when names beyond agen_str.voices are taken too. */
     int32_t audio_voice_free = 0;
     /* The declared video generator (rad_declare_video_generator); `max_lanes` 0 when none. */
@@ -552,6 +554,12 @@ public:
         int32_t long_overlap_chunks = 0;
         int32_t keyframes_with_refs = 0;
     } video_long;
+    /* The image or video generator's recommended ranges (rad_gen_recommend): min_steps 0 when
+     * none were stated, the guidance pair negative when none was. */
+    struct GenRecommended {
+        int64_t min_steps = 0, max_steps = 0;
+        double  min_cfg = -1.0, max_cfg = -1.0;
+    } gen_recommended;
     /* The declared shape generator (rad_declare_shape_generator); `max_lanes` 0 when none. Its
      * name points at `sgen_name`. */
     RadShapeGenDecl shape_gen{};
@@ -1670,8 +1678,21 @@ struct Config {
     TablePlacement tower_placement = TablePlacement::Vram;
     TablePlacement tower_resolved  = TablePlacement::Vram;
     int64_t        tower_host_mib  = 0;
+    /* Any sharded (non-replicated) encoder-tower bytes per rank that cannot be shared from rank 0. */
+    int64_t        tower_sharded_host_mib = 0;
     /* The pinned host pool one rank allocates: --host-pool-mib and the tables placed beside it. */
     int64_t host_pool_total_mib() const { return host_pool_mib + embedding_host_mib + tower_host_mib; }
+    /* Replicated encoder-tower units are read-only, so rank 0 pins one shared copy in host memory
+     * and ranks 1..tp-1 reuse its device-mapped pointer; any sharded tower bytes stay per-rank. */
+    int64_t host_pool_total_mib_for_rank(int rank) const {
+        return host_pool_mib + embedding_host_mib +
+               (rank == 0 ? tower_host_mib : tower_sharded_host_mib);
+    }
+    int64_t host_pool_total_mib_all_ranks() const {
+        const int n = tp > 0 ? tp : 1;
+        return (int64_t)n * (host_pool_mib + embedding_host_mib) + tower_host_mib +
+               (int64_t)(n - 1) * tower_sharded_host_mib;
+    }
     bool    deterministic = false;
     /* --control-vector off|on. Without the flag (`disabled`) no vector is loaded: the program
      * declares no projection op, an off request costs the stock model's launches, and a request
@@ -2244,8 +2265,13 @@ struct Config {
      * container's profile. */
     std::string expert_profile;
     /* --expert-split LIST: the routed experts a layer each rank holds, in rank order
-     * (RadBuildCtx::expert_split, arch/common/rad_expert_split.h); empty is the even split. */
+     * (RadBuildCtx::expert_split, rad_expert_split.h); empty is the even split. */
     std::string expert_split;
+    /* --per-card-budget on|off: under an uneven --expert-split on cards of different capacity,
+     * `on` sizes each card by its own memory, moving a larger card's surplus to its weights pool
+     * (core/mem/vram_budget.h, VramBudget::per_card); `off` (the default) keeps the smallest card's
+     * budget for every rank. Equal cards are unaffected either way. */
+    std::string per_card_budget = "off";
     /* --weight-sidecar FILE: a container whose entries replace the model container's of the same
      * name and logical shape in another encoding (Engine::open_weight_sidecar); empty is none. */
     std::string weight_sidecar;

@@ -805,6 +805,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--expert-profile", { "/p.json" } }, { "--expert-pin-top", { "0.2" } },
         { "--expert-residency-save", { "/e.exr" } },
         { "--expert-split", { "104,88,104,88" } }, { "--weight-sidecar", { "/s.rad" } },
+        { "--per-card-budget", { "on" } },
         { "--draft-expert-placement", { "host" } },
         { "--kld-record", { "/r", "--kld-corpus", "/c.jsonl" } }, { "--kld-ref", { "/r" } },
         { "--kld-corpus", { "/c.jsonl", "--kld-record", "/r" } },
@@ -820,6 +821,8 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--lora-dir", { "/" } },
         { "--max-loras", { "2", "--lora-target-modules", "q_proj" } },
         { "--max-lora-rank", { "32", "--lora", "a=/adapters/a" } },
+        { "--lora-merge", { "auto", "--lora-dir", "/" } },
+        { "--edit-lora", { "a:0.8", "--lora", "a=/adapters/a" } },
         { "--lora-target-modules", { "q_proj,v_proj", "--max-loras", "1" } },
         { "--kld-lora", { "a", "--lora", "a=/adapters/a", "--kld-ref", "/r" } },
         { "--kld-lora-sources", { "doc/", "--kld-lora", "a", "--lora", "a=/adapters/a",
@@ -2429,6 +2432,37 @@ TEST(dry_run_skips_host_side_effects_and_refuses_at_file) {
     /* --chat-template-kwargs @FILE is refused in dry_run so HTTP check never reads host files. */
     Config c2;
     CHECK_EQ(parse_dry({ "--chat-template-kwargs", "@/etc/hostname" }, &c2), RAD_E_INVAL);
+}
+
+/* --per-card-budget takes on (opt in: size each card by its own memory under an uneven
+ * --expert-split) or off (the default: the smallest card's budget for every rank); another value is
+ * refused. */
+TEST(the_per_card_budget_flag_accepts_on_or_off_and_refuses_others) {
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK_EQ(d.per_card_budget, std::string("off"));
+    auto row = [](const Config& c) {
+        for (const diag::ConfigRow& r : diag::config_rows(c))
+            if (r.flag == "--per-card-budget") return r;
+        return diag::ConfigRow{};
+    };
+    CHECK_EQ(row(d).value, std::string("off"));
+    CHECK_EQ(row(d).source, std::string("default"));
+
+    for (const char* ok : { "on", "off" }) {
+        Config c;
+        CHECK_EQ(parse({ "--per-card-budget", ok }, &c), RAD_OK);
+        CHECK_EQ(c.per_card_budget, std::string(ok));
+        CHECK_EQ(row(c).value, std::string(ok));
+        CHECK_EQ(row(c).source, std::string("command line"));
+    }
+    for (const char* bad : { "auto", "ON", "smallest", "" }) {
+        Config c;
+        int st = RAD_OK;
+        const std::string log = stderr_of([&] { st = parse({ "--per-card-budget", bad }, &c); });
+        CHECK_EQ(st, (int)RAD_E_INVAL);
+        CHECK(has(log, "--per-card-budget"));
+    }
 }
 
 RAD_TEST_MAIN()

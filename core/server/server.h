@@ -333,6 +333,12 @@ struct ServerOptions {
      * left out; `gen_loras` (name to file) is GET /v1/loras. Unset without adapters. */
     std::function<int(const std::vector<std::pair<std::string, double>>&, int32_t*,
                       std::shared_ptr<void>*, std::string*, std::string*)> gen_lora_acquire;
+    int gen_max_loras = 0, gen_max_lora_rank = 0;
+    /* --lora-merge: the weights hold one combination at a time, so a request with no adapters
+     * also goes through gen_lora_acquire (with none) and waits its turn for the base. */
+    bool gen_lora_merge = false;
+    /* --edit-lora: the adapter every /v1/images/edits request runs with, alone. Empty: none. */
+    std::vector<std::pair<std::string, double>> gen_edit_loras;
     std::function<std::map<std::string, std::string>()> gen_loras;
     std::function<int(const std::vector<std::pair<std::string, double>>&, std::string*)> gen_lora_validate;
 
@@ -527,6 +533,8 @@ private:
     HttpResponse handle_filter(const HttpRequest& req, bool edit);
 
     /* ------------------------------------------------------------------ audio_gen.cpp */
+    /* Audio model capabilities on /v1/models and /server_info. */
+    void audio_caps(json& caps) const;
     HttpResponse handle_speech(const HttpRequest& req);
     /* GET /v1/audio/voices: the voice library's names. */
     HttpResponse handle_voices(const HttpRequest& req);
@@ -604,6 +612,7 @@ private:
     static void shape_caps(json& caps, const IShapeGen* gen);
 
     /* A video model's capabilities (videos.cpp). */
+    static void recommended_caps(json& caps, const char* kind, const Program::GenRecommended& r);
     static void video_caps(json& caps, const IVideoGen* gen);
     HttpResponse handle_reset_prefix_cache(const HttpRequest& req);
     HttpResponse handle_max_in_flight(const HttpRequest& req);

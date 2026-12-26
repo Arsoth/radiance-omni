@@ -294,6 +294,10 @@ struct Model {
 
     rad_weight w_tok = 0, w_lm_head = 0;
     rad_op op_embed = 0, op_embed_ar = 0, op_rope_cs = 0, op_gather = 0, op_logits = 0;
+    /* The zero logits rows a decision-head plugin issues instead of op_logits when the batch's
+     * plugin words answer every sampled row (the clef4 plugin's lm_head skip). Zero for every
+     * other deployment. */
+    rad_op op_logits_fill = 0;
     /* The indexer's within-step buffers store_keys touches are excluded from sharing (declare),
      * so a layer's keys may be issued behind its attention's launches (step_serial, QsaSide). */
     bool   qsa_defer = false;
@@ -358,6 +362,9 @@ static bool tail_identity_on() {
 }
 
 static Model g_model[MAX_SLOTS];
+/* The sizing declare's scratch (RadBuildCtx::shape_probe, declare). At namespace scope so a head
+ * plugin wrapping this trunk follows the same routing as the trunk itself does. */
+static thread_local Model probe_model;
 
 static bool layer_has_tap(const Model& m, int64_t li) {
     for (int t = 0; t < m.n_taps; ++t)
@@ -813,7 +820,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* A sizing declare writes scratch: the step reads g_model, filled by the real declare at the
      * real max_tok (RadBuildCtx::shape_probe). */
-    static thread_local Model probe_model;
     Model& m = ctx->shape_probe ? probe_model : g_model[rad_build_slot(ctx)];
     /* The reset drops the pinned window copy (pipe_bounds); free it first -- a re-declare of the
      * same rank (every rebuild, every test case) otherwise overwrites the pointer and leaks the
@@ -2899,8 +2905,11 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (pipelined(m, T) && !pid_serial) step_pipelined(c, batch, m, pcu);
     else                                step_serial(c, batch, m, pcu);
 
-    /* A calibration run taps the head's input for every row, so it keeps the full mixer read. */
-    const bool tail_opt    = tail_identity_on() && m.cs_head < 0;
+    /* A calibration run taps the head's input for every row, so it keeps the full mixer read.
+     * A decision head's step (the clef4 plugin) also needs the full mixer output in `a_x.x` and
+     * zero-fills `b_logits` instead of running lm_head. */
+    const bool decision_rows = m.op_logits_fill && plugin_words_cover_rows(batch);
+    const bool tail_opt    = tail_identity_on() && m.cs_head < 0 && !decision_rows;
     const bool skip_mixer  = tail_opt && batch->n_out == 0;
     const bool sparse_tail = tail_opt && m.op_gather_h &&
                              batch->n_out > 0 && batch->n_out < T &&
@@ -2927,7 +2936,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
     } else if (!skip_mixer) {
         m.mixer.read_pieces(c, T);
-        if (batch->n_out > 0) {
+        if (batch->n_out > 0 && !decision_rows) {
             if (tail_ident) {
                 logits_in = m.a_x.x;
             } else {
@@ -2943,6 +2952,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
     m.calib.after_step(c, T);
 
     if (batch->n_out > 0) {
+        if (decision_rows) {
+            RAD_ISSUE_N(c, m.op_logits_fill, batch->n_out, brows(m.b_logits, batch->n_out));
+            return;
+        }
         RAD_ISSUE_N(c, m.op_logits, batch->n_out,
                     brows(logits_in, batch->n_out), RAD_W(m.w_lm_head),
                     brows(m.b_logits, batch->n_out));

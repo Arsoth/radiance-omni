@@ -94,6 +94,20 @@ constexpr uint32_t kWave = 32, kBlock = 128;
 constexpr uint32_t kRows = 16;
 /* A run-map entry that owns no expert (r4d_moe.hip's kMapTail): dropped slots, zeroed. */
 constexpr uint32_t kTail = 0xffffffffu;
+
+/* A class's parts must be whole tiles and normally whole trellis runs. DeepSeek-V4.1 stores
+ * gate and up together as nine continuous 512-row runs: the second part starts at row 2304,
+ * inside a run, and the kernel's tile() numbers tiles across the whole class, so no seam is
+ * needed. Keep this identical to libr4d/r4d_moe_iqr_shape.h::moe_parts_fit. */
+constexpr bool moe_parts_fit(long long n, long long k, long long parts, long long run,
+                             long long experts, long long top_k) {
+    if (parts <= 0 || parts > 255 || n <= 0 || run <= 0 || n % (16 * parts)) return false;
+    if ((n / parts) % run == 0) return true;
+    const bool main = top_k == 6 && experts <= 384;
+    const bool draft = top_k == 3 && experts <= 128;
+    return parts == 2 && n == 4608 && k == 5120 && run == 512 && (main || draft);
+}
+
 /* The biased fold of the int8 tiles under one scale a block (r4d_gemm_8a8_prefill.h): a unit's
  * int32 sums start at 0x4B400000, so a slot read as an f32 is 12582912 plus its sum and one fma
  * folds it; 12582912 times the folded factors leaves every kRbFlush units and at the store. */
@@ -356,12 +370,14 @@ __device__ __forceinline__ void moe_iqr_body(R3DH_MOEIQR_PARAMS) {
      * part), the launch's, so the wave's part and tile cost a multiply, not two divisions. */
     const uint32_t fc = C.fc, ft = fy / 16u;
 
-    /* ---- the run's activation rows, the same for every weight tile of the wave. A run of one or
-     * two rows takes the dot path, whose rows are the wave's (drow); a longer one the tile path:
-     * token tile j is the run's rows 16 j .. 16 j + 15, and a lane's token in it is its fragment
+    /* ---- the run's activation rows, the same for every weight tile of the wave. In the decode
+     * band (!MAP), a run of one or two rows takes the dot path (drow); in the prefill run-map grid
+     * (MAP), every run takes the tile path so a token's output is invariant to how many other
+     * tokens in the chunk route to the same expert (required for prefix-cache KV exactness).
+     * Token tile j is the run's rows 16 j .. 16 j + 15, and a lane's token in it is its fragment
      * column's sorted row, the run's last row past the run (those columns are not stored).
      * gate_up gathers the token's row, down reads the sorted row. */
-    const bool dot = nrows <= kDotRows;
+    const bool dot = !MAP && nrows <= kDotRows;
     const uint32_t col = lane & 15u;
     const int8_t* drow[kDotRows];
     const float* dsr[kDotRows];
@@ -678,7 +694,7 @@ int moe_iqr_launch(const RadArgs* a, RadStream stream, int ncls) {
             return R3DH_NO(RAD_E_SHAPE);
         /* A part of a class is whole 16-row tiles and whole trellis runs; K whole 128s and whole
          * activation scale groups. */
-        if (Kc[q] % a_group || Nc[q] % (16 * parts) || (Nc[q] / parts) % run)
+        if (Kc[q] % a_group || !moe_parts_fit(Nc[q], Kc[q], parts, run, n_expert, top_k))
             return R3DH_NO(RAD_E_SHAPE);
         g.c[q].w = (const void* const*)Wc[q]->data;
         g.c[q].s = (const void* const*)Wsc[q]->data;

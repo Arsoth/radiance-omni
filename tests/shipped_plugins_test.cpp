@@ -93,7 +93,7 @@ TEST(the_shipped_architectures_load_with_distinct_selection_keys) {
             CHECK(keys.emplace(std::make_pair(c.arch_id, c.quant), p.name).second);
     }
     const std::set<std::pair<std::string, std::string>> want = {
-        { "anima", "" }, { "bailinghybrid", "" }, { "breeze", "" }, { "clef", "" },
+        { "anima", "" }, { "bailinghybrid", "" }, { "breeze", "" }, { "clef", "" }, { "clef4", "" },
         { "bailinghybrid", "gguf_ftype_7" }, { "bailinghybrid", "gguf_ftype_15" },
         { "bailinghybrid", "gguf_ftype_17" }, { "bailinghybrid", "gguf_ftype_18" },
         { "bailinghybrid", "gguf_ftype_25" },
@@ -104,7 +104,7 @@ TEST(the_shipped_architectures_load_with_distinct_selection_keys) {
         { "gemma4", "compressed-tensors" }, { "gemma4", "exl3" }, { "gemma4", "ktq" }, { "glm5next", "" }, { "gptoss", "" },
         { "hunyuan3d2", "" }, { "hyv3", "" }, { "hyv4flash", "" }, { "hyv3", "fp8" }, { "hyv3", "gguf_ftype_15" },
         { "ideogram46", "" }, { "inkling2", "" }, { "kandinskyimagesr", "" }, { "laya", "" }, { "lfm2", "" }, { "lfm3", "" }, { "llama", "" }, { "mistral", "" }, { "mistral", "fp8_e4m3" }, { "mistral3", "" }, { "mistrallarge5", "" }, { "mistrallarge5", "exl3" }, { "mistrallarge5", "ktq" }, { "mistrallarge5", "w8a8_fwht128" },
-        { "llama", "fp8_e4m3" }, { "ming3tts", "" }, { "modernbert", "" }, { "nemotronh", "" }, { "nomicbert", "" }, { "qwen3", "" },
+        { "llama", "fp8_e4m3" }, { "ming3tts", "" }, { "minicpm5moe", "" }, { "modernbert", "" }, { "nemotronh", "" }, { "nomicbert", "" }, { "qwen3", "" },
         { "qwen3", "w8a8_ffn_fwht128" }, { "qwen35", "" }, { "qwen35", "exl3" }, { "qwen35", "ktq" },
         { "museglimmer", "" },
         { "museglimmer", "compressed-tensors" },
@@ -112,7 +112,7 @@ TEST(the_shipped_architectures_load_with_distinct_selection_keys) {
         { "museglimmer", "ktq" },
         { "qwen35", "fp8_e4m3" }, { "qwen35", "w8a8_fwht128" },
         { "qwen35moe", "exl3" }, { "qwen35moe", "ktq" }, { "qwen35moe", "fp8_e4m3" }, { "qwen35moe", "w8a8_fwht128" },
-        { "qwen3asr", "" }, { "readout", "" }, { "readout", "w8a8_fwht128" }, { "realplksr", "" }, { "krea2", "" }, { "ltx2", "" }, { "minimaxh3", "" },
+        { "qwen3asr", "" }, { "readout", "" }, { "readout", "w8a8_fwht128" }, { "realplksr", "" }, { "krea2", "" }, { "ltx2", "" }, { "minimaxh3", "" }, { "minimaxh3image", "" },
         { "minimaxmusic3", "" }, { "mossimage", "" }, { "qwen3vl", "" },
         { "qwen4", "exl3" }, { "qwen4", "ktq" },
         { "qwen4exp", "" }, { "qwen4exp", "exl3" }, { "qwen4exp", "ktq" }, { "qwen4exp", "gguf_ftype_15" },
