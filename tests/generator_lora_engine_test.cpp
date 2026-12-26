@@ -415,9 +415,22 @@ TEST(lora_snapshot_asks_broker_to_reclaim_host_room_when_headroom_is_short) {
         int32_t slot = -1;
         std::shared_ptr<void> hold;
         std::string note;
-        REQUIRE_EQ(engine.gen_lora_acquire({{"local", 1.0}}, &slot, &hold, &note, &why), RAD_OK);
-        CHECK_EQ(broker.calls, 0);
-        hold.reset();
+    CHECK_EQ(engine.gen_lora_acquire({{"local", 1.0}}, &slot, &hold, &note, &why), RAD_OK);
+    CHECK_EQ(broker.calls, 0);
+    hold.reset();
+
+    /* Wave 2C R2 regression test: >16 raw entries (even cancelling/duplicates) and out-of-range
+     * cancelling weights must be refused directly with RAD_E_INVAL under --lora-merge auto without
+     * ever bypassing merge_gate. */
+    {
+        std::vector<rad::Engine::LoraUse> many(17, {"local", 0.05});
+        CHECK_EQ(engine.gen_lora_acquire(many, &slot, &hold, &note, &why), RAD_E_INVAL);
+        CHECK(!hold);
+        CHECK_EQ(engine.gen_lora_acquire({{"local", 20.0}, {"local", -20.0}}, &slot, &hold, &note,
+                                         &why),
+                 RAD_E_INVAL);
+        CHECK(!hold);
+    }
     } // Stop this engine so the next one's grant fits the emulated card.
 
     /* With headroom above available RAM, snapshot_gen_adapter asks the broker before refusing. */

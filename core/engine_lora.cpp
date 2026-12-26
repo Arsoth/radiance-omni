@@ -677,6 +677,10 @@ int Engine::gen_lora_slot(const std::vector<LoraUse>& uses_in, int32_t* slot,
     hold->reset();
     if (note) note->clear();
     if (!lora_gen_) { *err = "this model takes no adapters (start it with --lora or --lora-dir)"; return RAD_E_STATE; }
+    if (uses_in.size() > 16) {
+        *err = fmt("%zu adapter entries in one request; at most 16", uses_in.size());
+        return RAD_E_INVAL;
+    }
     /* One entry per adapter, strengths of a repeated name summed; strength 0 is no adapter. */
     std::map<std::string, double> by;
     for (const LoraUse& u : uses_in) {

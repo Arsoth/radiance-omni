@@ -21,9 +21,11 @@
 #include "format/checkpoint.h"
 #include "format/encoding.h"
 #include "format/safetensors.h"
+#include "lora/adapter.h"
 #include "lora/declare.h"
 #include "lora/library.h"
 #include "lora/lora.h"
+#include "lora/scaling.h"
 #include "lora/slots.h"
 #include "plugin/registry.h"
 #include "rad_plugin.h"
@@ -2076,6 +2078,42 @@ TEST(the_listing_states_each_adapters_sha256_once_hashed) {
     CHECK_EQ(hashed(1), std::string("b5a2c96250612366ea272ffac6d9744aaf4b45aacd96aa7cfcb931ee3b558259"));
     { std::ofstream(dir + "/small.safetensors") << "abc"; }
     CHECK_EQ(hashed(1), std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+}
+
+/* Wave 2C R1/R2 regression test: PEFT rank_pattern/alpha_pattern regex ReDoS hardening
+ * (unbounded_quant <= 4, {m,n} brace parser & <= 64 cap, unclosed '{', hi < lo) and overflow-safe
+ * lora::rank_bound saturation at INT32_MAX. */
+TEST(adapter_scaling_rejects_redos_patterns_and_rank_bound_saturates) {
+    for (const char* bad : {
+             "a*b*c*d*e*",          /* > 4 unbounded quantifiers */
+             "a{65}",               /* repeat > 64 */
+             "a{5,2}",              /* hi < lo */
+             "a{3",                 /* unclosed brace */
+             "a{1,}b{1,}c{1,}d{1,}e{1,}", /* > 4 open-ended {m,} */
+         }) {
+        Json cfg = { { "r", 8 }, { "lora_alpha", 16.0 }, { "rank_pattern", { { bad, 4 } } } };
+        lora::AdapterScaling sc;
+        std::string err;
+        CHECK_EQ(lora::read_adapter_scaling(cfg, "test.json", &sc, &err), RAD_E_FORMAT);
+    }
+    /* Safe bounded pattern passes. */
+    {
+        Json cfg = { { "r", 8 }, { "lora_alpha", 16.0 },
+                     { "rank_pattern", { { "layers\\.[0-9]{1,2}\\.q_proj", 16 } } } };
+        lora::AdapterScaling sc;
+        std::string err;
+        CHECK_EQ(lora::read_adapter_scaling(cfg, "test.json", &sc, &err), RAD_OK);
+        CHECK_EQ(sc.rank_of("model.layers.12.q_proj"), 16);
+    }
+    /* Overflow-safe rank_bound on adversarial LoHa shapes saturates to INT32_MAX (never wraps). */
+    StTensor t0{}, t2{};
+    t0.shape = { 1, 65536 };
+    t2.shape = { 1, 32768 };
+    lora::FileModule m{};
+    m.kind = lora::FileModule::LOHA;
+    m.t[0] = &t0;
+    m.t[2] = &t2;
+    CHECK_EQ(lora::rank_bound(m), (int64_t)INT32_MAX);
 }
 
 RAD_TEST_MAIN()

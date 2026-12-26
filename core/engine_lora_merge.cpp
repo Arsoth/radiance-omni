@@ -59,7 +59,8 @@ std::string heavy_key(const std::vector<Engine::LoraUse>& uses, const std::vecto
     return k;
 }
 
-/* The ranks a combination needs to be held exactly, and whether every module is low-rank. */
+/* The ranks a combination needs to be held exactly, and whether every module is low-rank.
+ * Saturated at INT32_MAX so adversarial shapes in unplaced modules can never narrow to < 0. */
 int64_t exact_rank(const std::vector<lora::Strength>& ss, int fallback, bool* low_rank) {
     int64_t sum = 0;
     *low_rank = true;
@@ -74,7 +75,8 @@ int64_t exact_rank(const std::vector<lora::Strength>& ss, int fallback, bool* lo
             }
             mx = std::max<int64_t>(mx, m.t[0]->shape[0]);
         }
-        sum += mx;
+        mx = std::min<int64_t>(mx, INT32_MAX);
+        sum = (sum >= INT32_MAX - mx) ? (int64_t)INT32_MAX : sum + mx;
     }
     return sum;
 }
@@ -208,7 +210,8 @@ int Engine::merge_plan(const std::vector<lora::Strength>& ss, MergePlan* plan, s
     const auto t_start = clk::now();
     const int site_rank = cfg_.lora.rank(true);
     bool low_rank = true;
-    const int rank = (int)std::max<int64_t>(site_rank, exact_rank(ss, site_rank, &low_rank));
+    const int rank = (int)std::clamp<int64_t>(exact_rank(ss, site_rank, &low_rank),
+                                              (int64_t)site_rank, (int64_t)INT32_MAX);
 
     std::map<std::string, lora::Composite> comp;
     lora::ComposeReport rep;
@@ -494,22 +497,40 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
             merge_->ranks.resize(ranks_.size());
         }
     }
-    /* Range checks and adapter count must run on raw inputs before summing/cancelling so inputs
-     * like [{A, 20.0}, {A, -20.0}] or >16 entries are refused consistently with gen_lora_slot. */
-    if (uses_in.size() > 16)
-        return gen_lora_slot(uses_in, slot, hold, note, err, false);
-    for (const LoraUse& u : uses_in)
-        if (!std::isfinite(u.weight) || std::fabs(u.weight) > 16.0)
-            return gen_lora_slot(uses_in, slot, hold, note, err, false);
+    if (!lora_gen_) {
+        *err = "this model takes no adapters (start it with --lora or --lora-dir)";
+        return RAD_E_STATE;
+    }
+    /* Validate raw entries and summed weights directly here and return RAD_E_INVAL directly:
+     * never delegate an expected-refusal predicate to gen_lora_slot() without holding merge_gate,
+     * since gen_lora_slot() deduplicates before counting and could return RAD_OK on stale merged
+     * weights without incrementing merge_->holds. */
+    if (uses_in.size() > 16) {
+        *err = fmt("%zu adapter entries in one request; at most 16", uses_in.size());
+        return RAD_E_INVAL;
+    }
     std::map<std::string, double> by;
-    for (const LoraUse& u : uses_in) by[u.name] += u.weight;
+    for (const LoraUse& u : uses_in) {
+        if (!std::isfinite(u.weight) || std::fabs(u.weight) > 16.0) {
+            *err = fmt("adapter '%s': strength %g is outside [-16, 16]", u.name.c_str(), u.weight);
+            return RAD_E_INVAL;
+        }
+        by[u.name] += u.weight;
+    }
+    for (const auto& [n, w] : by) {
+        if (!std::isfinite(w) || std::fabs(w) > 16.0) {
+            *err = fmt("adapter '%s': summed strength %g is outside [-16, 16]", n.c_str(), w);
+            return RAD_E_INVAL;
+        }
+    }
     std::vector<LoraUse> uses;
     for (const auto& [n, w] : by) if (w != 0.0) uses.push_back({ n, w });
     auto restore = [this](std::string* e) { return merge_restore(e); };
     if (uses.empty()) return merge_gate("", restore, hold, err);
-    for (const LoraUse& u : uses)
-        if (!std::isfinite(u.weight) || std::fabs(u.weight) > 16.0 || uses.size() > 16)
-            return gen_lora_slot(uses_in, slot, hold, note, err, false);
+    if (uses.size() > 16) {
+        *err = fmt("%zu adapters in one request; at most 16", uses.size());
+        return RAD_E_INVAL;
+    }
 
     std::vector<AdapterEntry> src(uses.size());
     std::vector<uint64_t> versions;
