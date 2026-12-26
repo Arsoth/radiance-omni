@@ -346,6 +346,39 @@ TEST(merge_auto_slots_what_fits_and_gates_what_merges) {
     CHECK(!refused);
     REQUIRE_EQ(acquire({}, &base), RAD_OK);                           /* the base still serves */
     REQUIRE_EQ(acquire_slot({{"one", 1.0}}, &one, &slot), RAD_OK);
+    base.reset();
+    one.reset();
+
+    /* Wave 2C R2 regression test under --lora-merge auto: >16 raw entries (both duplicates and
+     * cancelling pairs) and out-of-range cancelling weights must be refused directly in
+     * Engine::gen_lora_request() with RAD_E_INVAL, slot == -1, and no hold, without ever
+     * bypassing merge_gate. */
+    {
+        std::vector<rad::Engine::LoraUse> dups(17, {"one", 0.05});
+        int32_t bad_slot = 7;
+        CHECK_EQ(engine.gen_lora_acquire(dups, &bad_slot, &refused, &note, &why), RAD_E_INVAL);
+        CHECK_EQ(bad_slot, -1);
+        CHECK(!refused);
+
+        std::vector<rad::Engine::LoraUse> cancel;
+        cancel.reserve(18);
+        for (int i = 0; i < 9; ++i) {
+            cancel.push_back({"one", 1.0});
+            cancel.push_back({"one", -1.0});
+        }
+        bad_slot = 7;
+        CHECK_EQ(engine.gen_lora_acquire(cancel, &bad_slot, &refused, &note, &why), RAD_E_INVAL);
+        CHECK_EQ(bad_slot, -1);
+        CHECK(!refused);
+
+        bad_slot = 7;
+        CHECK_EQ(engine.gen_lora_acquire({{"one", 20.0}, {"one", -20.0}}, &bad_slot, &refused,
+                                         &note, &why),
+                 RAD_E_INVAL);
+        CHECK_EQ(bad_slot, -1);
+        CHECK(!refused);
+    }
+    REQUIRE_EQ(acquire({}, &base), RAD_OK);                           /* base & gate intact */
 }
 
 TEST(lora_snapshot_asks_broker_to_reclaim_host_room_when_headroom_is_short) {
@@ -415,22 +448,9 @@ TEST(lora_snapshot_asks_broker_to_reclaim_host_room_when_headroom_is_short) {
         int32_t slot = -1;
         std::shared_ptr<void> hold;
         std::string note;
-    CHECK_EQ(engine.gen_lora_acquire({{"local", 1.0}}, &slot, &hold, &note, &why), RAD_OK);
-    CHECK_EQ(broker.calls, 0);
-    hold.reset();
-
-    /* Wave 2C R2 regression test: >16 raw entries (even cancelling/duplicates) and out-of-range
-     * cancelling weights must be refused directly with RAD_E_INVAL under --lora-merge auto without
-     * ever bypassing merge_gate. */
-    {
-        std::vector<rad::Engine::LoraUse> many(17, {"local", 0.05});
-        CHECK_EQ(engine.gen_lora_acquire(many, &slot, &hold, &note, &why), RAD_E_INVAL);
-        CHECK(!hold);
-        CHECK_EQ(engine.gen_lora_acquire({{"local", 20.0}, {"local", -20.0}}, &slot, &hold, &note,
-                                         &why),
-                 RAD_E_INVAL);
-        CHECK(!hold);
-    }
+        REQUIRE_EQ(engine.gen_lora_acquire({{"local", 1.0}}, &slot, &hold, &note, &why), RAD_OK);
+        CHECK_EQ(broker.calls, 0);
+        hold.reset();
     } // Stop this engine so the next one's grant fits the emulated card.
 
     /* With headroom above available RAM, snapshot_gen_adapter asks the broker before refusing. */

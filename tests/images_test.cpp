@@ -1565,4 +1565,69 @@ TEST(image_edit_hostile_mask_feather_and_crop_bounds) {
     }
 }
 
+/* Wave 2C regression test: when min_gen_area upscales a small edit canvas to gw x gh, both masked
+ * inpaint and unmasked strength < 1.0 edits must hand inp_src and inp_mask to the generator at
+ * gw x gh (not r.w x r.h) while resizing/pasting the final response back to r.w x r.h. */
+TEST(min_gen_area_upscales_inpaint_and_strength_edits_to_generation_canvas) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
+    Images s;
+    s.img.inf.max_refs = 1;
+    s.img.inf.cond_opts = RAD_GEN_COND_INPAINT | RAD_GEN_COND_INIT;
+    s.img.inf.min_gen_area = 512 * 512;
+
+    const int32_t ls = (int32_t)s.img.inf.latent_scale;
+    const size_t expected_mask_len = (size_t)(736 / ls) * (352 / ls);
+
+    /* 1. Masked edit with min_gen_area + feather: generator gets 736x352, response is 256x128. */
+    {
+        const HttpResponse r = s.post("/v1/images/edits",
+            { { "prompt", "x" },
+              { "size", "256x128" },
+              { "image", data_url(png(256, 128, 255, 255)) },
+              { "mask", data_url(png(256, 128, 0, 255)) },
+              { "mask_feather", 8 } });
+        REQUIRE_EQ(r.status, 200);
+        CHECK_EQ(s.last().width, 736);
+        CHECK_EQ(s.last().height, 352);
+        CHECK(s.last().inpaint);
+        CHECK_EQ(s.last().inp_src.w, 736);
+        CHECK_EQ(s.last().inp_src.h, 352);
+        CHECK_EQ(s.last().inp_mask.size(), expected_mask_len);
+
+        const json answer = json::parse(r.body, nullptr, false);
+        std::vector<uint8_t> bytes;
+        REQUIRE(base64_decode(answer["data"][0]["b64_json"].get<std::string>(), &bytes));
+        mm::FrameRGBA out;
+        std::string why;
+        REQUIRE_EQ(mm::decode_image_rgba(bytes.data(), bytes.size(), 1024 * 1024, &out, &why), RAD_OK);
+        CHECK_EQ(out.w, 256);
+        CHECK_EQ(out.h, 128);
+    }
+
+    /* 2. Unmasked strength < 1.0 edit with min_gen_area: generator gets 736x352, response is 256x128. */
+    {
+        const HttpResponse r = s.post("/v1/images/edits",
+            { { "prompt", "x" },
+              { "size", "256x128" },
+              { "image", data_url(png(256, 128, 255, 255)) },
+              { "strength", 0.5 } });
+        REQUIRE_EQ(r.status, 200);
+        CHECK_EQ(s.last().width, 736);
+        CHECK_EQ(s.last().height, 352);
+        CHECK(s.last().inpaint);
+        CHECK_EQ(s.last().inp_src.w, 736);
+        CHECK_EQ(s.last().inp_src.h, 352);
+        CHECK_EQ(s.last().inp_mask.size(), expected_mask_len);
+
+        const json answer = json::parse(r.body, nullptr, false);
+        std::vector<uint8_t> bytes;
+        REQUIRE(base64_decode(answer["data"][0]["b64_json"].get<std::string>(), &bytes));
+        mm::FrameRGBA out;
+        std::string why;
+        REQUIRE_EQ(mm::decode_image_rgba(bytes.data(), bytes.size(), 1024 * 1024, &out, &why), RAD_OK);
+        CHECK_EQ(out.w, 256);
+        CHECK_EQ(out.h, 128);
+    }
+}
+
 RAD_TEST_MAIN()
