@@ -1,6 +1,7 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-25",
+  "manifest_schema_version": 2,
+  "updated_at": "2026-12-26",
   "latest_engine_semver": "3.2.0",
   "latest_engine_tag": "v3.2.0",
   "container_abi": 1,
@@ -9,6 +10,155 @@
     "nvidia": "ghcr.io/rkcth/radiance-omni:cuda-v3.2.0",
     "nvidia_blackwell": "ghcr.io/rkcth/radiance-omni:blackwell-v3.2.0",
     "cpu": "ghcr.io/rkcth/radiance-omni:v3.2.0"
+  },
+  "profiles": {
+    "balanced": {
+      "label": "Balanced (Default)",
+      "description": "Targets ~2 concurrent agents per 16 GB VRAM with balanced context, throughput, and each model's empirically verified zero-drop KV cache.",
+      "aliases": [
+        "default"
+      ],
+      "agents_per_16gb_vram": 2,
+      "disable_ttc": false,
+      "tier_defaults": {
+        "16gb": {
+          "max-num-seqs": 2
+        },
+        "32gb": {
+          "max-num-seqs": 4
+        },
+        "64gb": {
+          "max-num-seqs": 8
+        },
+        "96gb": {
+          "max-num-seqs": 12
+        }
+      }
+    },
+    "quality": {
+      "label": "Peak Quality",
+      "description": "Trades smaller context/concurrency for higher-precision KV only where a measurable KLD difference exists; stays identical to balanced where compact KV has zero measurable loss.",
+      "aliases": [
+        "max-quality",
+        "fidelity"
+      ],
+      "agents_per_16gb_vram": 1,
+      "disable_ttc": false,
+      "prefer_higher_precision_variant": true,
+      "tier_defaults": {
+        "16gb": {
+          "max-num-seqs": 1
+        },
+        "32gb": {
+          "max-num-seqs": 2
+        },
+        "64gb": {
+          "max-num-seqs": 2
+        },
+        "96gb": {
+          "max-num-seqs": 4
+        }
+      }
+    },
+    "multi-agent": {
+      "label": "Multi-Agent Throughput",
+      "description": "Maximizes concurrent multi-agent throughput (>= 2 agents per 16 GB VRAM), explicitly disables throughput-hurting TTC, enables aggressive prefix/turn checkpointing + prior-think dropping, and applies parameterized vision-tower guardrails on vision-capable models.",
+      "aliases": [
+        "heavy-multi-agent",
+        "agents"
+      ],
+      "agents_per_16gb_vram": 4,
+      "disable_ttc": true,
+      "common_flags": {
+        "max-num-batched-tokens": 4096,
+        "msg-boundary-ckpt": "on",
+        "prefix-resume": "nearest",
+        "omni-drop-prior-think": "auto"
+      },
+      "tier_defaults": {
+        "16gb": {
+          "max-num-seqs": 4
+        },
+        "32gb": {
+          "max-num-seqs": 8
+        },
+        "64gb": {
+          "max-num-seqs": 12
+        },
+        "96gb": {
+          "max-num-seqs": 16
+        }
+      },
+      "vision_tier_defaults": {
+        "16gb": {
+          "mm-max-patches": 2048,
+          "vision-tower-placement": "ram"
+        },
+        "32gb": {
+          "mm-max-patches": 4096,
+          "vision-tower-placement": "ram"
+        },
+        "64gb": {
+          "mm-max-patches": 4096,
+          "vision-tower-placement": "vram"
+        },
+        "96gb": {
+          "mm-max-patches": 4096,
+          "vision-tower-placement": "vram"
+        }
+      }
+    },
+    "long-context": {
+      "label": "Long Context",
+      "description": "Maximizes per-session context window (1-2 sessions), prefers compact NIAH-verified KV, and enables host-RAM kvstream spillover hints when sufficient host RAM is available.",
+      "aliases": [
+        "long",
+        "longctx",
+        "mega-context"
+      ],
+      "agents_per_16gb_vram": 1,
+      "disable_ttc": false,
+      "tier_defaults": {
+        "16gb": {
+          "max-num-seqs": 1,
+          "max-model-len": 131072
+        },
+        "32gb": {
+          "max-num-seqs": 1,
+          "max-model-len": 262144
+        },
+        "64gb": {
+          "max-num-seqs": 2,
+          "max-model-len": 262144
+        },
+        "96gb": {
+          "max-num-seqs": 2,
+          "max-model-len": 524288
+        }
+      },
+      "kvstream_defaults": {
+        "enabled": true,
+        "min_host_ram_gib": 48,
+        "tier_flags": {
+          "16gb": {
+            "kv-resident": 32768,
+            "kv-host-tokens": 147456
+          },
+          "32gb": {
+            "kv-resident": 32768,
+            "kv-host-tokens": 278528
+          },
+          "64gb": {
+            "kv-resident": 65536,
+            "kv-host-tokens": 540672
+          },
+          "96gb": {
+            "kv-resident": 65536,
+            "kv-host-tokens": 540672
+          }
+        }
+      }
+    }
   },
   "models": [
     {
@@ -23,6 +173,7 @@
       "highlights": "80.16% QualityBench avg (all-time local record); v3.2.0 adds Hessian-calibrated 16 GB SuperQuant (+29.6% c=1, 219K ctx w/ i6-4r) & 32 GB m500 (+24.8% c=1, 261.7 tok/s c=8), 4 profiles",
       "recommended_for": "Highest overall benchmark quality on 16 GB (SuperQuant) or 32 GB GPUs (KTQ m500)",
       "default_variant": "auto",
+      "has_vision": true,
       "variants": {
         "16gb": {
           "label": "Calibrated SuperQuant + DFlash2 (16 GB)",
@@ -47,6 +198,60 @@
           "min_ram_gb": 32,
           "default_tp": 1,
           "available_on_hf": true,
+          "profile_overrides": {
+            "quality": {
+              "flags": {
+                "kv-cache-dtype": "i8"
+              },
+              "note": "Muse 1.5 has measurable i6-4r/i6r KV KLD (~0.013); quality upgrades 16 GB KV to i8."
+            },
+            "multi-agent": {
+              "flags": {
+                "kv-cache-dtype": "i6-4r"
+              },
+              "backend_flags": {
+                "nvidia": {
+                  "kv-cache-dtype": "i6r"
+                }
+              },
+              "tier_flags": {
+                "16gb": {
+                  "max-num-seqs": 2,
+                  "mm-max-patches": 2048,
+                  "vision-tower-placement": "ram"
+                },
+                "32gb": {
+                  "max-num-seqs": 6,
+                  "mm-max-patches": 4096,
+                  "vision-tower-placement": "ram"
+                },
+                "64gb": {
+                  "max-num-seqs": 12,
+                  "mm-max-patches": 4096,
+                  "vision-tower-placement": "vram"
+                },
+                "96gb": {
+                  "max-num-seqs": 16,
+                  "mm-max-patches": 4096,
+                  "vision-tower-placement": "vram"
+                }
+              }
+            },
+            "long-context": {
+              "flags": {
+                "kv-cache-dtype": "i6-4r"
+              },
+              "backend_flags": {
+                "nvidia": {
+                  "kv-cache-dtype": "i6r"
+                }
+              },
+              "kvstream": {
+                "enabled": true,
+                "min_host_ram_gib": 48
+              }
+            }
+          },
           "patches": []
         },
         "32gb": {
@@ -72,6 +277,55 @@
           "min_ram_gb": 16,
           "default_tp": 1,
           "available_on_hf": true,
+          "profile_overrides": {
+            "quality": {
+              "flags": {
+                "kv-cache-dtype": "bf16"
+              },
+              "note": "Muse 1.5 has measurable i6-4r/i6r KV KLD (~0.013); quality upgrades 32 GB+ KV to lossless bf16."
+            },
+            "multi-agent": {
+              "flags": {
+                "kv-cache-dtype": "i6-4r"
+              },
+              "backend_flags": {
+                "nvidia": {
+                  "kv-cache-dtype": "i6r"
+                }
+              },
+              "tier_flags": {
+                "32gb": {
+                  "max-num-seqs": 6,
+                  "mm-max-patches": 4096,
+                  "vision-tower-placement": "ram"
+                },
+                "64gb": {
+                  "max-num-seqs": 12,
+                  "mm-max-patches": 4096,
+                  "vision-tower-placement": "vram"
+                },
+                "96gb": {
+                  "max-num-seqs": 16,
+                  "mm-max-patches": 4096,
+                  "vision-tower-placement": "vram"
+                }
+              }
+            },
+            "long-context": {
+              "flags": {
+                "kv-cache-dtype": "i6-4r"
+              },
+              "backend_flags": {
+                "nvidia": {
+                  "kv-cache-dtype": "i6r"
+                }
+              },
+              "kvstream": {
+                "enabled": true,
+                "min_host_ram_gib": 48
+              }
+            }
+          },
           "patches": [
             {
               "filename": "muse-glimmer-1.5-30b-ktq-m500-tp1-v1_to_v2.omnipatch",
@@ -100,6 +354,49 @@
       "highlights": "77.79% QualityBench avg (96.67% AIME, 93.72% IFEval, 79.43% LCB6); v3.2.0 tlwu DFlash2 d=3 (-1.01 GiB, +29.2% KV cap, 231.9 tok/s c=1 / 674.7 tok/s c=8 TP=2; 48.8 tok/s 16 GB tiered), 4 profiles",
       "recommended_for": "Ultra-fast reasoning MoE on 2x 32 GB / 96 GB, or max intelligence on 16 GB + 64 GB RAM",
       "default_variant": "iq8r",
+      "has_vision": true,
+      "profile_overrides": {
+        "quality": {
+          "identical_kv_to_balanced": true,
+          "note": "NemoChonk native fp8 KV matches dsa.fp8_kv_cache=1 (18/18 RULER vs 17/18 bf16); quality keeps balanced fp8 KV."
+        },
+        "multi-agent": {
+          "flags": {
+            "kv-cache-dtype": "fp8"
+          },
+          "tier_flags": {
+            "16gb": {
+              "max-num-seqs": 2,
+              "mm-max-patches": 2048,
+              "vision-tower-placement": "ram"
+            },
+            "32gb": {
+              "max-num-seqs": 4,
+              "mm-max-patches": 4096,
+              "vision-tower-placement": "ram"
+            },
+            "64gb": {
+              "max-num-seqs": 12,
+              "mm-max-patches": 4096,
+              "vision-tower-placement": "vram"
+            },
+            "96gb": {
+              "max-num-seqs": 16,
+              "mm-max-patches": 4096,
+              "vision-tower-placement": "vram"
+            }
+          }
+        },
+        "long-context": {
+          "flags": {
+            "kv-cache-dtype": "fp8"
+          },
+          "kvstream": {
+            "enabled": true,
+            "min_host_ram_gib": 64
+          }
+        }
+      },
       "variants": {
         "iq8r": {
           "label": "IQ8R + tlwu DFlash2 d=3 (16 GB tiered / 2x 32 GB / 96 GB)",
@@ -140,6 +437,50 @@
       "highlights": "71.75% QualityBench avg (81.67% AIME, 92.24% IFEval, 64.00% LCB6), DFlash2 + Vision; v3.2.0 i6-4r/i4r KV (+90.9% 16 GB ctx, 130.1 tok/s c=1 / 311.7 tok/s c=8), 4 profiles",
       "recommended_for": "Fast dense 16 GB GPU model (EXL3 3.50 bpw) or W8A8 dense all-rounder on 32 GB",
       "default_variant": "auto",
+      "has_vision": true,
+      "profile_overrides": {
+        "quality": {
+          "identical_kv_to_balanced": true,
+          "note": "Qwen3.8-27B i6-4r KV has zero measurable quality loss (0.000042-0.000048 KLD, 6/6 NIAH); quality stays identical to balanced KV."
+        },
+        "multi-agent": {
+          "tier_flags": {
+            "16gb": {
+              "kv-cache-dtype": "i4r",
+              "max-num-seqs": 3,
+              "mm-max-patches": 2048,
+              "vision-tower-placement": "ram"
+            },
+            "32gb": {
+              "kv-cache-dtype": "i6-4r",
+              "max-num-seqs": 6,
+              "mm-max-patches": 4096,
+              "vision-tower-placement": "ram"
+            },
+            "64gb": {
+              "kv-cache-dtype": "i6-4r",
+              "max-num-seqs": 12,
+              "mm-max-patches": 4096,
+              "vision-tower-placement": "vram"
+            },
+            "96gb": {
+              "kv-cache-dtype": "i6-4r",
+              "max-num-seqs": 16,
+              "mm-max-patches": 4096,
+              "vision-tower-placement": "vram"
+            }
+          }
+        },
+        "long-context": {
+          "flags": {
+            "kv-cache-dtype": "i4r"
+          },
+          "kvstream": {
+            "enabled": true,
+            "min_host_ram_gib": 48
+          }
+        }
+      },
       "variants": {
         "16gb": {
           "label": "EXL3 3.50 bpw QAD + DFlash2 (16 GB)",
@@ -230,6 +571,50 @@
       "highlights": "68.80% Macro-5 / 75.60% Micro-5 v3.2.0 Sealed-Vault (0/1,324 truncations, native C++ omni_5 38,416-doc KB, i6-4r KV, 358.3 tok/s c=1 / 984.4 tok/s c=8 TP=2), 4 profiles",
       "recommended_for": "Fastest coding + native offline tools + vision MoE on 32 GB (or 16 GB tiered with fp8ple)",
       "default_variant": "auto",
+      "has_vision": true,
+      "profile_overrides": {
+        "quality": {
+          "identical_kv_to_balanced": true,
+          "note": "Qwen4 i6-4r KV has zero measurable quality loss (0.000280 KLD, 6/6 128K NIAH); quality keeps balanced KV instead of wasting VRAM."
+        },
+        "multi-agent": {
+          "tier_flags": {
+            "16gb": {
+              "kv-cache-dtype": "i4r",
+              "max-num-seqs": 4,
+              "mm-max-patches": 2048,
+              "vision-tower-placement": "ram"
+            },
+            "32gb": {
+              "kv-cache-dtype": "i6-4r",
+              "max-num-seqs": 8,
+              "mm-max-patches": 4096,
+              "vision-tower-placement": "ram"
+            },
+            "64gb": {
+              "kv-cache-dtype": "i6-4r",
+              "max-num-seqs": 16,
+              "mm-max-patches": 4096,
+              "vision-tower-placement": "vram"
+            },
+            "96gb": {
+              "kv-cache-dtype": "i6-4r",
+              "max-num-seqs": 16,
+              "mm-max-patches": 4096,
+              "vision-tower-placement": "vram"
+            }
+          }
+        },
+        "long-context": {
+          "flags": {
+            "kv-cache-dtype": "i4r"
+          },
+          "kvstream": {
+            "enabled": true,
+            "min_host_ram_gib": 48
+          }
+        }
+      },
       "variants": {
         "bf16ple": {
           "label": "SuperQuant RCO4.3 BF16-PLE (32 GB, lossless RAM/disk PLE)",
@@ -320,6 +705,41 @@
       "highlights": "76.49% QualityBench avg (95.00% AIME, 91.75% BFCL, 92.61% IFEval); v3.2.0 incoai DFlash2 hc_mean (+18.7% c=1, +54.8% c=4, +37.0% 64K prefill), Vision + auto i6r KV, 4 profiles",
       "recommended_for": "Massive vision + long-context MoE on 2x 32 GB / 96 GB workstations",
       "default_variant": "iqr-v4",
+      "has_vision": true,
+      "profile_overrides": {
+        "quality": {
+          "flags": {
+            "kv-cache-dtype": "bf16"
+          },
+          "note": "Qwen3.8-Flash-Next i6r has measurable KLD (~0.0129); quality upgrades KV to lossless bf16."
+        },
+        "multi-agent": {
+          "flags": {
+            "kv-cache-dtype": "i6r"
+          },
+          "tier_flags": {
+            "64gb": {
+              "max-num-seqs": 8,
+              "mm-max-patches": 4096,
+              "vision-tower-placement": "ram"
+            },
+            "96gb": {
+              "max-num-seqs": 12,
+              "mm-max-patches": 4096,
+              "vision-tower-placement": "vram"
+            }
+          }
+        },
+        "long-context": {
+          "flags": {
+            "kv-cache-dtype": "i6r"
+          },
+          "kvstream": {
+            "enabled": true,
+            "min_host_ram_gib": 128
+          }
+        }
+      },
       "variants": {
         "iqr-v4": {
           "label": "IQR-v4 + incoai DFlash2 hc_mean (2x 32 GB / 96 GB)",
@@ -360,6 +780,44 @@
       "highlights": "Dense 31B W4A8 + DFlash (d=15) + Vision + lossless bf16 KV; v3.2.0 locked 2-profile HATS (auto +5.00 pp SWE-60 to 70.0%, 96.67% Hard-IF, 0 vis_empty; auto_uncensored 90% lift)",
       "recommended_for": "Dense 31B Gemma 4 with lossless bf16 KV on 32 GB / 2x 32 GB / 96 GB",
       "default_variant": "w4a8",
+      "has_vision": true,
+      "profile_overrides": {
+        "quality": {
+          "identical_kv_to_balanced": true,
+          "note": "Gemma-4-31B-it already uses lossless bf16 KV in balanced mode."
+        },
+        "multi-agent": {
+          "flags": {
+            "kv-cache-dtype": "bf16"
+          },
+          "tier_flags": {
+            "32gb": {
+              "max-num-seqs": 4,
+              "mm-max-patches": 4096,
+              "vision-tower-placement": "ram"
+            },
+            "64gb": {
+              "max-num-seqs": 8,
+              "mm-max-patches": 4096,
+              "vision-tower-placement": "vram"
+            },
+            "96gb": {
+              "max-num-seqs": 12,
+              "mm-max-patches": 4096,
+              "vision-tower-placement": "vram"
+            }
+          }
+        },
+        "long-context": {
+          "flags": {
+            "kv-cache-dtype": "bf16"
+          },
+          "kvstream": {
+            "enabled": true,
+            "min_host_ram_gib": 64
+          }
+        }
+      },
       "variants": {
         "w4a8": {
           "label": "W4A8 + DFlash (32 GB / 2x 32 GB / 96 GB)",
