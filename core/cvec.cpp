@@ -2047,15 +2047,18 @@ int read_glp(const GgufFile& f, const std::string& path, const PackageJson& pj, 
     if (!f.get_i64("glp.spec_version", &version) || version != 3)
         return fail("glp.spec_version is " + std::to_string(version) + "; this reader implements "
                     "version 3, the one that defines hc_fold_pre_engram");
-    if (f.get_i64("glp.rank", &rank) && rank != 1)
-        return fail("glp.rank is " + std::to_string(rank) + "; only rank 1 is implemented");
+    if (f.find("glp.rank")) {
+        if (!f.get_i64("glp.rank", &rank) || rank != 1)
+            return fail("glp.rank must be integer 1; only rank 1 is implemented");
+    }
     for (const char* k : {"glp.dir_scales", "glp.layer_scales", "glp.clamp", "glp.clamp_tau",
                           "glp.layer_taus", "glp.stream_convention", "glp.layer_biases",
                           "glp.orientation_margin", "glp.probe_sha256"})
         if (f.find(k))
             return fail(std::string(k) + " is not implemented by this reader");
     double a = 1.0;
-    f.get_f64("glp.alpha_default", &a);
+    if (f.find("glp.alpha_default") && !f.get_f64("glp.alpha_default", &a))
+        return fail("glp.alpha_default is not a numeric value");
     *alpha = pj.has_scale ? pj.scale : (float) a;
     if (!std::isfinite(*alpha) || *alpha < 0.0f)
         return fail("its alpha is not a finite number >= 0");
@@ -2070,7 +2073,9 @@ int read_glp(const GgufFile& f, const std::string& path, const PackageJson& pj, 
     if (f.get_str("glp.base_model", &base) && model && *model) {
         const auto key = [](const std::string& s) {
             std::string k;
-            for (unsigned char ch : s.substr(s.rfind('/') + 1))
+            const size_t slash = s.rfind('/');
+            const std::string tail = (slash == std::string::npos) ? s : s.substr(slash + 1);
+            for (unsigned char ch : tail)
                 if (std::isalnum(ch)) k += (char) std::tolower(ch);
             return k;
         };
@@ -4182,13 +4187,19 @@ int check_upload_strength(const ControlVector& cv, const std::string& label, std
 
 int load_buffer(std::vector<uint8_t> bytes, const std::string& label, const PackageJson& pj,
                 const std::string& arch, int64_t n_embd, int64_t n_model_layers,
-                const CvecTune& tune, ControlVector* out, std::string* err, int64_t n_hc = 1) {
+                const CvecTune& tune, ControlVector* out, std::string* err, int64_t n_hc = 1,
+                const char* glp = nullptr, const char* model = nullptr) {
     if ((int64_t) bytes.size() > kCvecUploadMaxBytes) {
         if (err) *err = "control vector " + label + ": larger than " +
                         std::to_string(kCvecUploadMaxBytes >> 20) + " MiB";
         return RAD_E_INVAL;
     }
     if (hats_is_magic(bytes.data(), bytes.size())) {
+        if (glp && *glp) {
+            if (err) *err = "control vector " + label +
+                            ": this model applies GLP fold-site GGUF vectors only, not HATS bundles";
+            return RAD_E_INVAL;
+        }
         HatsFile hf;
         std::string herr;
         if (hf.open_owned(std::move(bytes), label, /*verify_sha256=*/true, /*check_finite=*/true,
@@ -4208,7 +4219,7 @@ int load_buffer(std::vector<uint8_t> bytes, const std::string& label, const Pack
     CvecSource src;
     if (!CvecSource::from_gguf(f, label, &src, err)) return RAD_E_INVAL;
     RAD_TRY(read_vector(src, label, pj, std::string(), true, arch, n_embd, n_model_layers, tune,
-                        out, err, n_hc));
+                        out, err, n_hc, glp, model));
     return check_upload_strength(*out, label, err);
 }
 
@@ -4227,13 +4238,18 @@ int control_vector_load_bytes(std::vector<uint8_t> bytes, const std::string& lab
 int control_vector_load_memory(const uint8_t* data, size_t size, const std::string& label,
                                const std::string& arch, int64_t n_embd, int64_t n_model_layers,
                                ControlVector* out, std::string* err, const CvecTune& tune,
-                               int64_t n_hc) {
+                               int64_t n_hc, const char* glp, const char* model) {
     if (!out || !data || size == 0) {
         if (err) *err = "control vector " + label + ": empty memory buffer";
         return RAD_E_INVAL;
     }
     *out = ControlVector{};
     if (hats_is_magic(data, size)) {
+        if (glp && *glp) {
+            if (err) *err = "control vector " + label +
+                            ": this model applies GLP fold-site GGUF vectors only, not HATS bundles";
+            return RAD_E_INVAL;
+        }
         HatsFile hf;
         std::string herr;
         if (hf.open_memory(data, size, label, /*verify_sha256=*/true, /*check_finite=*/true,
@@ -4246,7 +4262,7 @@ int control_vector_load_memory(const uint8_t* data, size_t size, const std::stri
     }
     std::vector<uint8_t> copy(data, data + size);
     return load_buffer(std::move(copy), label, PackageJson{}, arch, n_embd, n_model_layers, tune,
-                       out, err, n_hc);
+                       out, err, n_hc, glp, model);
 }
 
 bool control_vector_extract_auto_refusal(const ControlVector& cast_cv, ControlVector* out) {

@@ -418,6 +418,9 @@ struct WeightFootprint {
     /* The part of `tower` that is also `embedding`: a tower's model-level table read once a
      * request and only by embed_lookup (Gemma 4's patch-position tables). See tower_pin_bytes. */
     int64_t tower_lookup = 0;
+    /* Any sharded (non-replicated) part of `tower` that cannot be shared from rank 0. */
+    int64_t tower_sharded = 0;
+    int64_t tower_sharded_lookup = 0;
     /* A device kernel reads the n-gram table, so it can be on the card or read over the link from
      * pinned host memory; without one only the host gather reads it, from RAM or the container. */
     bool    ngram_device = false;
@@ -439,6 +442,10 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
  * comes up short by those tables. */
 inline int64_t tower_pin_bytes(const WeightFootprint& wf, TablePlacement embedding) {
     return embedding == TablePlacement::Ram ? wf.tower - wf.tower_lookup : wf.tower;
+}
+inline int64_t tower_sharded_pin_bytes(const WeightFootprint& wf, TablePlacement embedding) {
+    return embedding == TablePlacement::Ram ? wf.tower_sharded - wf.tower_sharded_lookup
+                                            : wf.tower_sharded;
 }
 
 /* Pinned staging the file tier takes out of --host-pool-mib before any unit is placed:

@@ -775,6 +775,12 @@ public:
     int   stage_layer_unit(int32_t unit, int64_t slab_slot, RadEvent after, RadEvent done);
     void  republish(int32_t unit);
 
+    /* Whether `unit` was actually backed by rank 0's shared host copy (not a private fallback
+     * pool slot). engine_load skips loading shared tower weights only when this returns true. */
+    bool unit_is_shared(int32_t unit) const {
+        return unit >= 0 && (size_t)unit < unit_.size() && unit_[(size_t)unit].shared_host != nullptr;
+    }
+
     /* A snapshot by value: the counters are atomics read while the rank thread writes them. */
     MoverStats stats() const { return stats_.snapshot(); }
     std::string report() const;

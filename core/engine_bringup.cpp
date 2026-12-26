@@ -334,15 +334,16 @@ static void report_pool_refusal(int rank, int device, const Pools& pools, const 
             tables += fmt(" and the encoder towers' %lld MiB (shared)", (long long)cfg.tower_host_mib);
             advice += ", keep the encoder towers on the card with --vision-tower-placement vram";
         }
-        const int64_t want = (int64_t)cfg.tp * (cfg.host_pool_mib + cfg.embedding_host_mib) * 1024 * 1024 +
-                             cfg.tower_host_mib * 1024 * 1024 + pinned + mapped;
+        /* Sum across every rank: host_pool_mib + embedding_host_mib per rank, tower_host_mib on
+         * rank 0, plus any sharded tower bytes per rank 1..tp-1. */
+        const int64_t all_pools_bytes = cfg.host_pool_total_mib_all_ranks() * 1024 * 1024;
+        const int64_t want = all_pools_bytes + pinned + mapped;
         const bool fits = avail >= 0 && want <= avail && (lifted || (cap > 0 && want <= cap));
         RAD_ERR("host: --host-pool-mib %lld%s is %d rank(s)' pools together, %s pinned; this "
                 "process had taken %s of pinned host memory before rank %d's pool. The amdgpu "
                 "driver caps what every process together pins at %s, and %s of RAM is available. %s",
                 (long long)(cfg.host_pool_mib * cfg.tp), tables.c_str(), cfg.tp,
-                humanb((int64_t)cfg.tp * (cfg.host_pool_mib + cfg.embedding_host_mib) * 1024 * 1024 +
-                       cfg.tower_host_mib * 1024 * 1024).c_str(),
+                humanb(all_pools_bytes).c_str(),
                 humanb(pinned + mapped).c_str(), rank,
                 lifted    ? "no limit (amdgpu.no_system_mem_limit)"
                 : cap > 0 ? fmt("%s (RAM less 1/64 and 1.5 GiB)", humanb(cap).c_str()).c_str()
@@ -662,6 +663,11 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     for (const WeightFootprint& wf : wfs) tower_bytes.push_back(tower_pin_bytes(wf, emb));
     int64_t tower_max = 0;
     for (int64_t b : tower_bytes) tower_max = std::max(tower_max, b);
+    /* Sharded (non-replicated) encoder-tower units cannot be shared from rank 0 and must be
+     * budgeted per rank on ranks 1..tp-1 as well. */
+    int64_t tower_sharded_max = 0;
+    for (const WeightFootprint& wf : wfs)
+        tower_sharded_max = std::max(tower_sharded_max, tower_sharded_pin_bytes(wf, emb));
 #ifdef RAD_OMNI_ONLY
     const bool tower_is_omni_auto =
         cfg_.given.count("--vision-tower-placement") &&
@@ -706,7 +712,9 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
             }
         } else {
             std::string why;
-            const int64_t pin = align_up(tower_max, (int64_t)MiB);
+            const int64_t pin = align_up(tower_max, (int64_t)MiB) +
+                                (int64_t)std::max(0, cfg_.tp - 1) *
+                                    align_up(tower_sharded_max, (int64_t)MiB);
             if (!lockable_room(pin, pools_still + (int64_t)cfg_.tp * cfg_.embedding_host_mib * MiB,
                                host_margin_bytes(), false, &why)) {
                 if (tower_is_omni_auto) {
@@ -730,13 +738,15 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     }
     cfg_.tower_resolved = tw;
     cfg_.tower_host_mib = tw == TablePlacement::Ram ? align_up(tower_max, MiB) / MiB : 0;
+    cfg_.tower_sharded_host_mib =
+        tw == TablePlacement::Ram ? align_up(tower_sharded_max, MiB) / MiB : 0;
 
     TablePlacement ng = cfg_.ngram_placement;
     std::string ng_why;
     /* The fastest tier with room: the card (every rank holds the whole table), then a RAM copy,
      * then the container. */
-    const int64_t still = (int64_t)cfg_.tp * (cfg_.host_pool_mib + cfg_.embedding_host_mib) * MiB +
-                          cfg_.tower_host_mib * MiB + cfg_.prefix_cache_mib * MiB + host_late;
+    const int64_t still = cfg_.host_pool_total_mib_all_ranks() * MiB +
+                          cfg_.prefix_cache_mib * MiB + host_late;
     int64_t need = align_up(ngram_bytes, (int64_t)2 << 20);
     const char* copy = ngram_device ? "a pinned copy the card reads" : "a locked copy";
     /* ram=DIR: the copy is a file other engines map too. One already complete costs this engine
@@ -2232,7 +2242,7 @@ int Engine::declare() {
             return true;
         });
         const int64_t host_reserved =
-            host_margin_bytes() + (int64_t)std::max(1, cfg_.tp) * cfg_.host_pool_total_mib() * kMiB;
+            host_margin_bytes() + cfg_.host_pool_total_mib_all_ranks() * kMiB;
         actx.host_mem_usable_bytes =
             have_host_room ? ((host_room > host_reserved) ? (host_room - host_reserved) : 0) : -1;
 
@@ -3447,7 +3457,7 @@ int Engine::declare() {
     ) {
         RadArchProbe pb{};
         (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
-        if (pb.control_vector_ok) {
+        if (pb.control_vector_ok && !pb.control_vector_glp) {
             cfg_.control_vector = "on";
             RAD_INFO("omni: auto-enabling embedded default HATS '%s' (v%u)",
                      omni_def_hats->name.c_str(), omni_def_hats->section_artifact_version);
@@ -3482,12 +3492,14 @@ int Engine::declare() {
             const std::string lbl = cfg_.model + "#hats:" + omni_def_hats->name;
             if (control_vector_load_memory(hbytes.data(), hbytes.size(), lbl, arch,
                                            meta_.n_embd, meta_.n_layers, &omni_cv, &why,
-                                           {}, model_hc_streams(meta_)) != RAD_OK) {
+                                           {}, model_hc_streams(meta_),
+                                           pb.control_vector_glp, meta_.name) != RAD_OK) {
                 RAD_ERR("omni: embedded HATS '%s': %s", omni_def_hats->name.c_str(), why.c_str());
                 return RAD_E_INVAL;
             }
             use_omni_cv = true;
-            if (cfg_.control_vector_slots == 0 && omni_ && omni_->hats_sections().size() > 1) {
+            if (!pb.control_vector_glp && cfg_.control_vector_slots == 0 && omni_ &&
+                omni_->hats_sections().size() > 1) {
                 (void)promote_omni_cvec_slots(omni_def_hats, omni_cv);
             }
         }

@@ -4298,7 +4298,7 @@ extern "C" int r4d_rad_dsa_index_store(const RadArgs* a, RadStream s) {
     const unsigned gx_u = (unsigned)gx;
     const unsigned blk_thr = (M <= 4) ? (unsigned)(M * 32) : 128u;
     const unsigned blk_w = blk_thr / 32u;
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && gx * (long)blk_w <= 384 && gx <= 128;
     const unsigned gx_launch = (chain || M <= 4) ? gx_u : r4d_cliff_rows(gx_u, 1u, blk_w);
 
     if (!fused) {
@@ -4687,7 +4687,7 @@ static int token_score_impl(const RadArgs* a, RadStream s, bool packed) {
         const int kiter  = (int)std::min<long>(kP4Iter, std::max(1L, (nt + want - 1) / want));
         const unsigned gx = (unsigned)((nt + kiter - 1) / kiter);
         const unsigned gy_u = (unsigned)gy;
-        const bool chain_p4 = r4d_geti_or(a, "chain", 0) != 0 && rows <= 64;
+        const bool chain_p4 = r4d_geti_or(a, "chain", 0) != 0 && (long)gx * gy * 4 <= 384 && (long)gx * gy <= 128;
         const unsigned gy_launch = chain_p4
             ? gy_u
             : r4d_cliff_rows(gy_u, gx, (uint32_t)(kP4Threads / 32));
@@ -4943,9 +4943,11 @@ __global__ __launch_bounds__(kSpThreads) void dsa_sel_choose_kernel(
     for (int c = 0; c < nch; ++c) s += ws[(long)m * stride + kSpState + (long)c * 256 + t];
     tot[t] = s;
     /* Read this pass's state before sel_bin_suffix's barriers: the winning thread below rewrites
-     * st[2] / st[3], and a wave reading them after that write would act on the next pass's state. */
+     * st[2] / st[3], and a wave reading them after that write would act on the next pass's state.
+     * Use __syncthreads() (not LDS-only lds_barrier) so compiler addrspace(1) scheduling and
+     * hardware global loadcnt complete before any wave enters sel_bin_suffix and overwrites st[]. */
     const uint32_t want = st[3], fixed = st[2];
-    lds_barrier();
+    __syncthreads();
     sel_bin_suffix(tot, suf, wsum);
     if (sh == 24 && suf[0] <= want) {   /* every nonzero key is taken */
         if (t == 0) { st[2] = 0u; st[6] = 1u; }
@@ -5338,7 +5340,7 @@ static int token_select_impl(const RadArgs* a, RadStream s, bool batched) {
             (int)M, (int)bt->shape[1], (int)bs, (int)topk, (int)win, (int)bt->shape[0],
             (int)s_cols
         };
-        const bool chain = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
+        const bool chain = r4d_geti_or(a, "chain", 0) != 0 && M * (kSelThreads / 32) <= 384 && M <= 128;
         if (chain)
             return R4D_EMIT(s, dsa_token_select_batched_kernel<r4dchain>, dim3((unsigned)M),
                             dim3(kSelThreads), 0, sargs);

@@ -490,16 +490,27 @@ int meta_from_params_json(const std::string& dir, MetaOwn* out) {
             const std::string& k = out->keys[i];
             if (!k.starts_with(kPfx)) continue;
             const char* sfx = k.c_str() + kPfx.size();
+            if (!*sfx || *sfx < '0' || *sfx > '9') {
+                RAD_ERR("%s: invalid per-layer expert width key '%s'", path.c_str(), k.c_str());
+                return RAD_E_FORMAT;
+            }
+            errno = 0;
             char* ke = nullptr;
             const long long lay = std::strtoll(sfx, &ke, 10);
-            if (!*sfx || !ke || *ke || lay < 0) {
+            if (errno == ERANGE || !ke || *ke || lay < 0) {
                 RAD_ERR("%s: invalid per-layer expert width key '%s'", path.c_str(), k.c_str());
                 return RAD_E_FORMAT;
             }
             const char* vs = out->vals[i].c_str();
+            if (!*vs || *vs < '0' || *vs > '9') {
+                RAD_ERR("%s: '%s' is '%s'; expected a positive integer", path.c_str(), k.c_str(),
+                        vs);
+                return RAD_E_FORMAT;
+            }
+            errno = 0;
             char* ve = nullptr;
             const long long w = std::strtoll(vs, &ve, 10);
-            if (!*vs || !ve || *ve || w <= 0) {
+            if (errno == ERANGE || !ve || *ve || w <= 0) {
                 RAD_ERR("%s: '%s' is '%s'; expected a positive integer", path.c_str(), k.c_str(),
                         vs);
                 return RAD_E_FORMAT;

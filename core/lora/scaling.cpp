@@ -40,10 +40,12 @@ int read_adapter_scaling(const Json& cfg, const std::string& where, AdapterScali
             if (p.key.size() > 256)
                 return fail(err, RAD_E_FORMAT, where + ": " + which + " key exceeds 256 bytes");
             /* Reject catastrophic backtracking constructs (backreferences, lookarounds, unbalanced
-             * parens/brackets, nested quantifiers, or quantified alternations) before handing
-             * untrusted adapter_config.json patterns to std::regex. */
+             * parens/brackets, nested quantifiers, excessive unbounded quantifiers, large/malformed
+             * {m,n} repeats, or quantified alternations) before handing untrusted
+             * adapter_config.json patterns to std::regex. */
             bool unsafe_re = false;
             int paren_quant = 0;
+            int unbounded_quant = 0;
             bool in_class = false;
             struct Grp { bool has_quant = false; bool has_alt = false; };
             std::vector<Grp> grps;
@@ -86,6 +88,42 @@ int read_adapter_scaling(const Json& cfg, const std::string& where, AdapterScali
                 } else if (ch == '*' || ch == '+' || ch == '?' || ch == '{') {
                     ++paren_quant;
                     if (paren_quant > 16) unsafe_re = true;
+                    if (ch == '*' || ch == '+') {
+                        if (++unbounded_quant > 4) unsafe_re = true;
+                    } else if (ch == '{') {
+                        const size_t close = p.key.find('}', k + 1);
+                        if (close == std::string::npos) {
+                            unsafe_re = true;
+                        } else {
+                            /* Parse {m} or {m,n} or {m,}; cap repeat counts <= 64 and count open-ended {m,}. */
+                            const std::string body = p.key.substr(k + 1, close - k - 1);
+                            const size_t comma = body.find(',');
+                            auto parse_u = [](const std::string& s, int* out_v) {
+                                if (s.empty() || s.size() > 3) return false;
+                                int v = 0;
+                                for (char c : s) {
+                                    if (c < '0' || c > '9') return false;
+                                    v = v * 10 + (c - '0');
+                                }
+                                *out_v = v;
+                                return v <= 64;
+                            };
+                            int lo = 0, hi = 0;
+                            if (comma == std::string::npos) {
+                                if (!parse_u(body, &lo)) unsafe_re = true;
+                            } else {
+                                const std::string a = body.substr(0, comma);
+                                const std::string b = body.substr(comma + 1);
+                                if (!parse_u(a, &lo)) unsafe_re = true;
+                                if (b.empty()) {
+                                    if (++unbounded_quant > 4) unsafe_re = true;
+                                } else if (!parse_u(b, &hi) || hi < lo) {
+                                    unsafe_re = true;
+                                }
+                            }
+                            k = close;
+                        }
+                    }
                     if (!grps.empty()) grps.back().has_quant = true;
                 }
             }

@@ -365,21 +365,9 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
      * there, as in an even world. A world where a rank frees pool room (an attention-zero rank with
      * every expert resident) still sizes its rings per rank. */
     bool stage_from_experts = false;
-    /* When >2/3 of routed experts live in host RAM even with idle-KV lending on a single-pass
-     * prefill (max_tok <= 2048), SDMA staging is link-bound below zero-copy shader read bandwidth
-     * and steals ring VRAM from resident experts. Skipping the ring keeps its VRAM in b.experts
-     * while leaving decode arena lending active. Multi-pass prefills (max_tok > 2048) still stage
-     * each layer once across MoE passes. */
-    const int64_t max_on_card = std::min(
-        b.expert_ceiling, b.experts + (b.lends ? std::max<int64_t>(0, b.kv - kv_one) : 0));
-    const int64_t min_off_card = b.expert_ceiling - max_on_card;
-    const bool heavy_spill =
-        b.expert_ceiling > 0 && min_off_card * 3 > b.expert_ceiling * 2 && cfg.max_tok <= 2048;
-    const bool off_card = layer_max > 0 && b.expert_ceiling > b.experts && !heavy_spill;
-    if (log && layer_max > 0 && b.expert_ceiling > b.experts && heavy_spill)
-        RAD_INFO("prefill ring: skipped (%s of %s experts off-card on single-pass prefill; "
-                 "zero-copy streaming keeps the ring VRAM in resident experts)",
-                 humanb(min_off_card).c_str(), humanb(b.expert_ceiling).c_str());
+    /* Wave 2C holds the unverified heavy_spill prefill-ring-skip default change until verified on
+     * Omni hardware; size the staging ring whenever routed experts spill off-card. */
+    const bool off_card = layer_max > 0 && b.expert_ceiling > b.experts;
     const int64_t one =
         off_card ? stage_buffer(b.expert_ceiling - b.experts, b.expert_ceiling, layer_max) : 0;
     /* Engine::plan's own arithmetic for the per-rank rings, at the common split: true when some

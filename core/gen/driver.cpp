@@ -448,7 +448,7 @@ int Driver::admit_locked() {
         const bool fixed = !fixed_.empty() || decl_.n_sigmas > 0;
         const int32_t steps = r.steps ? r.steps : (int32_t)decl_.default_steps;
         const int32_t all = r.strength < 1.0 && !fixed && !r.outfill.w
-                                ? std::max(steps, (int32_t)((double)steps / r.strength))
+                                ? std::max(steps, (int32_t)std::min<double>(10000.0, (double)steps / r.strength))
                                 : r.steps;
         if (discrete()) {
             j.sigmas = schedule_discrete(decl_, table_, r.scheduler, all);

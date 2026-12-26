@@ -1332,15 +1332,20 @@ bool match_slot_adapters(const std::vector<std::pair<std::string, uint64_t>>& sl
                          const std::vector<std::pair<std::string, uint64_t>>& req_adapters,
                          const std::vector<double>& req_weights,
                          std::vector<double>* out_weights, bool* exact) {
-    if (req_adapters.empty() || req_adapters.size() > slot_adapters.size() ||
-        req_adapters.size() != req_weights.size())
+    if (req_adapters.empty() || req_adapters.size() != req_weights.size())
         return false;
     std::vector<double> mapped(slot_adapters.size(), 0.0);
+    std::vector<uint8_t> seen(slot_adapters.size(), 0);
+    size_t unique_matched = 0;
     for (size_t i = 0; i < req_adapters.size(); ++i) {
         bool found = false;
         for (size_t j = 0; j < slot_adapters.size(); ++j) {
             if (slot_adapters[j] == req_adapters[i]) {
-                mapped[j] = req_weights[i];
+                mapped[j] += req_weights[i];
+                if (!seen[j]) {
+                    seen[j] = 1;
+                    ++unique_matched;
+                }
                 found = true;
                 break;
             }
@@ -1348,7 +1353,7 @@ bool match_slot_adapters(const std::vector<std::pair<std::string, uint64_t>>& sl
         if (!found) return false;
     }
     if (out_weights) *out_weights = std::move(mapped);
-    if (exact) *exact = (slot_adapters.size() == req_adapters.size());
+    if (exact) *exact = (unique_matched == slot_adapters.size());
     return true;
 }
 

@@ -163,8 +163,18 @@ static std::string file_sha256(const std::string& path) {
         }
         h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += k;
     };
-    FILE* fp = std::fopen(path.c_str(), "rb");
-    if (!fp) return {};
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return {};
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        return {};
+    }
+    FILE* fp = ::fdopen(fd, "rb");
+    if (!fp) {
+        ::close(fd);
+        return {};
+    }
     std::vector<uint8_t> buf(1u << 20);
     uint64_t total = 0;
     size_t n = 0;

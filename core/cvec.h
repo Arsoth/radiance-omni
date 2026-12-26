@@ -1564,7 +1564,8 @@ int control_vector_load_bytes(std::vector<uint8_t> bytes, const std::string& lab
 int control_vector_load_memory(const uint8_t* data, size_t size, const std::string& label,
                                const std::string& arch, int64_t n_embd, int64_t n_model_layers,
                                ControlVector* out, std::string* err, const CvecTune& tune = {},
-                               int64_t n_hc = 1);
+                               int64_t n_hc = 1, const char* glp = nullptr,
+                               const char* model = nullptr);
 
 /* Extract a standalone mode=Project ControlVector from a CAST bundle's embedded auto_refusal
  * so CvecSlots can seed it into slot kCvecAutoRefusalSlot alongside manual slots. */

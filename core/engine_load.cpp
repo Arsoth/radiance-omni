@@ -1784,8 +1784,9 @@ int Engine::load_weights() {
 
         std::vector<uint8_t> shared_tower_w(r->program.weights.size(), 0);
         if (r->index > 0) {
-            for (const MoveUnit& mu : r->plan.units) {
-                if (!mu.shared_tower) continue;
+            for (size_t ui = 0; ui < r->plan.units.size(); ++ui) {
+                const MoveUnit& mu = r->plan.units[ui];
+                if (!mu.shared_tower || !r->mover.unit_is_shared((int32_t)ui)) continue;
                 for (rad_weight wi : mu.weights)
                     if (wi > 0 && (size_t)wi < shared_tower_w.size()) shared_tower_w[(size_t)wi] = 1;
             }

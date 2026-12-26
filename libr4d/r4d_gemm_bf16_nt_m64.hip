@@ -537,7 +537,7 @@ static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, in
   // decode shapes (M <= 64) fit one launch; do not silently change their synchronization law.
   if (chain && chunk < M)
     throw std::runtime_error("r4d gemm_bf16_nt_m64: chained rows need one launch");
-  const int ntiles = (N + 15) / 16;
+  const int64_t ntiles = ((int64_t)N + 15) / 16;
   dim3 block(WV * SK * WAVE32);
   size_t smem = (SK > 1) ? (size_t)WV * SK * 256 * sizeof(float) : 0;
   auto Wp = (const unsigned short*)w;
@@ -554,12 +554,15 @@ static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, in
           grid, block, smem, st, Ap, Wp, Cb, mm, K, N, WV, SK, (int)lda, (int)ldc, gx);            \
   } while (0)
   for (int64_t m0 = 0; m0 < M; m0 += chunk) {
-    const int mm = (int)std::min<int64_t>(chunk, M - m0), mtiles = (mm + 15) / 16;
+    const int mm = (int)std::min<int64_t>(chunk, M - m0);
+    const int64_t mtiles = ((int64_t)mm + 15) / 16;
     auto Ap = (const unsigned short*)a + m0 * lda;
     auto Cb = (__hip_bfloat16*)c + m0 * ldc;
     auto Cf = (float*)c + m0 * ldc;
     if (!chain && !f32_c && MB == 1 && WV == 1 && ntiles >= 2 && ntiles <= 4 && mm >= 64 &&
         (((uintptr_t)Ap & 15u) == 0u) && (((uintptr_t)Wp & 15u) == 0u) && ((lda & 7) == 0)) {
+      if (mtiles <= 0 || mtiles > 0x7fffffffLL)
+        throw std::runtime_error("r4d gemm_bf16_nt_m64: 1D grid exceeds launch limit");
       const dim3 ngrid2 = m64_cliff_grid((uint32_t)mtiles, 1u, (uint32_t)SK, false);
       const dim3 ngrid(ngrid2.x);
       const RadStream rst = (RadStream)(uintptr_t)stream;
@@ -578,11 +581,17 @@ static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, in
       if (e != hipSuccess) throw std::runtime_error(hipGetErrorString(e));
       continue;
     }
-    const dim3 g2d = m64_cliff_grid((uint32_t)((ntiles + WV - 1) / WV),
-                                    (uint32_t)((mtiles + MB - 1) / MB),
-                                    (uint32_t)(WV * SK), chain);
-    const dim3 grid(g2d.x * g2d.y);
-    const int gx = (int)g2d.x;
+    const uint64_t gx0 = (uint64_t)((ntiles + WV - 1) / WV);
+    const uint64_t gy0 = (uint64_t)((mtiles + MB - 1) / MB);
+    if (gx0 == 0 || gy0 == 0 || gx0 > 0x7fffffffULL || gy0 > 0x7fffffffULL ||
+        gx0 * gy0 > 0x7fffffffULL)
+      throw std::runtime_error("r4d gemm_bf16_nt_m64: 1D grid exceeds launch limit");
+    const dim3 g2d = m64_cliff_grid((uint32_t)gx0, (uint32_t)gy0, (uint32_t)(WV * SK), chain);
+    const uint64_t gx64 = (uint64_t)g2d.x, gy64 = (uint64_t)g2d.y;
+    if (gx64 == 0 || gy64 == 0 || gx64 > 0x7fffffffULL || gx64 * gy64 > 0x7fffffffULL)
+      throw std::runtime_error("r4d gemm_bf16_nt_m64: 1D grid exceeds launch limit");
+    const dim3 grid((unsigned)(gx64 * gy64));
+    const int gx = (int)gx64;
     switch (MB) {
     case 1:
       LAUNCH(1);
@@ -626,11 +635,14 @@ extern "C" int r4d_logits_gemm_bf16_wmma(long a, long w, long c, int M, int K, i
   if ((long)N * K > 0xFFFFFFFFL) return -3;      // the weight offset is 32-bit unsigned
   if ((a_ld && a_ld != K) || (c_ld && c_ld != N)) return -3;   // dense rows only
   const int WV = 8, SK = 1, MT = (M + 15) / 16;
-  const int ntiles = (N + 15) / 16;
-  const dim3 g2d = m64_cliff_grid((uint32_t)((ntiles + WV - 1) / WV), 1u, (uint32_t)(WV * SK),
-                                  false);
-  const dim3 grid(g2d.x * g2d.y);
-  const int gx = (int)g2d.x;
+  const int64_t ntiles = ((int64_t)N + 15) / 16;
+  const uint64_t gx0 = (uint64_t)((ntiles + WV - 1) / WV);
+  if (gx0 == 0 || gx0 > 0x7fffffffULL) return -2;
+  const dim3 g2d = m64_cliff_grid((uint32_t)gx0, 1u, (uint32_t)(WV * SK), false);
+  const uint64_t gx64 = (uint64_t)g2d.x, gy64 = (uint64_t)g2d.y;
+  if (gx64 == 0 || gy64 == 0 || gx64 > 0x7fffffffULL || gx64 * gy64 > 0x7fffffffULL) return -2;
+  const dim3 grid((unsigned)(gx64 * gy64));
+  const int gx = (int)gx64;
   dim3 block(WV * SK * WAVE32);
   const size_t smem = 0;
   auto Ap = (const unsigned short*)a;
@@ -746,18 +758,25 @@ static void gemm_bf16_bias_m64_launch(long a, long w, long c, int M, int K, int 
   if (!chunk) throw std::runtime_error("r4d gemm_bf16_nt_bias_m64: invalid dimensions");
   if (chain && chunk < M)
     throw std::runtime_error("r4d gemm_bf16_nt_bias_m64: chained rows need one launch");
-  const int ntiles = (N + 15) / 16;
+  const int64_t ntiles = ((int64_t)N + 15) / 16;
   dim3 block(WV * SK * WAVE32);
   const size_t smem = (SK > 1) ? (size_t)WV * SK * 256 * sizeof(float) : 0;
   auto Wp = (const unsigned short*)w;
   hipStream_t st = (hipStream_t)stream;
   for (int64_t m0 = 0; m0 < M; m0 += chunk) {
-    const int mm = (int)std::min<int64_t>(chunk, M - m0), mtiles = (mm + 15) / 16;
-    const dim3 g2d = m64_cliff_grid((uint32_t)((ntiles + WV - 1) / WV),
-                                    (uint32_t)((mtiles + MB - 1) / MB),
-                                    (uint32_t)(WV * SK), chain);
-    const dim3 grid(g2d.x * g2d.y);
-    const int gx = (int)g2d.x;
+    const int mm = (int)std::min<int64_t>(chunk, M - m0);
+    const int64_t mtiles = ((int64_t)mm + 15) / 16;
+    const uint64_t gx0 = (uint64_t)((ntiles + WV - 1) / WV);
+    const uint64_t gy0 = (uint64_t)((mtiles + MB - 1) / MB);
+    if (gx0 == 0 || gy0 == 0 || gx0 > 0x7fffffffULL || gy0 > 0x7fffffffULL ||
+        gx0 * gy0 > 0x7fffffffULL)
+      throw std::runtime_error("r4d gemm_bf16_nt_bias_m64: 1D grid exceeds launch limit");
+    const dim3 g2d = m64_cliff_grid((uint32_t)gx0, (uint32_t)gy0, (uint32_t)(WV * SK), chain);
+    const uint64_t gx64 = (uint64_t)g2d.x, gy64 = (uint64_t)g2d.y;
+    if (gx64 == 0 || gy64 == 0 || gx64 > 0x7fffffffULL || gx64 * gy64 > 0x7fffffffULL)
+      throw std::runtime_error("r4d gemm_bf16_nt_bias_m64: 1D grid exceeds launch limit");
+    const dim3 grid((unsigned)(gx64 * gy64));
+    const int gx = (int)gx64;
     auto Ap = (const unsigned short*)a + m0 * lda;
     auto Cp = (__hip_bfloat16*)c + m0 * ldc;
     M64Bias e = epi;

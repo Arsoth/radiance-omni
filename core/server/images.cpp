@@ -907,40 +907,54 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
                                   req.peer);
         items.push_back(std::move(it));
     }
-    /* Repainting: the first picture at the output size, and per latent token the mean of its
-     * ls x ls pixels' repaint weights (repaint_weights). Those are repainted, the rest kept. */
+    /* Repainting: the generator receives inp_src / inp_mask at the generation canvas size (gw x gh,
+     * which equals r.w x r.h unless min_gen_area upscales the canvas), while paste-back src_px /
+     * paint_px stay at the output size (r.w x r.h, or full picture size when mask_crop is set). */
     std::vector<uint8_t> paint_px, src_px;
     if (r.has_mask) {
-        mm::FrameRGBA src, msk;
-        mm::resize_lanczos_rgba(r.images[0], r.w, r.h, &src);
-        mm::resize_lanczos_rgba(r.mask, r.w, r.h, &msk);
+        const bool same_canvas = (gw == r.w && gh == r.h);
+        mm::FrameRGBA src_g, msk_g;
+        mm::resize_lanczos_rgba(r.images[0], gw, gh, &src_g);
+        mm::resize_lanczos_rgba(r.mask, gw, gh, &msk_g);
         g->inpaint = true;
-        g->inp_src = to_pixels(src, pch);
-        const int32_t lw = r.w / (int32_t)ls, lh = r.h / (int32_t)ls;
+        g->inp_src = to_pixels(src_g, pch);
+        const int32_t lw = gw / (int32_t)ls, lh = gh / (int32_t)ls;
         g->inp_mask.assign((size_t)lw * lh, 0.0f);
-        const int64_t scaled_feather = r.mask.w > 0
-            ? std::clamp<int64_t>((int64_t)std::llround((double)r.mask_feather * r.w / r.mask.w),
-                                  0, std::max(r.w, r.h))
+        const int64_t scaled_feather_g = r.mask.w > 0
+            ? std::clamp<int64_t>((int64_t)std::llround((double)r.mask_feather * gw / r.mask.w),
+                                  0, std::max(gw, gh))
             : 0;
-        paint_px = repaint_weights(msk, (int32_t)scaled_feather);
-        for (int32_t y = 0; y < r.h; ++y)
-            for (int32_t x = 0; x < r.w; ++x)
+        std::vector<uint8_t> paint_g = repaint_weights(msk_g, (int32_t)scaled_feather_g);
+        for (int32_t y = 0; y < gh; ++y)
+            for (int32_t x = 0; x < gw; ++x)
                 g->inp_mask[(size_t)(y / ls) * lw + x / ls] +=
-                    paint_px[(size_t)y * r.w + x] / 255.0f;
+                    paint_g[(size_t)y * gw + x] / 255.0f;
         for (float& m : g->inp_mask) m /= (float)(ls * ls);
-        src_px = std::move(src.rgba);
         /* Cropped, the paste-back is into the whole picture, at its own size. */
         if (r.mask_crop) {
             paint_px = repaint_weights(r.full_mask, (int32_t)r.mask_feather);
             src_px = r.full.rgba;
+        } else if (same_canvas) {
+            paint_px = std::move(paint_g);
+            src_px = std::move(src_g.rgba);
+        } else {
+            mm::FrameRGBA src_out, msk_out;
+            mm::resize_lanczos_rgba(r.images[0], r.w, r.h, &src_out);
+            mm::resize_lanczos_rgba(r.mask, r.w, r.h, &msk_out);
+            const int64_t scaled_feather_o = r.mask.w > 0
+                ? std::clamp<int64_t>((int64_t)std::llround((double)r.mask_feather * r.w / r.mask.w),
+                                      0, std::max(r.w, r.h))
+                : 0;
+            paint_px = repaint_weights(msk_out, (int32_t)scaled_feather_o);
+            src_px = std::move(src_out.rgba);
         }
     } else if (r.strength < 1.0) {
         /* No mask: the whole picture is the start, nothing pasted back. */
         mm::FrameRGBA src;
-        mm::resize_lanczos_rgba(r.images[0], r.w, r.h, &src);
+        mm::resize_lanczos_rgba(r.images[0], gw, gh, &src);
         g->inpaint = true;
         g->inp_src = to_pixels(src, pch);
-        g->inp_mask.assign((size_t)(r.w / ls) * (r.h / ls), 1.0f);
+        g->inp_mask.assign((size_t)(gw / ls) * (gh / ls), 1.0f);
     }
 
     /* `cut`: the tokens the model's max_text_tokens drops from the end of the prompt. */

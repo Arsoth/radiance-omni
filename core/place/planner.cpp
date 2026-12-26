@@ -215,6 +215,7 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
      * (layer, expert). */
     struct U { int32_t layer = -1, expert = -1; int64_t bytes = 0; bool mapped = false;
                bool emb = false, ngram = false, host = true, direct = true, file_ok = true;
+               bool sharded = false;
                int access = -1; };
     std::map<std::pair<int32_t, int32_t>, size_t> by_group;
     std::vector<U> units;
@@ -243,6 +244,7 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
         U& mu = units[u];
         const int64_t a = wi.align > 0 ? wi.align : RAD_ALIGN_UNIT;
         mu.bytes = align_up(mu.bytes, a) + weight_bytes(wi);
+        if (wi.decl.shard != RAD_SHARD_NONE) mu.sharded = true;
         /* pin_mapped: the whole unit is mapped, not the one weight. */
         if (w < device_ok.size() && !device_ok[w]) mu.mapped = true;
         if (!weight_file_direct(wi, prog.ctx.world_size)) mu.direct = false;
@@ -280,6 +282,10 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
         if (mu.access == RAD_ACCESS_PER_REQUEST && !mu.mapped && mu.expert < 0) {
             out->tower += b;
             if (mu.emb) out->tower_lookup += b;
+            if (mu.sharded) {
+                out->tower_sharded += b;
+                if (mu.emb) out->tower_sharded_lookup += b;
+            }
         }
         /* pin_mapped: an n-gram table a device kernel reads stays off the card unless it was
          * placed in VRAM. */

@@ -1012,7 +1012,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     g = geom; c = src.cfg; w = wire; layer = l;
     ar_out = ar_out_;
     if (!w.h.cq() && !w.h.cs() && ar_out && ar_out_take == kArOutNorm) ar_out_take = kArOutExact;
-    if (c.router_score && *c.router_score) c.router_fuse = 0;
+    if (c.router_score && *c.router_score && std::strcmp(c.router_score, "sigmoid_logit") != 0)
+        c.router_fuse = 0;
     const double sh_limit = c.shared_swiglu_limit < 0 ? c.swiglu_limit : c.shared_swiglu_limit;
     /* 0 means not expert-parallel: this rank owns every expert. */
     if (c.n_expert_all <= 0) c.n_expert_all = c.n_expert;
@@ -2112,14 +2113,19 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     Geom gx = g;
     gx.w_bf16 = false;
     gq_exp.relu2_round = c.relu2_round != 0;
-    if (c.n_expert < c.n_expert_all) {
+    if (c.n_expert < c.n_expert_all && !c.calib && !c.calib_exp_hook.fn) {
         gq_exp.active_rows_buf = w.eoff;
         gq_exp.active_rows_off = c.n_expert;
     }
     RAD_ARCH_TRY(gq_exp.declare(b, gx, w.egu, down_eff, c.n_ff_exp, gact, c.rows * c.top_k,
                                 c.calib && calib_bf16(), rot && (!a8 || down_codebook_fp8),
                                 act_limit, c.swiglu_step != 0, c.swiglu_alpha));
-    if (gq_skips_tail && cohorts[0].s[0].f == 8 && !gq_exp.clamped_fp8) return RAD_E_STATE;
+    auto all_classes_fmt = [&](const Cohort& co, int fmt) {
+        for (int k = 0; k < ncls; ++k)
+            if (co.s[k].f != fmt) return false;
+        return true;
+    };
+    if (gq_skips_tail && all_classes_fmt(cohorts[0], 8) && !gq_exp.clamped_fp8) return RAD_E_STATE;
     /* Fused routed gate_up + SiLU + FWHT-128 + int8 quantisation (moe_gemm_q_gated) when a single
      * two-class i8a8h cohort has no bias, no clamps, no protected experts, and 128-aligned width.
      * Eliminates the intermediate bf16 plane write/read and the gated_had_quant_i8g launch; unfused
@@ -2127,13 +2133,14 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * The kernel reads plain rotated int8 only (fmt 10: codes + a bf16 scale a group): the IQR
      * trellis form (fmt 11) also says "i8a8h" but no layout hook of the fused op reads it, and
      * rad_op_declared() only knows that a library registers the op, so the encoding is tested here. */
-    if (cohorts.size() == 1 && cohorts[0].len >= 2 && cohorts[0].s[0].f == 10 && ncls == 2 &&
-        !c.cyclic6 && prot.empty() && gu == 2 &&
+    if (cohorts.size() == 1 && cohorts[0].len >= 2 && all_classes_fmt(cohorts[0], 10) &&
+        ncls == 2 && !act_bf16() && !c.cyclic6 && prot.empty() && gu == 2 &&
+        down_eff.cq() && down_eff.cs() && !gq_exp.silu_only &&
         !src.experts_gate_up_bias && !down_codebook_fp8 && a8 && rot && dn_g == RAD_SCALE_GROUP &&
         (wq[0] % RAD_SCALE_GROUP) == 0 && (wq[1] % RAD_SCALE_GROUP) == 0 &&
         !std::strcmp(gact, "silu") && c.swiglu_limit == 0.0 && c.swiglu_step == 0 &&
         c.swiglu_alpha == 0.0 && c.situ_gate_cap == 0.0 && c.situ_up_cap == 0.0 &&
-        !c.calib && rad_op_declared(b, "moe_gemm_q_gated")) {
+        !c.calib && !c.calib_exp_hook.fn && rad_op_declared(b, "moe_gemm_q_gated")) {
         const Cohort& co = cohorts[0];
         const char* const dtype = edtype_of(co, 0);
         if (co.s[0].f == 10 && dtype && !std::strcmp(dtype, "i8a8h")) {
@@ -2153,9 +2160,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * when a single two-class MXFP4 cohort is ungated with no bias, no protected experts, and
      * 32-aligned width. Eliminates the intermediate bf16 plane and relu2_clamped_quant_fp8 launch
      * across both decode and prefill; unfused op_gu + gq_exp stay declared for fallback. */
-    if (!cohorts.empty() && ncls == 2 &&
+    if (!cohorts.empty() && ncls == 2 && !act_bf16() &&
         !c.cyclic6 && prot.empty() && gu == 1 && !src.experts_gate_up_bias && !a8 && !rot &&
-        down_eff.q && down_eff.s && !down_eff.q8_fed && down_eff.group == 32 && down_eff.ue8m0 &&
+        down_eff.cq() && down_eff.cs() && !down_eff.q8_fed && down_eff.group == 32 && down_eff.ue8m0 &&
         !gq_exp.silu_only && (wq[0] % 32) == 0 && (wq[1] % 32) == 0 &&
         (g.n_embd % RAD_SCALE_GROUP) == 0 && !std::strcmp(gact, "relu2") && act_limit > 0.0 &&
         c.swiglu_limit == 0.0 && c.swiglu_step == 0 && c.swiglu_alpha == 0.0 &&
@@ -2163,7 +2170,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         rad_op_declared(b, "moe_gemm_q_relu2_fp8")) {
         bool all_r2 = true;
         for (Cohort& co : cohorts) {
-            if (co.len < 2 || co.s[0].f != 8) { all_r2 = false; break; }
+            if (co.len < 2 || !all_classes_fmt(co, 8)) { all_r2 = false; break; }
             const char* const dtype = edtype_of(co, 0);
             if (!dtype || std::strcmp(dtype, "mxfp4a8") != 0) { all_r2 = false; break; }
             const int64_t w0 = co.w_local > 0 ? co.w_local : wq[0];
@@ -2339,8 +2346,9 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         }
         /* Both K must be multiples of 128 (as `expert_rot` also requires). gram_accum needs only a
          * multiple of four, but 128 keeps each 64-wide output tile inside one scale group. */
-        if (!act_bf16() && ((g.n_embd % RAD_SCALE_GROUP) || (c.n_ff_exp % RAD_SCALE_GROUP)))
+        if (!calib_bf16() && ((g.n_embd % RAD_SCALE_GROUP) || (c.n_ff_exp % RAD_SCALE_GROUP)))
             return RAD_E_SHAPE;
+        if (calib_bf16() && (!w.h.x || !w.eff.x)) return RAD_E_INVAL;
         gram_gu_stem = nm.f("blk.%d.ffn_gate_up_exps", l);
         gram_dn_stem = nm.f("blk.%d.ffn_down_exps", l);
         b_gram_gu = decl_b(b, nm.f("blk.%d.gram_gu", l), RAD_F32, {g.n_embd, g.n_embd},
@@ -2349,7 +2357,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                            RAD_BUF_PERSIST);
         /* bf16 experts read the model's activation and the tap sums that; quantised ones read
          * codes, rotated when the plane is; the files record which. */
-        gram_domain = rot ? (uint32_t)RAD_SCALE_GROUP : 0u;
+        gram_domain = (!calib_bf16() && rot) ? (uint32_t)RAD_SCALE_GROUP : 0u;
         if (calib_bf16()) {
             op_gram_gu = rw(b, RAD_OP(b, "gram_accum",
                                RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("n", g.n_embd),
@@ -2986,9 +2994,9 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
             rad_issue(c_, co.op[which], o, (int)n, rows);
         }
     };
-    const bool use_gu_gated = op_gu_gated && !ct_posted && !split_on && !op_gu_bias;
-    const bool use_gu_relu2_fp8 = !use_gu_gated && op_gu_relu2_fp8 && !ct_posted && !split_on &&
-                                  !op_gu_bias;
+    const bool use_gu_gated = op_gu_gated && !act_bf16() && !ct_posted && !split_on && !op_gu_bias;
+    const bool use_gu_relu2_fp8 = !use_gu_gated && op_gu_relu2_fp8 && !act_bf16() && !ct_posted &&
+                                  !split_on && !op_gu_bias;
     const bool use_gu_fused = use_gu_gated || use_gu_relu2_fp8;
     if (act_bf16())
         RAD_ISSUE_N(c_, op_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
@@ -3205,6 +3213,7 @@ inline void MoeQ::calib_experts_pass(RadCtx* c_, const std::vector<int32_t>& off
     if (calib_dne.ne == 0) calib_dne.init(ne, K);
 
     const int64_t bytes = ne * K * K * 4;
+    if (!b_gram_dne || !op_gram_dne) return;
     float* staging = calib_staging(c_, bytes);
     if (!staging) { calib_dne_failed = true; return; }
     void* scratch = rad_buf_ptr(c_, b_gram_dne);

@@ -45,8 +45,17 @@ namespace {
 std::string merge_key(const std::vector<Engine::LoraUse>& uses, const std::vector<uint64_t>& versions) {
     std::string k;
     for (size_t i = 0; i < uses.size(); ++i)
-        k += (k.empty() ? "" : "+") + uses[i].name + fmt(":%g#%llu", uses[i].weight,
+        k += (k.empty() ? "" : "+") + uses[i].name + fmt(":%.17g#%llu", uses[i].weight,
                                                          (unsigned long long)versions[i]);
+    return k;
+}
+
+/* Weight-independent adapter-set key for the merge_->heavy cache (exact_rank depends only on the
+ * active adapters and their versions, never on the scalar strengths). */
+std::string heavy_key(const std::vector<Engine::LoraUse>& uses, const std::vector<uint64_t>& versions) {
+    std::string k;
+    for (size_t i = 0; i < uses.size(); ++i)
+        k += (k.empty() ? "" : "+") + uses[i].name + fmt("#%llu", (unsigned long long)versions[i]);
     return k;
 }
 
@@ -59,7 +68,8 @@ int64_t exact_rank(const std::vector<lora::Strength>& ss, int fallback, bool* lo
         for (const auto& m : s.file->modules()) {
             if (m.kind != lora::FileModule::LORA || !m.t[0] || m.t[0]->shape.empty()) {
                 *low_rank = false;
-                mx = std::max<int64_t>(mx, fallback);
+                const int64_t rb = lora::rank_bound(m);
+                mx = std::max<int64_t>(mx, rb > 0 ? rb : (int64_t)fallback);
                 continue;
             }
             mx = std::max<int64_t>(mx, m.t[0]->shape[0]);
@@ -233,7 +243,8 @@ int Engine::merge_plan(const std::vector<lora::Strength>& ss, MergePlan* plan, s
         for (const auto& [w, rp] : P.lora_replacements) {
             auto& vals = repl[ri][i++].values;
             const WeightInfo& wi = P.weights[w];
-            if (!wi.ptr || (int64_t)vals.size() * 2 > wi.stored_bytes) {
+            if (!wi.ptr || wi.tier != Tier::VRAM || wi.site != Site::Device ||
+                (int64_t)vals.size() * 2 > wi.stored_bytes) {
                 *err = "bias operand " + wi.name + " cannot be merged";
                 return RAD_E_UNSUPPORTED;
             }
@@ -483,13 +494,19 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
             merge_->ranks.resize(ranks_.size());
         }
     }
+    /* Range checks and adapter count must run on raw inputs before summing/cancelling so inputs
+     * like [{A, 20.0}, {A, -20.0}] or >16 entries are refused consistently with gen_lora_slot. */
+    if (uses_in.size() > 16)
+        return gen_lora_slot(uses_in, slot, hold, note, err, false);
+    for (const LoraUse& u : uses_in)
+        if (!std::isfinite(u.weight) || std::fabs(u.weight) > 16.0)
+            return gen_lora_slot(uses_in, slot, hold, note, err, false);
     std::map<std::string, double> by;
     for (const LoraUse& u : uses_in) by[u.name] += u.weight;
     std::vector<LoraUse> uses;
     for (const auto& [n, w] : by) if (w != 0.0) uses.push_back({ n, w });
     auto restore = [this](std::string* e) { return merge_restore(e); };
     if (uses.empty()) return merge_gate("", restore, hold, err);
-    /* Range checks and the adapter count are the slot path's; let it refuse. */
     for (const LoraUse& u : uses)
         if (!std::isfinite(u.weight) || std::fabs(u.weight) > 16.0 || uses.size() > 16)
             return gen_lora_slot(uses_in, slot, hold, note, err, false);
@@ -501,6 +518,7 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
         versions.push_back(src[i].version);
     }
     const std::string key = merge_key(uses, versions);
+    const std::string hkey = heavy_key(uses, versions);
     bool merged = cfg_.lora.merge == LoraConfig::kMergeOn;
     std::vector<lora::Strength> ss;
     for (size_t i = 0; i < uses.size(); ++i) {
@@ -512,12 +530,13 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
     }
     if (cfg_.lora.merge == LoraConfig::kMergeAuto) {
         std::lock_guard lk(merge_->mu);
-        auto it = merge_->heavy.find(key);
+        auto it = merge_->heavy.find(hkey);
         if (it == merge_->heavy.end()) {
             bool lr = true;
             const int64_t need = exact_rank(ss, cfg_.lora.rank(true), &lr);
-            it = merge_->heavy.emplace(key, !lr || need > cfg_.lora.rank(true)).first;
-            RAD_INFO("lora merge: %s needs rank %lld%s: %s", key.c_str(), (long long)need,
+            if (merge_->heavy.size() >= 1024) merge_->heavy.clear();
+            it = merge_->heavy.emplace(hkey, !lr || need > cfg_.lora.rank(true)).first;
+            RAD_INFO("lora merge: %s needs rank %lld%s: %s", hkey.c_str(), (long long)need,
                      lr ? "" : " and has full-rank modules", it->second ? "merged" : "a slot");
         }
         merged = it->second;
