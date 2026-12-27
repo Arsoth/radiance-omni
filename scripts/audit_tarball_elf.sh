@@ -173,6 +173,21 @@ done < "$ELF_LIST"
 [ "$RPATH_FAIL" -eq 0 ] || exit 1
 printf '[PASS] Strict $ORIGIN-only DT_RUNPATH verification\n'
 
+# 2b. Verify all non-linker shared libraries in the bundle are non-executable
+#     (preventing Debian lintian E: shared-library-is-executable). Fail closed on find errors.
+if ! EXEC_SOS="$(find -H "$PREFIX" -type f \( -name '*.so' -o -name '*.so.*' \) \
+    ! -name 'ld-linux*' ! -name 'ld-*.so*' ! -name 'ld.so*' \
+    \( -perm -100 -o -perm -010 -o -perm -001 \))"; then
+  printf '[FAIL] find failed while auditing shared library permissions under %s\n' "$PREFIX" >&2
+  exit 1
+fi
+if [ -n "$EXEC_SOS" ]; then
+  EXEC_SOS="$(printf '%s\n' "$EXEC_SOS" | sort)"
+  printf '[FAIL] Executable shared libraries found under %s (must be non-executable, e.g. 0644):\n%s\n' "$PREFIX" "$EXEC_SOS" >&2
+  exit 1
+fi
+printf '[PASS] Non-linker shared libraries are non-executable\n'
+
 # 3. Host-boundary closure check via ldd with empty LD_LIBRARY_PATH.
 is_host_allowlisted() {
   case "$1" in
