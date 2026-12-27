@@ -180,15 +180,20 @@ int Engine::run_encodes() {
         return RAD_OK;
     }
 
-    /* Pick the encoder of the first unencoded item and run at most one pass so concurrent decode
-     * sequences are not stalled across a multi-item or multi-segment backlog. */
+    /* Pick the encoder of the first unencoded item and run at most one pass of that exact
+     * modality kind (Image, Video, or Audio -- never mixing Image and Video in the same pass,
+     * which compressed-video vision towers forbid) so concurrent decode sequences are not
+     * stalled across a multi-item or multi-segment backlog. */
     const mm::Kind pass_kind = first_unencoded->kind;
     const bool audio = pass_kind == mm::Kind::Audio;
     const RadEncoderDecl& enc = audio ? prog.audio_encoder : prog.encoder;
     const std::string& enc_name = audio ? prog.audio_encoder_name : prog.encoder_name;
-    if (enc.modalities == 0) {
+    const uint32_t want_mod = BatchBuilder::encoder_part_modality(pass_kind);
+    if (enc.modalities == 0 || (enc.modalities & want_mod) == 0) {
+        const char* kind_str = pass_kind == mm::Kind::Audio ? "audio"
+                             : (pass_kind == mm::Kind::Video ? "video" : "image");
         RAD_ERR("encoder: a %s item reached the encoder and this program declares no %s "
-                "encoder", audio ? "audio" : "picture", audio ? "audio" : "image");
+                "encoder (modalities=0x%x)", kind_str, kind_str, enc.modalities);
         return RAD_E_STATE;
     }
     if (enc.n_embd <= 0 || enc.n_aux < 0 || enc.n_aux > RAD_ENCODER_MAX_AUX) {
@@ -255,7 +260,13 @@ int Engine::run_encodes() {
         if (!ip) continue;
         mm::Item& it = *ip;
         if (it.cancelled.load(std::memory_order_acquire) ||
-            it.encoded || it.kind != pass_kind || is_live_dup(&it)) continue;
+            it.encoded || is_live_dup(&it)) continue;
+        /* Never mix distinct modalities (e.g. Image and Video) in a single encoder pass; break
+         * once this pass already carries parts so the other modality runs next in FIFO order. */
+        if (it.kind != pass_kind) {
+            if (!parts.empty()) break;
+            continue;
+        }
         if (it.seg_done >= it.n_seg) {
             auto kit = item_keys.find(&it);
             if (kit != item_keys.end() && kit->second.valid_key())

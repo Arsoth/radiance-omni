@@ -3026,6 +3026,7 @@ int Engine::declare() {
                     (__int128)n_sliding * kv_h_rank * 2 * hd * 2 * ((__int128)sw_win + 32);
                 actx.kv_window_bytes_per_seq_bf16 =
                     sw_per_seq > (__int128)INT64_MAX ? INT64_MAX : (int64_t)sw_per_seq;
+                actx.kv_window_tokens = sw_win;
             }
         }
         actx.is_omni_container = (omni_ != nullptr);

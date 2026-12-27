@@ -28,6 +28,7 @@
 
 #ifdef RAD_OMNI_ONLY
 #include "config/omni_auto_defaults.h"
+#include "mem/kv.h"
 #include "mem/vram_budget.h"
 #endif
 
@@ -6287,6 +6288,188 @@ TEST(v330_headroom_gated_vision_placement_and_multiagent_patches_guardrail) {
         CHECK_EQ(c.tower_placement, TablePlacement::Ram);
         REQUIRE(rd.find("vision-tower-placement") != nullptr);
         CHECK_EQ(rd.find("vision-tower-placement")->source, omni::DefaultSource::AutoHw);
+    }
+
+    /* 3 (Bug 2 — live R9700 Gate 4B): Gemma-4-31B-it TP=2 (50L SWA w=1024 + 10L global h512 +
+     *    5L full DFlash draft) with explicit --max-num-seqs 256 and NO --max-model-len:
+     *    - omni-defaults MUST NOT clamp max-model-len down to 8192 via 256 * kv_win_seq (102 GiB)!
+     *    - max-model-len stays 131072, and feeding the resolved Config straight into KVManager
+     *      yields kv_global >= 250,000 tokens (not 42K!).
+     *    - Zero-flag default (auto max_seqs=8) stays 131072 with full un-shrunk window_pool_cap
+     *      and kv_global >= 300,000 tokens. */
+    {
+        omni::AutoPolicyContext g4_tp2{};
+        g4_tp2.gpu_arch                     = "gfx1201";
+        g4_tp2.device_backend               = "aql";
+        g4_tp2.n_cards                      = 2;
+        g4_tp2.tp                           = 2;
+        g4_tp2.min_card_vram_bytes          = 32LL * kGiB;
+        g4_tp2.min_card_free_vram_bytes     = (int64_t)(31.8 * kGiB);
+        g4_tp2.host_mem_avail_bytes         = 128LL * kGiB;
+        g4_tp2.host_mem_usable_bytes        = 120LL * kGiB;
+        g4_tp2.model_arch                   = "gemma4";
+        g4_tp2.model_n_ctx_train            = 262144;
+        g4_tp2.static_weight_bytes_per_card = (int64_t)(11.7 * kGiB); /* ~10.65 trunk + 1.05 ViT */
+        g4_tp2.vision_tower_bytes_per_card  = 1053LL * kMiB;
+        g4_tp2.vision_tower_present         = 1;
+        g4_tp2.kv_bytes_per_tok_bf16        = 40960;                 /* 10L global h512 TP=2 */
+        g4_tp2.kv_window_bytes_per_seq_bf16 = 50LL * 8 * 2 * 256 * 2 * (1024 + 32);
+        g4_tp2.kv_window_tokens             = 1024;
+        g4_tp2.has_kv_i8_ops                = true;
+        g4_tp2.container_kind               = "omni";
+
+        auto build_g4_groups = []() {
+            std::vector<KVGroupInfo> g;
+            g.push_back(KVGroupInfo{});
+            std::vector<int> swa_l, glob_l;
+            for (int l = 0; l < 60; ++l) {
+                if ((l + 1) % 6 == 0) glob_l.push_back(l);
+                else                  swa_l.push_back(l);
+            }
+            KVGroupInfo swa{};
+            swa.name = "kv_sliding";
+            swa.decl.kind = RAD_KV_WINDOW;
+            swa.decl.n_head_kv = 8;
+            swa.decl.head_dim = 256;
+            swa.decl.dtype = RAD_BF16;
+            swa.decl.window = 1024;
+            swa.block_size = 16;
+            swa.layers = swa_l;
+            g.push_back(std::move(swa));
+
+            KVGroupInfo glob{};
+            glob.name = "kv_global";
+            glob.decl.kind = RAD_KV_FULL;
+            glob.decl.n_head_kv = 2;
+            glob.decl.head_dim = 512;
+            glob.decl.dtype = RAD_BF16;
+            glob.block_size = 16;
+            glob.layers = glob_l;
+            g.push_back(std::move(glob));
+
+            KVGroupInfo dr{};
+            dr.name = "kv_draft";
+            dr.decl.kind = RAD_KV_FULL;
+            dr.decl.n_head_kv = 2;
+            dr.decl.head_dim = 256;
+            dr.decl.dtype = RAD_BF16;
+            dr.block_size = 16;
+            dr.layers = { 60, 61, 62, 63, 64 };
+            dr.drafter = true;
+            g.push_back(std::move(dr));
+            return g;
+        };
+
+        /* Case A: --max-num-seqs 256 without explicit --max-model-len */
+        Config c256;
+        REQUIRE_EQ(parse_cli({ "--max-num-seqs", "256" }, &c256), RAD_OK);
+        omni::ResolvedDefaults rd256;
+        omni::resolve_auto_defaults(g4_tp2, &c256, &rd256, empty_env);
+        CHECK_EQ(c256.max_seqs, 256);
+        CHECK_EQ(c256.max_ctx, 131072); /* MUST NOT collapse to 8192! */
+
+        c256.checkpoint_slots = 0;
+        KVManager kv256;
+        CHECK_OK(kv256.plan_groups(build_g4_groups(), c256));
+        const int64_t tok256 = kv256.paged_tokens((int64_t)(18.0 * (double)kGiB));
+        CHECK(tok256 >= 250000);
+
+        /* Case B: Zero-flag default (auto max_seqs=8, auto max_ctx=131072) */
+        Config cdef;
+        REQUIRE_EQ(parse_cli({}, &cdef), RAD_OK);
+        omni::ResolvedDefaults rddef;
+        omni::resolve_auto_defaults(g4_tp2, &cdef, &rddef, empty_env);
+        CHECK_EQ(cdef.max_seqs, 8);
+        CHECK_EQ(cdef.max_ctx, 131072);
+        CHECK_EQ(cdef.tower_placement, TablePlacement::Vram);
+
+        cdef.checkpoint_slots = 0;
+        KVManager kvdef;
+        CHECK_OK(kvdef.plan_groups(build_g4_groups(), cdef));
+        const int64_t tokdef = kvdef.paged_tokens((int64_t)(18.5 * (double)kGiB));
+        CHECK(tokdef >= 300000);
+
+        /* Case C: Intermediate contexts (8K, 32K, 64K, 131K) with --max-num-seqs 32:
+         *         kv_floor_tok = 32 * 8192 = 262,144 (10.0 GiB global); available KV headroom
+         *         above static+overhead+margin is ~16.85 GiB.
+         *         - 8K (k=1) / 32K (k=7) -> win_seqs = 32 (~12.8 GiB SWA) -> RAM
+         *         - 64K (k=15)           -> win_seqs = 20 (~8.0 GiB SWA)  -> RAM (18.0 > 16.85)
+         *         - 131K (k=31)          -> win_seqs = 11 (~4.4 GiB SWA)  -> VRAM (14.4 <= 16.85) */
+        {
+            Config c8k;
+            REQUIRE_EQ(parse_cli({ "--max-num-seqs", "32", "--max-model-len", "8192" }, &c8k), RAD_OK);
+            omni::ResolvedDefaults rd8k;
+            omni::resolve_auto_defaults(g4_tp2, &c8k, &rd8k, empty_env);
+            CHECK_EQ(c8k.max_ctx, 8192);
+            CHECK_EQ(c8k.tower_placement, TablePlacement::Ram);
+
+            Config c32k;
+            REQUIRE_EQ(parse_cli({ "--max-num-seqs", "32", "--max-model-len", "32768" }, &c32k), RAD_OK);
+            omni::ResolvedDefaults rd32k;
+            omni::resolve_auto_defaults(g4_tp2, &c32k, &rd32k, empty_env);
+            CHECK_EQ(c32k.max_ctx, 32768);
+            CHECK_EQ(c32k.tower_placement, TablePlacement::Ram);
+
+            Config c64k;
+            REQUIRE_EQ(parse_cli({ "--max-num-seqs", "32", "--max-model-len", "65536" }, &c64k), RAD_OK);
+            omni::ResolvedDefaults rd64k;
+            omni::resolve_auto_defaults(g4_tp2, &c64k, &rd64k, empty_env);
+            CHECK_EQ(c64k.max_ctx, 65536);
+            CHECK_EQ(c64k.tower_placement, TablePlacement::Ram);
+
+            Config c131k;
+            REQUIRE_EQ(parse_cli({ "--max-num-seqs", "32", "--max-model-len", "131072" }, &c131k), RAD_OK);
+            omni::ResolvedDefaults rd131k;
+            omni::resolve_auto_defaults(g4_tp2, &c131k, &rd131k, empty_env);
+            CHECK_EQ(c131k.max_ctx, 131072);
+            CHECK_EQ(c131k.tower_placement, TablePlacement::Vram);
+        }
+
+        /* Case D: Tight-budget auto max-model-len ladder with --max-num-seqs 256 on 32 GB tier:
+         *         Keep eff_vram >= 28 GiB (32 GB tier starts target at 131072) and raise static
+         *         trunk weights so elastic VRAM is ~6.1 GiB: the ladder genuinely steps down
+         *         131072 -> 65536 (NOT 8192!), and real KVManager::paged_tokens(6.0 GiB) backs
+         *         >= 65536 tokens (exact 1:1 agreement between fits_one(cand) and paged_split()). */
+        {
+            omni::AutoPolicyContext tight_g4 = g4_tp2;
+            tight_g4.static_weight_bytes_per_card = (int64_t)(25.0 * kGiB); /* 23.95 GiB trunk + 1.05 GiB ViT -> ~6.1 GiB elastic w/ ViT in RAM */
+            Config ct;
+            REQUIRE_EQ(parse_cli({ "--max-num-seqs", "256" }, &ct), RAD_OK);
+            omni::ResolvedDefaults rdt;
+            omni::resolve_auto_defaults(tight_g4, &ct, &rdt, empty_env);
+            CHECK_EQ(ct.tower_placement, TablePlacement::Ram);
+            CHECK_EQ(ct.max_ctx, 65536);
+
+            ct.checkpoint_slots = 0;
+            KVManager kvt;
+            CHECK_OK(kvt.plan_groups(build_g4_groups(), ct));
+            const int64_t tok_t = kvt.paged_tokens((int64_t)(6.0 * (double)kGiB));
+            CHECK(tok_t >= ct.max_ctx);
+        }
+
+        /* Case E: Non-hybrid pure-sliding-window model (kv_bytes_per_tok_bf16 == 0) NEVER scales
+         *         down SWA bytes even at max_seqs > 8 (non-vacuous discrimination against a
+         *         paired hybrid control with identical VRAM/seq geometry):
+         *         At --max-num-seqs 48 (32 GB tier -> vis_ctx_ref = 131072, k = 31):
+         *           - pure_swa (kv_bpt == 0): unscaled 48 * 412.5 MiB = 19.34 GiB -> total 34.29 > 31.8 GiB -> Ram
+         *           - hybrid   (kv_bpt == 1024): scaled 15 * 412.5 MiB = 6.04 GiB + 0.38 GiB -> total 21.37 <= 31.8 GiB -> Vram. */
+        {
+            omni::AutoPolicyContext pure_swa = g4_tp2;
+            pure_swa.kv_bytes_per_tok_bf16 = 0;
+            Config c_pure;
+            REQUIRE_EQ(parse_cli({ "--max-num-seqs", "48" }, &c_pure), RAD_OK);
+            omni::ResolvedDefaults rd_pure;
+            omni::resolve_auto_defaults(pure_swa, &c_pure, &rd_pure, empty_env);
+            CHECK_EQ(c_pure.tower_placement, TablePlacement::Ram);
+
+            omni::AutoPolicyContext hyb_ctrl = g4_tp2;
+            hyb_ctrl.kv_bytes_per_tok_bf16 = 1024;
+            Config c_hyb;
+            REQUIRE_EQ(parse_cli({ "--max-num-seqs", "48" }, &c_hyb), RAD_OK);
+            omni::ResolvedDefaults rd_hyb;
+            omni::resolve_auto_defaults(hyb_ctrl, &c_hyb, &rd_hyb, empty_env);
+            CHECK_EQ(c_hyb.tower_placement, TablePlacement::Vram);
+        }
     }
 }
 

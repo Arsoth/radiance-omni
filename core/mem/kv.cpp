@@ -1644,15 +1644,15 @@ int64_t KVManager::window_blocks_for_tokens(const KVGroupPlan& p, int64_t tokens
     if (raw <= floor_b) return raw;
     /* Hybrid SWA + Global pool balance: once one full-length sequence's sliding window
      * (window_seq_cap) is covered, grow the sliding pool at 1 block per K global blocks
-     * (K = clamp(ctx_ref / (8 * window), 1, 32), scaling with the context-to-window ratio)
-     * up to window_pool_cap. Short-context configs (max_ctx <= 8 * window) keep K = 1
-     * (stock 1:1 split), while long-context hybrid models like Gemma-4 (262K / 1024 -> K = 32)
-     * prevent high max_num_seqs sliding pools from starving the global context pool. Pure
-     * rank-invariant function of `tokens` and model geometry (zero dependence on
-     * bytes_per_block), so uneven TP ranks and zero groups carve identical block counts. */
+     * (K = clamp(ctx_ref / (4 * window), 1, 32), scaling with the context-to-window ratio)
+     * up to window_pool_cap. Short-context configs (max_ctx <= 4 * window) keep K = 1
+     * (stock 1:1 split), while long-context hybrid models like Gemma-4 (131K / 1040 -> K = 31,
+     * 262K / 1040 -> K = 32) prevent high max_num_seqs sliding pools from starving the global
+     * context pool. Pure rank-invariant function of `tokens` and model geometry (zero dependence
+     * on bytes_per_block), so uneven TP ranks and zero groups carve identical block counts. */
     const int64_t win_tok = p.window_blocks * p.block_size;
     const int64_t ctx_ref = max_ctx_ > 0 ? max_ctx_ : 131072;
-    const int64_t k = std::clamp<int64_t>(win_tok > 0 ? ctx_ref / (8 * win_tok) : 1, 1, 32);
+    const int64_t k = std::clamp<int64_t>(win_tok > 0 ? (ctx_ref / 4) / win_tok : 1, 1, 32);
     const int64_t scaled = floor_b + (raw - floor_b) / k;
     return std::min(hard, scaled);
 }

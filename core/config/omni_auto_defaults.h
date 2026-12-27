@@ -160,6 +160,7 @@ struct AutoPolicyContext {
     int64_t      kv_bytes_per_tok_bf16        = 0;  /* estimated per-card paged KV bytes/tok at bf16 (scaled by resolved kv_cache_dtype; 0 => unknown) */
     int64_t      kv_fixed_bytes_per_seq       = 0;  /* estimated per-card fixed linear/conv state bytes per seq (0 => none/unknown) */
     int64_t      kv_window_bytes_per_seq_bf16 = 0;  /* estimated per-card sliding-window KV bytes per seq at bf16 (scaled by resolved kv_cache_dtype; 0 => none) */
+    int64_t      kv_window_tokens             = 0;  /* sliding-window length in tokens (0 => unknown/none; mirrors KVManager::window_blocks_for_tokens) */
     int64_t      est_overhead_bytes_per_card  = 0;  /* optional fixed card overhead override (arena+staging+queues+drift; <= 0 => tier default) */
     bool         has_kv_i8_ops                = true;  /* backend supports i8 kv_store + attn_paged across active KV groups */
     bool         has_kv_i6r_ops               = false; /* backend supports rotated i6r across active KV groups */

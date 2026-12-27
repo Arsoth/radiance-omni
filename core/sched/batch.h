@@ -768,8 +768,13 @@ public:
         const mm::Item* item = nullptr;
         int32_t         seg0 = 0, n_seg = 0;
     };
-    /* `enc` is the encoder the pass runs: its patch width, pass size and merge bound the parts;
-     * its modalities become RadBatch::enc. */
+    /* Maps a media item's kind to its single RAD_MM_* modality bit. */
+    static uint32_t encoder_part_modality(mm::Kind kind);
+    /* `enc` is the encoder the pass runs: its patch width, pass size, merge, and declared
+     * modalities bound the parts. RadBatch::enc is set to the actual modality bitmask of `parts`
+     * in this pass (validated against enc.modalities), never blindly to enc.modalities, so
+     * multi-modality encoders (e.g. compressed-video towers declaring IMAGE|VIDEO) know whether
+     * the pass carries images or video. */
     const RadBatch* build_encoder(const std::vector<EncoderPart>& parts, int step,
                                   const RadEncoderDecl& enc, bool rank0_only = false);
 

@@ -1780,6 +1780,15 @@ AdvanceArgs BatchBuilder::advance_args(int rank) const {
 }
 
 /* ------------------------------------------------------------------ the encoder pass */
+uint32_t BatchBuilder::encoder_part_modality(mm::Kind kind) {
+    switch (kind) {
+        case mm::Kind::Image: return RAD_MM_IMAGE;
+        case mm::Kind::Video: return RAD_MM_VIDEO;
+        case mm::Kind::Audio: return RAD_MM_AUDIO;
+    }
+    return 0;
+}
+
 const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& parts, int step,
                                             const RadEncoderDecl& enc, bool rank0_only) {
     if (!mm_on_ || parts.empty() || enc.modalities == 0) return nullptr;
@@ -1787,11 +1796,28 @@ const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& part
     const int64_t enc_dim = enc.patch_dim;
     const int64_t max_segs = enc.max_patches / (enc.merge > 0 ? enc.merge : 1) + 1;
     int64_t n_patch = 0, n_seg = 0, max_seg = 0;
+    uint32_t pass_modalities = 0;
     enc_cu_host_[0] = 0;
     enc_seg_h_host_.clear();
     enc_seg_w_host_.clear();
     for (const EncoderPart& p : parts) {
+        if (!p.item) {
+            RAD_ERR("encoder pass: null media item in encoder part");
+            return nullptr;
+        }
         const mm::Item& it = *p.item;
+        const uint32_t mod = encoder_part_modality(it.kind);
+        if (mod == 0 || (mod & ~enc.modalities) != 0) {
+            RAD_ERR("encoder pass: item modality 0x%x is not supported by declared encoder "
+                    "modalities 0x%x", mod, enc.modalities);
+            return nullptr;
+        }
+        if (pass_modalities != 0 && pass_modalities != mod) {
+            RAD_ERR("encoder pass: cannot mix modalities 0x%x and 0x%x in one pass",
+                    pass_modalities, mod);
+            return nullptr;
+        }
+        pass_modalities = mod;
         if (p.seg0 < 0 || p.n_seg <= 0 || p.seg0 + p.n_seg > it.n_seg) {
             RAD_ERR("encoder pass: segments [%d, %d) of an item of %d", p.seg0, p.seg0 + p.n_seg,
                     it.n_seg);
@@ -1863,7 +1889,7 @@ const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& part
         B.n_kv_groups = (int)o.kv[r].size();
         B.kv = o.kv[r].data();
         if (r < n_upload) {
-            B.enc = (int32_t)enc.modalities;
+            B.enc = (int32_t)pass_modalities;
             B.enc_n_patch = n_patch;
             B.enc_pixels = enc_pix_dev_[r];
             B.enc_coord = static_cast<const int32_t*>(enc_coord_dev_[r]);

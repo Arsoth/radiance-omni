@@ -966,6 +966,40 @@ void resolve_mm_max_patches_guard(const AutoPolicyContext& ctx,
     out->entries.push_back(std::move(e));
 }
 
+/* Mirrors KVManager::window_blocks_for_tokens(p, tokens_budget, true) for pre-declare VRAM
+ * estimates:
+ *   - Non-hybrid (kv_bpt <= 0) or bounded concurrency (eff_seqs <= 8): full window_pool_cap
+ *     = kv_win_seq * eff_seqs (exact 1:1 with 16 GB / 24 GB / bounded-seq configs).
+ *   - Hybrid SWA+Global (kv_bpt > 0 && kv_win_seq > 0) with eff_seqs > 8:
+ *     scales kv_sliding with k = clamp((ctx_ref / 4) / win_tok, 1, 32) above 1 sequence's
+ *     floor (win_tok + step_tok), matching KVManager::window_blocks_for_tokens() across
+ *     short (8K/32K/64K) and long (131K/262K) contexts and arbitrary window lengths.
+ * Callers pass the aggregate global token count being tested against KVManager::paged_split():
+ *   - resolve_vision_tower_placement: kv_floor_tok (multi-seq KV floor)
+ *   - resolve_max_model_len (fits_one): cand (exact 1-seq feasibility T >= cand, since
+ *     KVManager::paged_split() is monotone in T and backs T >= cand iff global(cand) +
+ *     window_blocks_for_tokens(cand) <= budget)
+ *   - resolve_host_pool_mib: min_ctx (exact 1-seq minimum KV reservation T = min_ctx). */
+__int128 effective_window_kv_bytes(int64_t kv_bpt, int64_t kv_win_seq, int64_t kv_win_tok,
+                                   int64_t eff_seqs, int64_t ctx_ref, __int128 tokens_budget,
+                                   int64_t max_tok) {
+    if (kv_win_seq <= 0 || eff_seqs <= 0) return 0;
+    if (kv_bpt <= 0 || eff_seqs <= 8) return (__int128)kv_win_seq * (__int128)eff_seqs;
+    const int64_t win_tok =
+        (kv_win_tok > 0) ? (std::min<int64_t>(kv_win_tok, INT64_MAX - 16) + 16) : 1040;
+    const int64_t ref     = (ctx_ref > 0) ? ctx_ref : 131072;
+    const int64_t k       = std::clamp<int64_t>((ref / 4) / win_tok, 1, 32);
+    const __int128 floor_tok = (__int128)win_tok + (__int128)std::max<int64_t>(0, max_tok);
+    const __int128 scaled_tok =
+        (tokens_budget <= floor_tok)
+            ? tokens_budget
+            : (floor_tok + (tokens_budget - floor_tok) / (__int128)k);
+    __int128 win_seqs = (scaled_tok + (__int128)win_tok - 1) / (__int128)win_tok;
+    if (win_seqs < 1) win_seqs = 1;
+    if (win_seqs > (__int128)eff_seqs) win_seqs = (__int128)eff_seqs;
+    return (__int128)kv_win_seq * win_seqs;
+}
+
 /* Forward declaration: scaled KV bytes/tok helper used by headroom-gated vision placement. */
 int64_t scaled_kv_bytes_per_tok(int64_t bf16_bpt, const std::string& kv_dtype);
 
@@ -1046,9 +1080,21 @@ void resolve_vision_tower_placement(const AutoPolicyContext& ctx,
         const std::string eff_kv_dt = cfg->kv_cache_dtype.empty() ? "bf16" : cfg->kv_cache_dtype;
         const int64_t kv_bpt        = scaled_kv_bytes_per_tok(ctx.kv_bytes_per_tok_bf16, eff_kv_dt);
         const int64_t kv_win_seq    = scaled_kv_bytes_per_tok(ctx.kv_window_bytes_per_seq_bf16, eff_kv_dt);
+        int64_t vis_tier_cap = kMaxCtx32GbCap;
+        if      (eff_vram <= kVram16GbTierBytes)    vis_tier_cap = kMaxCtx16GbCap;
+        else if (eff_vram <  kVram32GbTierMinBytes) vis_tier_cap = kMaxCtx24GbCap;
+        else if (eff_vram >= kVram80GbTierMinBytes) vis_tier_cap = kMaxCtx80GbCap;
+        const int64_t vis_ctx_ref =
+            (cfg->max_ctx > 0)
+                ? cfg->max_ctx
+                : (ctx.model_n_ctx_train > 0 ? std::min(ctx.model_n_ctx_train, vis_tier_cap)
+                                             : vis_tier_cap);
+        const __int128 kv_win_bytes = effective_window_kv_bytes(
+            kv_bpt, kv_win_seq, ctx.kv_window_tokens, eff_seqs, vis_ctx_ref, kv_floor_tok,
+            cfg->max_tok > 0 ? cfg->max_tok : 2048);
         const __int128 kv_floor_bytes =
-            ((__int128)std::max<int64_t>(0, ctx.kv_fixed_bytes_per_seq) + (__int128)kv_win_seq) *
-                (__int128)eff_seqs +
+            (__int128)std::max<int64_t>(0, ctx.kv_fixed_bytes_per_seq) * (__int128)eff_seqs +
+            kv_win_bytes +
             kv_floor_tok * (__int128)kv_bpt;
         const __int128 runtime_overhead =
             ctx.est_overhead_bytes_per_card > 0
@@ -1613,9 +1659,12 @@ void resolve_host_pool_mib(const AutoPolicyContext& ctx,
         const int64_t min_ctx = (ctx.model_n_ctx_train > 0)
                                     ? std::min<int64_t>(ctx.model_n_ctx_train, kMaxCtxStepFloor)
                                     : kMaxCtxStepFloor;
+        const int64_t hp_ctx_ref = (cfg->max_ctx > 0) ? cfg->max_ctx : min_ctx;
         const __int128 kv_min_raw =
-            ((__int128)std::max<int64_t>(0, ctx.kv_fixed_bytes_per_seq) + (__int128)kv_win_seq) *
-                (__int128)eff_seqs +
+            (__int128)std::max<int64_t>(0, ctx.kv_fixed_bytes_per_seq) * (__int128)eff_seqs +
+            effective_window_kv_bytes(kv_bpt, kv_win_seq, ctx.kv_window_tokens, eff_seqs,
+                                      hp_ctx_ref, (__int128)min_ctx,
+                                      cfg->max_tok > 0 ? cfg->max_tok : 2048) +
             (__int128)min_ctx * (__int128)kv_bpt;
         const __int128 kv_min_reserve =
             kv_min_raw > (__int128)(512ll << 20) ? kv_min_raw : (__int128)(512ll << 20);
@@ -1864,12 +1913,15 @@ void resolve_max_model_len(const AutoPolicyContext& ctx,
         const int64_t kv_bpt        = scaled_kv_bytes_per_tok(ctx.kv_bytes_per_tok_bf16, eff_kv_dt);
         const int64_t kv_win_seq    = scaled_kv_bytes_per_tok(ctx.kv_window_bytes_per_seq_bf16, eff_kv_dt);
         const int64_t eff_seqs      = std::max<int64_t>(1, cfg->max_seqs);
-        const __int128 kv_fixed =
-            ((__int128)std::max<int64_t>(0, ctx.kv_fixed_bytes_per_seq) + (__int128)kv_win_seq) *
-            (__int128)eff_seqs;
+        const __int128 kv_fixed_rec =
+            (__int128)std::max<int64_t>(0, ctx.kv_fixed_bytes_per_seq) * (__int128)eff_seqs;
 
         auto fits_one = [&](int64_t cand) -> bool {
-            return kv_fixed + (__int128)cand * (__int128)kv_bpt <= (__int128)kv_budget_for_one;
+            const __int128 kv_win_b = effective_window_kv_bytes(
+                kv_bpt, kv_win_seq, ctx.kv_window_tokens, eff_seqs, cand, (__int128)cand,
+                cfg->max_tok > 0 ? cfg->max_tok : 2048);
+            return kv_fixed_rec + kv_win_b + (__int128)cand * (__int128)kv_bpt <=
+                   (__int128)kv_budget_for_one;
         };
 
         if (kv_bpt > 0 && !fits_one(target)) {

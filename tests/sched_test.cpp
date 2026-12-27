@@ -3067,6 +3067,134 @@ TEST(v330_encoder_yield_floor_and_cache_hit_passthrough) {
     }
 }
 
+/* Bug 1 (v3.3.0 live R9700 Gate 2): BatchBuilder::build_encoder() MUST populate RadBatch::enc
+ * from the active parts' actual modality bitmask (not the encoder's combined declared
+ * modalities!), so compressed-video towers (e.g. Muse-16GB with RAD_MM_IMAGE | RAD_MM_VIDEO and
+ * video_pool > 1) receive RAD_MM_IMAGE for image passes and RAD_MM_VIDEO for video passes. */
+TEST(v330_build_encoder_sets_actual_pass_modality_and_splits_image_video) {
+    Fixture f;
+    f.build();
+    f.prog.encoder.modalities  = RAD_MM_IMAGE | RAD_MM_VIDEO;
+    f.prog.encoder.max_patches = 256;
+    f.prog.encoder.patch_dim   = 64;
+    f.prog.encoder.merge       = 4;
+    f.prog.encoder.n_embd      = 128;
+    f.prog.audio_encoder.modalities  = RAD_MM_AUDIO;
+    f.prog.audio_encoder.max_patches = 128;
+    f.prog.audio_encoder.patch_dim   = 64;
+    f.prog.audio_encoder.merge       = 2;
+    f.prog.audio_encoder.n_embd      = 128;
+
+    auto make_item = [&](mm::Kind kind, int32_t gh, int32_t gw, int32_t n_seg = 1) {
+        auto it = std::make_shared<mm::Item>();
+        it->kind = kind;
+        it->grid_t = n_seg;
+        it->grid_h = gh;
+        it->grid_w = gw;
+        it->n_seg = n_seg;
+        it->patch_dim = 64;
+        it->n_patch = (int64_t)n_seg * gh * gw;
+        it->seg_rows = (gh * gw) / 4;
+        it->rows_h = gh / 2;
+        it->rows_w = gw / 2;
+        it->pixels.assign((size_t)(it->n_patch * it->patch_dim), 0x3c00u);
+        return it;
+    };
+
+    /* 1. Multi-rank TP=2 BatchBuilder with rank0_only=true:
+     *    - Image-only pass on IMAGE|VIDEO encoder sets B.enc == RAD_MM_IMAGE (NOT IMAGE|VIDEO!),
+     *      and peer rank 1 gets B.enc == 0.
+     *    - Video-only pass sets B.enc == RAD_MM_VIDEO.
+     *    - Audio-only pass on AUDIO encoder sets B.enc == RAD_MM_AUDIO.
+     *    - Unsupported modality (Video on IMAGE-only encoder) is rejected (returns nullptr). */
+    BatchBuilder bb;
+    bb.set_enc_rank0_only(true);
+    ChunkGeometry geo;
+    REQUIRE_EQ(chunk_geometry_resolve(f.prog, f.cfg, &geo), RAD_OK);
+    std::vector<BatchBuilder::RankIO> rios{
+        { 0, nullptr, &f.prog },
+        { 0, nullptr, &f.prog },
+    };
+    REQUIRE_EQ(bb.init(f.prog, f.cfg, geo, f.kv.geom, rios), RAD_OK);
+
+    auto img = make_item(mm::Kind::Image, 8, 4, 1);
+    auto vid = make_item(mm::Kind::Video, 8, 4, 1);
+    auto aud = make_item(mm::Kind::Audio, 4, 4, 1);
+
+    const RadBatch* b_img = bb.build_encoder({ { img.get(), 0, 1 } }, 1, f.prog.encoder, true);
+    REQUIRE(b_img != nullptr);
+    CHECK_EQ(b_img->enc, (int32_t)RAD_MM_IMAGE);
+    CHECK_EQ(b_img->enc_n_patch, 32);
+    REQUIRE(bb.batch_for(1) != nullptr);
+    CHECK_EQ(bb.batch_for(1)->enc, 0);
+
+    const RadBatch* b_vid = bb.build_encoder({ { vid.get(), 0, 1 } }, 2, f.prog.encoder, true);
+    REQUIRE(b_vid != nullptr);
+    CHECK_EQ(b_vid->enc, (int32_t)RAD_MM_VIDEO);
+    CHECK_EQ(b_vid->enc_n_patch, 32);
+    CHECK_EQ(bb.batch_for(1)->enc, 0);
+
+    const RadBatch* b_aud = bb.build_encoder({ { aud.get(), 0, 1 } }, 3, f.prog.audio_encoder, true);
+    REQUIRE(b_aud != nullptr);
+    CHECK_EQ(b_aud->enc, (int32_t)RAD_MM_AUDIO);
+
+    RadEncoderDecl img_only_enc = f.prog.encoder;
+    img_only_enc.modalities = RAD_MM_IMAGE;
+    CHECK(bb.build_encoder({ { vid.get(), 0, 1 } }, 4, img_only_enc, true) == nullptr);
+
+    /* Null item and mixed Image + Video parts in a single build_encoder() call are rejected upfront. */
+    CHECK(bb.build_encoder({ { nullptr, 0, 1 } }, 5, f.prog.encoder, true) == nullptr);
+    CHECK(bb.build_encoder({ { img.get(), 0, 1 }, { vid.get(), 0, 1 } }, 6, f.prog.encoder, true) == nullptr);
+
+    /* 2. Mixed Image + Video + Image queue: pass-kind separation mirrors Engine::run_encodes()
+     *    including the FIFO kind-transition break (`if (!out->empty()) break;`), so Pass 1 runs
+     *    ONLY img1 (NOT img1+img2 jumping over vid!), Pass 2 runs vid, and Pass 3 runs img2. */
+    auto img2 = make_item(mm::Kind::Image, 8, 4, 1);
+    std::vector<std::shared_ptr<mm::Item>> queue{ img, vid, img2 };
+    std::vector<BatchBuilder::EncoderPart> pass1_parts, pass2_parts, pass3_parts;
+    auto collect_pass = [&](std::vector<std::shared_ptr<mm::Item>>& q,
+                            std::vector<BatchBuilder::EncoderPart>* out) {
+        out->clear();
+        mm::Item* first = nullptr;
+        for (auto& p : q) if (p && !p->encoded) { first = p.get(); break; }
+        if (!first) return;
+        const mm::Kind pk = first->kind;
+        for (auto& p : q) {
+            if (!p || p->encoded) continue;
+            if (p->kind != pk) {
+                if (!out->empty()) break;
+                continue;
+            }
+            out->push_back({ p.get(), 0, p->n_seg });
+        }
+    };
+    collect_pass(queue, &pass1_parts);
+    REQUIRE_EQ(pass1_parts.size(), 1u);
+    CHECK_EQ(pass1_parts[0].item, img.get());
+    const RadBatch* bp1 = bb.build_encoder(pass1_parts, 7, f.prog.encoder, true);
+    REQUIRE(bp1 != nullptr);
+    CHECK_EQ(bp1->enc, (int32_t)RAD_MM_IMAGE);
+    img->encoded = true;
+
+    collect_pass(queue, &pass2_parts);
+    REQUIRE_EQ(pass2_parts.size(), 1u);
+    CHECK_EQ(pass2_parts[0].item, vid.get());
+    const RadBatch* bp2 = bb.build_encoder(pass2_parts, 8, f.prog.encoder, true);
+    REQUIRE(bp2 != nullptr);
+    CHECK_EQ(bp2->enc, (int32_t)RAD_MM_VIDEO);
+    vid->encoded = true;
+
+    collect_pass(queue, &pass3_parts);
+    REQUIRE_EQ(pass3_parts.size(), 1u);
+    CHECK_EQ(pass3_parts[0].item, img2.get());
+    const RadBatch* bp3 = bb.build_encoder(pass3_parts, 9, f.prog.encoder, true);
+    REQUIRE(bp3 != nullptr);
+    CHECK_EQ(bp3->enc, (int32_t)RAD_MM_IMAGE);
+    img2->encoded = true;
+
+    bb.fini();
+}
+
 /* Fix 4 / Ergo P1 #4 / Neon R2 P1-1: Bounded sliding-window admission guard prevents
  * oversubscribing a scaled hybrid SWA+Global kv_sliding pool even with default
  * prefill_room_gate == false, reserves active multi-chunk prefill headroom (step_blocks), and

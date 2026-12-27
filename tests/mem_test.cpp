@@ -11057,5 +11057,28 @@ TEST(v330_gemma4_hybrid_swa_global_pool_splitter_prevents_global_starvation) {
         const int64_t tok = kv.paged_tokens(32 * MiB);
         CHECK(tok <= 48);
     }
+
+    /* 9 (Bug 2 — live R9700 Gate 4B): Gemma-4 TP=2 WITH 5-layer full DFlash drafter
+     *    (50L SWA w=1024 @ 400 KiB/tok + 10L global h512 @ 40 KiB/tok + 5L draft @ 10 KiB/tok)
+     *    at --max-num-seqs 256 and omni-auto max_ctx=131072 MUST yield kv_global >= 250,000
+     *    tokens (and NOT 42K!). */
+    {
+        std::vector<KVGroupInfo> g = make_gemma4_groups(8, 2, false);
+        KVGroupInfo draft = paged_group("kv_draft", RAD_KV_FULL, 2, 16, { 60, 61, 62, 63, 64 }, 0);
+        draft.decl.head_dim = 256; /* 5 * 2 * 2 * 256 * 2 = 10 KiB/tok (25% of kv_global) */
+        draft.drafter = true;
+        g.push_back(std::move(draft));
+
+        Config c = small_config();
+        c.max_seqs = 256;
+        c.max_ctx  = 131072; /* omni-defaults 32 GB tier cap (no longer clamped to 8192!) */
+        c.max_tok  = 2048;
+        c.checkpoint_slots = 0;
+        KVManager kv;
+        CHECK_OK(kv.plan_groups(g, c));
+        /* Live Gemma-4 TP=2 KV pool is ~17.6-18.5 GiB/card */
+        const int64_t tok = kv.paged_tokens((int64_t)(18.0 * (double)GiB));
+        CHECK(tok >= 250000);
+    }
 }
 
