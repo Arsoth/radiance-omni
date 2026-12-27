@@ -192,7 +192,7 @@ jobs:
 
       - name: Configure swap safety net and show runner resources
         run: |
-          sudo fallocate -l 8G /mnt/ci-swapfile
+          sudo fallocate -l 16G /mnt/ci-swapfile
           sudo chmod 600 /mnt/ci-swapfile
           sudo mkswap /mnt/ci-swapfile
           sudo swapon /mnt/ci-swapfile
@@ -268,7 +268,7 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           build-args: |
             CUDA_ARCHITECTURES=${{ steps.meta.outputs.cuda_architectures }}
-            CUDA_JOBS=2
+            CUDA_JOBS=1
             JOBS=4
             RUN_TESTS=${{ steps.meta.outputs.run_tests }}
             TEST_JOBS=2

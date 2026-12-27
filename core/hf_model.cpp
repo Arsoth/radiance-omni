@@ -54,7 +54,7 @@
 extern char** environ;
 
 #ifndef RAD_OMNI_ENGINE_SEMVER
-#define RAD_OMNI_ENGINE_SEMVER "3.2.0"
+#define RAD_OMNI_ENGINE_SEMVER "3.3.0"
 #endif
 #endif
 
