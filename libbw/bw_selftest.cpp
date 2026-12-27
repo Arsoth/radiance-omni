@@ -15290,6 +15290,8 @@ void test_v320_kv_rot_and_parity(const LoadedPlugin& bw, const LoadedPlugin& ref
         { "attn_rot_gqa4_hd32_i64r",           1,  24,  32,  4, 1, 16, RAD_I6_4R, "i6-4r", 0, false },
         { "attn_rot_gqa1_hd64_i64r",           1,  24,  64,  1, 2, 16, RAD_I6_4R, "i6-4r", 0, false },
         { "attn_rot_gqa16_hd128_i64r",         1,  48, 128, 16, 1, 16, RAD_I6_4R, "i6-4r", 0, false },
+        { "attn_rot_gqa16_hd128_tail23_i64r",  1,  23, 128, 16, 2, 16, RAD_I6_4R, "i6-4r", 0, false },
+        { "attn_rot_gqa8_hd128_tail29_i64r",   1,  29, 128,  8, 2, 16, RAD_I6_4R, "i6-4r", 0, false },
         { "attn_rot_gqa8_hd256_i64r",          1,  36, 256,  8, 1,  4, RAD_I6_4R, "i6-4r", 0, true  },
         { "attn_rot_gqa8_hd512_i64r",          1,  20, 512,  8, 1,  4, RAD_I6_4R, "i6-4r", 0, false },
         { "attn_tc64_q8_i64r",                 8,  24,  64,  4, 1, 16, RAD_I6_4R, "i6-4r", 0, false },
@@ -17419,6 +17421,338 @@ void test_v330_abi53_parity(const LoadedPlugin& bw, const LoadedPlugin& ref, cud
             ok16 = ok16 && launch_bw_ok(bw, "bw_act_mul", ba16, s) && dy.download(hy16_bw.data());
             const double err16 = bf16_ulp_check(hy16_ref, hy16_bw, 2.0, 1e-3);
             report("v330_act_mul_sigmoid_bf16", "act_mul", ok16 && err16 <= 1.0, err16, 1.0);
+        }
+    }
+
+    /* 16. v3.3.0 PR E: gram_accum (bf16/fp8a8/i8a8 + upper + double-accum) and
+     *     gemma4_audio (rel_sinusoid, conv2d, attn_local_rel). */
+    {
+        /* 16a. gram_accum (bf16 full + upper=1, fp8a8, i8a8) */
+        const auto* k_ga = bw.find_kernel("bw_gram_accum");
+        bool ga_shape_ok = k_ga && k_ga->opd_shape != nullptr;
+        if (ga_shape_ok) {
+            RadParam p_bf[] = { P_I("M", 16), P_I("n", 64), P_I("group", 128), P_S("dtype", "bf16") };
+            RadOpdDesc d0{}, d1{}, d2{};
+            ga_shape_ok = (k_ga->opd_shape(p_bf, 4, 0, &d0) == RAD_OK && d0.dtype == RAD_BF16 && d0.shape[0] == 16 && d0.shape[1] == 64)
+                       && (k_ga->opd_shape(p_bf, 4, 1, &d1) == RAD_OK && (d1.flags & RAD_OPD_F_ABSENT) != 0)
+                       && (k_ga->opd_shape(p_bf, 4, 2, &d2) == RAD_OK && d2.dtype == RAD_F32 && d2.shape[0] == 64 && d2.shape[1] == 64);
+        }
+        const int64_t M = 37, N = 72;
+        std::vector<uint16_t> hx_bf(M * N);
+        for (auto& v : hx_bf) v = rad_f32_to_bf16(dist(rng) * 0.5f);
+        std::vector<float> hh_ref(N * N, 0.25f), hh_bw(N * N, 0.25f);
+        RadParam pg_bf[] = { P_I("M", M), P_I("n", N), P_I("group", 128), P_S("dtype", "bf16"), P_I("upper", 0) };
+        RadTensor rt_bf[] = { make_2d(hx_bf.data(), RAD_BF16, M, N), RadTensor{}, make_2d(hh_ref.data(), RAD_F32, N, N) };
+        RadArgs ra_bf { rt_bf, 3, pg_bf, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok_bf = ga_shape_ok && launch_ref_ok(ref, "gram_accum", ra_bf) && launch_ref_ok(ref, "gram_accum", ra_bf);
+        if (g_dry_run) {
+            report("v330_gram_accum_bf16", "gram_accum", ok_bf, 0.0, 1.0);
+        } else {
+            DevBuf dx(hx_bf.size() * 2), dh(hh_bw.size() * 4);
+            ok_bf = ok_bf && dx.upload(hx_bf.data()) && dh.upload(hh_bw.data());
+            RadTensor bt_bf[] = { make_2d(dx.ptr, RAD_BF16, M, N), RadTensor{}, make_2d(dh.ptr, RAD_F32, N, N) };
+            RadArgs ba_bf { bt_bf, 3, pg_bf, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            RadTensor bt_bad[] = { make_2d(dx.ptr, RAD_BF16, M, N), make_2d(dh.ptr, RAD_F32, M, 1), make_2d(dh.ptr, RAD_F32, N, N) };
+            RadArgs ba_bad { bt_bad, 3, pg_bf, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok_bf = ok_bf && k_ga && k_ga->launch(&ba_bad, s) == RAD_E_INVAL &&
+                    launch_bw_ok(bw, "bw_gram_accum", ba_bf, s) &&
+                    launch_bw_ok(bw, "bw_gram_accum", ba_bf, s) &&
+                    dh.download(hh_bw.data());
+            double max_err = 0.0;
+            for (size_t i = 0; i < hh_ref.size(); ++i)
+                max_err = std::max(max_err, static_cast<double>(std::fabs(hh_ref[i] - hh_bw[i])));
+            report("v330_gram_accum_bf16", "gram_accum", ok_bf && max_err <= 1e-3, max_err, 1e-3);
+        }
+
+        const int64_t G = 32, ngrp = (N + G - 1) / G;
+        std::vector<uint8_t> hx_fp8(M * N);
+        std::vector<int8_t>  hx_i8(M * N);
+        std::vector<float>   hsc(M * ngrp);
+        for (size_t i = 0; i < hx_fp8.size(); ++i) {
+            const float fv = dist(rng) * 2.0f;
+            hx_fp8[i] = rad_f32_to_fp8e4m3(fv);
+            hx_i8[i]  = static_cast<int8_t>(std::max(-127, std::min(127, static_cast<int>(std::lrint(fv * 32.0f)))));
+        }
+        for (auto& sv : hsc) sv = 0.01f + 0.05f * std::fabs(dist(rng));
+
+        std::vector<float> h_up_ref(N * N, 0.0f), h_up_bw(N * N, 0.0f);
+        RadParam pg_fp8[] = { P_I("M", M), P_I("n", N), P_I("group", G), P_S("dtype", "fp8a8"), P_I("upper", 1) };
+        RadTensor rt_fp8[] = { make_2d(hx_fp8.data(), RAD_F8E4M3, M, N), make_2d(hsc.data(), RAD_F32, M, ngrp), make_2d(h_up_ref.data(), RAD_F32, N, N) };
+        RadArgs ra_fp8 { rt_fp8, 3, pg_fp8, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok_fp8 = launch_ref_ok(ref, "gram_accum", ra_fp8);
+        if (g_dry_run) {
+            report("v330_gram_accum_fp8a8_upper", "gram_accum", ok_fp8, 0.0, 1.0);
+        } else {
+            DevBuf dx(hx_fp8.size()), ds(hsc.size() * 4), dh(h_up_bw.size() * 4);
+            ok_fp8 = ok_fp8 && dx.upload(hx_fp8.data()) && ds.upload(hsc.data()) && dh.upload(h_up_bw.data());
+            RadTensor bt_fp8[] = { make_2d(dx.ptr, RAD_F8E4M3, M, N), make_2d(ds.ptr, RAD_F32, M, ngrp), make_2d(dh.ptr, RAD_F32, N, N) };
+            RadArgs ba_fp8 { bt_fp8, 3, pg_fp8, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok_fp8 = ok_fp8 && launch_bw_ok(bw, "bw_gram_accum", ba_fp8, s) && dh.download(h_up_bw.data());
+            double max_err = 0.0;
+            for (int64_t r = 0; r < N; ++r)
+                for (int64_t c = r; c < N; ++c)
+                    max_err = std::max(max_err, static_cast<double>(std::fabs(h_up_ref[r * N + c] - h_up_bw[r * N + c])));
+            report("v330_gram_accum_fp8a8_upper", "gram_accum", ok_fp8 && max_err <= 1e-3, max_err, 1e-3);
+        }
+
+        std::vector<float> h_i8_ref(N * N, 0.0f), h_i8_bw(N * N, 0.0f);
+        RadParam pg_i8[] = { P_I("M", M), P_I("n", N), P_I("group", G), P_S("dtype", "i8a8"), P_I("upper", 0) };
+        RadTensor rt_i8[] = { make_2d(hx_i8.data(), RAD_I8, M, N), make_2d(hsc.data(), RAD_F32, M, ngrp), make_2d(h_i8_ref.data(), RAD_F32, N, N) };
+        RadArgs ra_i8 { rt_i8, 3, pg_i8, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok_i8 = launch_ref_ok(ref, "gram_accum", ra_i8);
+        if (g_dry_run) {
+            report("v330_gram_accum_i8a8", "gram_accum", ok_i8, 0.0, 1.0);
+        } else {
+            DevBuf dx(hx_i8.size()), ds(hsc.size() * 4), dh(h_i8_bw.size() * 4);
+            ok_i8 = ok_i8 && dx.upload(hx_i8.data()) && ds.upload(hsc.data()) && dh.upload(h_i8_bw.data());
+            RadTensor bt_i8[] = { make_2d(dx.ptr, RAD_I8, M, N), make_2d(ds.ptr, RAD_F32, M, ngrp), make_2d(dh.ptr, RAD_F32, N, N) };
+            RadArgs ba_i8 { bt_i8, 3, pg_i8, 5, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok_i8 = ok_i8 && launch_bw_ok(bw, "bw_gram_accum", ba_i8, s) && dh.download(h_i8_bw.data());
+            double max_err = 0.0;
+            for (size_t i = 0; i < h_i8_ref.size(); ++i)
+                max_err = std::max(max_err, static_cast<double>(std::fabs(h_i8_ref[i] - h_i8_bw[i])));
+            report("v330_gram_accum_i8a8", "gram_accum", ok_i8 && max_err <= 2e-2, max_err, 2e-2);
+        }
+    }
+
+    {
+        /* 16b. rel_sinusoid (Gemma 4 audio relative-position sinusoid table) */
+        const auto* k_rs = bw.find_kernel("bw_rel_sinusoid");
+        const int64_t M = 16, N = 128;
+        RadParam prs[] = { P_I("M", M), P_I("n", N), P_F("max_timescale", 10000.0), P_S("dtype", "bf16") };
+        bool rs_shape_ok = k_rs && k_rs->opd_shape != nullptr;
+        if (rs_shape_ok) {
+            RadOpdDesc d0{};
+            rs_shape_ok = (k_rs->opd_shape(prs, 4, 0, &d0) == RAD_OK && d0.dtype == RAD_BF16 && d0.shape[0] == M && d0.shape[1] == N);
+        }
+        std::vector<uint16_t> hy_ref(M * N, 0), hy_bw(M * N, 0);
+        RadTensor rt[] = { make_2d(hy_ref.data(), RAD_BF16, M, N) };
+        RadArgs ra { rt, 1, prs, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok = rs_shape_ok && launch_ref_ok(ref, "rel_sinusoid", ra);
+        if (g_dry_run) {
+            report("v330_rel_sinusoid_bf16", "rel_sinusoid", ok, 0.0, 1.0);
+        } else {
+            DevBuf dy(hy_bw.size() * 2);
+            RadTensor bt[] = { make_2d(dy.ptr, RAD_BF16, M, N) };
+            RadArgs ba { bt, 1, prs, 4, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok = ok && launch_bw_ok(bw, "bw_rel_sinusoid", ba, s) && dy.download(hy_bw.data());
+            const double ratio = bf16_ulp_check(hy_ref, hy_bw, 2.0, 1e-3);
+            report("v330_rel_sinusoid_bf16", "rel_sinusoid", ok && ratio <= 1.0, ratio, 1.0);
+        }
+    }
+
+    {
+        /* 16c. conv2d (Gemma 4 audio subsampler + valid mask + bias + gelu) */
+        const auto* k_c2 = bw.find_kernel("bw_conv2d");
+        const int64_t T = 16, W = 16, cin = 2, cout = 4, kh = 3, kw = 3, st = 2, pad = 1;
+        const int64_t To = (T / 2), Wo = (W + 2 * pad - kw) / st + 1;
+        std::vector<uint16_t> hx(T * W * cin), hw(cout * cin * kh * kw), hb(cout);
+        for (auto& v : hx) v = rad_f32_to_bf16(dist(rng) * 0.5f);
+        for (auto& v : hw) v = rad_f32_to_bf16(dist(rng) * 0.3f);
+        for (auto& v : hb) v = rad_f32_to_bf16(dist(rng) * 0.1f);
+        std::vector<int32_t> hcu = { 0, 8, 16 };
+        std::vector<int32_t> hval(T, 1);
+        hval[3] = 0; hval[11] = 0;
+        std::vector<uint16_t> hy_ref(To * Wo * cout, 0), hy_bw(To * Wo * cout, 0);
+        RadParam pc2[] = {
+            P_I("M", T), P_I("width", W), P_I("cin", cin), P_I("cout", cout),
+            P_I("kh", kh), P_I("kw", kw), P_I("stride", st), P_I("pad", pad),
+            P_I("cu_div", 1), P_I("valid_stride", 1), P_S("dtype", "bf16"),
+            P_I("t_last", 0), P_S("act", "gelu"), P_I("stride_w", st), P_I("groups", 1)
+        };
+        bool c2_shape_ok = k_c2 && k_c2->opd_shape != nullptr;
+        if (c2_shape_ok) {
+            RadOpdDesc d4{};
+            c2_shape_ok = (k_c2->opd_shape(pc2, 15, 4, &d4) == RAD_OK && d4.dtype == RAD_BF16 && d4.shape[0] == To && d4.shape[1] == Wo * cout);
+        }
+        RadTensor rt[] = {
+            make_2d(hx.data(), RAD_BF16, T, W * cin),
+            make_4d(hw.data(), RAD_BF16, cout, cin, kh, kw),
+            make_1d(hcu.data(), RAD_I32, 3),
+            make_1d(hval.data(), RAD_I32, T),
+            make_2d(hy_ref.data(), RAD_BF16, To, Wo * cout),
+            make_1d(hb.data(), RAD_BF16, cout)
+        };
+        RadArgs ra { rt, 6, pc2, 15, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok = c2_shape_ok && launch_ref_ok(ref, "conv2d", ra);
+        if (g_dry_run) {
+            report("v330_conv2d_bf16_audio", "conv2d", ok, 0.0, 1.0);
+        } else {
+            DevBuf dx(hx.size() * 2), dw(hw.size() * 2), dcu(3 * 4), dv(T * 4), dy(hy_bw.size() * 2), db(cout * 2);
+            ok = ok && dx.upload(hx.data()) && dw.upload(hw.data()) && dcu.upload(hcu.data()) &&
+                 dv.upload(hval.data()) && db.upload(hb.data());
+            RadTensor bt[] = {
+                make_2d(dx.ptr, RAD_BF16, T, W * cin),
+                make_4d(dw.ptr, RAD_BF16, cout, cin, kh, kw),
+                make_1d(dcu.ptr, RAD_I32, 3),
+                make_1d(dv.ptr, RAD_I32, T),
+                make_2d(dy.ptr, RAD_BF16, To, Wo * cout),
+                make_1d(db.ptr, RAD_BF16, cout)
+            };
+            RadArgs ba { bt, 6, pc2, 15, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok = ok && launch_bw_ok(bw, "bw_conv2d", ba, s) && dy.download(hy_bw.data());
+            const double ratio = bf16_ulp_check(hy_ref, hy_bw, 2.0, 1e-2);
+            report("v330_conv2d_bf16_audio", "conv2d", ok && ratio <= 1.0, ratio, 1.0);
+        }
+    }
+
+    {
+        /* 16d. attn_local_rel (Gemma 4 audio USM conformer local attention, H=8, HD=128, L=11) */
+        const auto* k_alr = bw.find_kernel("bw_attn_local_rel");
+        const int64_t T = 20, H = 8, D = 128, L = 11, cdiv = 4;
+        const int64_t W = H * D;
+        std::vector<uint16_t> hq(T * W), hk(T * W), hv(T * W), hrk((L + 1) * W), hpds(D);
+        for (auto& v : hq)   v = rad_f32_to_bf16(dist(rng) * 0.4f);
+        for (auto& v : hk)   v = rad_f32_to_bf16(dist(rng) * 0.4f);
+        for (auto& v : hv)   v = rad_f32_to_bf16(dist(rng) * 0.4f);
+        for (auto& v : hrk)  v = rad_f32_to_bf16(dist(rng) * 0.3f);
+        for (auto& v : hpds) v = rad_f32_to_bf16(dist(rng) * 0.5f);
+        std::vector<int32_t> hcu = { 0, 32, 80 };
+        std::vector<uint16_t> ho_ref(T * W, 0), ho_bw(T * W, 0);
+        RadParam palr[] = {
+            P_I("M", T * cdiv), P_I("head_dim", D), P_I("n_head", H),
+            P_I("left", L), P_I("right", 0), P_F("softcap", 50.0),
+            P_I("cu_div", cdiv), P_S("dtype", "bf16")
+        };
+        bool alr_shape_ok = k_alr && k_alr->opd_shape != nullptr;
+        if (alr_shape_ok) {
+            RadOpdDesc d6{};
+            alr_shape_ok = (k_alr->opd_shape(palr, 8, 6, &d6) == RAD_OK && d6.dtype == RAD_BF16 && d6.shape[0] == T && d6.shape[1] == W);
+        }
+        RadTensor rt[] = {
+            make_2d(hq.data(), RAD_BF16, T, W), make_2d(hk.data(), RAD_BF16, T, W),
+            make_2d(hv.data(), RAD_BF16, T, W), make_2d(hrk.data(), RAD_BF16, L + 1, W),
+            make_1d(hpds.data(), RAD_BF16, D),  make_1d(hcu.data(), RAD_I32, 3),
+            make_2d(ho_ref.data(), RAD_BF16, T, W)
+        };
+        RadArgs ra { rt, 7, palr, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok = alr_shape_ok && launch_ref_ok(ref, "attn_local_rel", ra);
+        if (g_dry_run) {
+            report("v330_attn_local_rel_bf16", "attn_local_rel", ok, 0.0, 1.0);
+        } else {
+            DevBuf dq(hq.size() * 2), dk(hk.size() * 2), dv(hv.size() * 2), drk(hrk.size() * 2),
+                   dpds(D * 2), dcu(3 * 4), dout(ho_bw.size() * 2);
+            ok = ok && dq.upload(hq.data()) && dk.upload(hk.data()) && dv.upload(hv.data()) &&
+                 drk.upload(hrk.data()) && dpds.upload(hpds.data()) && dcu.upload(hcu.data());
+            RadTensor bt[] = {
+                make_2d(dq.ptr, RAD_BF16, T, W), make_2d(dk.ptr, RAD_BF16, T, W),
+                make_2d(dv.ptr, RAD_BF16, T, W), make_2d(drk.ptr, RAD_BF16, L + 1, W),
+                make_1d(dpds.ptr, RAD_BF16, D),  make_1d(dcu.ptr, RAD_I32, 3),
+                make_2d(dout.ptr, RAD_BF16, T, W)
+            };
+            RadArgs ba { bt, 7, palr, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            RadParam pbad[8];
+            std::memcpy(pbad, palr, sizeof palr);
+            pbad[4] = P_I("right", 1);
+            RadArgs ba_bad = ba; ba_bad.p = pbad;
+            ok = ok && k_alr && k_alr->launch(&ba_bad, s) == RAD_E_UNSUPPORTED &&
+                 launch_bw_ok(bw, "bw_attn_local_rel", ba, s) && dout.download(ho_bw.data());
+            const double ratio = bf16_ulp_check(ho_ref, ho_bw, 2.0, 1e-2);
+            report("v330_attn_local_rel_bf16", "attn_local_rel", ok && ratio <= 1.0, ratio, 1.0);
+        }
+    }
+
+    {
+        /* 16e. conv2d edge case: t_last=1, stride_w!=stride, act=none, bias=null, valid=null,
+         * trailing empty cu_seqlens segment with To > T/st (cu=[0,4,4], kh=1, pad=1, st=2 -> To=3). */
+        const auto* k_c2 = bw.find_kernel("bw_conv2d");
+        const int64_t T = 4, W = 6, cin = 2, cout = 4, kh = 1, kw = 3, st = 2, sw = 1, pad = 1;
+        const int64_t To = (T + 2 * pad - kh) / st + 1; /* 3 > T/st = 2 */
+        const int64_t Wo = (W + 2 * pad - kw) / sw + 1; /* 6 */
+        std::vector<uint16_t> hx(T * W * cin), hw(cout * cin * kw * kh);
+        for (auto& v : hx) v = rad_f32_to_bf16(dist(rng) * 0.5f);
+        for (auto& v : hw) v = rad_f32_to_bf16(dist(rng) * 0.3f);
+        std::vector<int32_t> hcu = { 0, 4, 4 };
+        std::vector<uint16_t> hy_ref(To * Wo * cout, 0), hy_bw(To * Wo * cout, 0);
+        RadParam pc2[] = {
+            P_I("M", T), P_I("width", W), P_I("cin", cin), P_I("cout", cout),
+            P_I("kh", kh), P_I("kw", kw), P_I("stride", st), P_I("stride_w", sw),
+            P_I("pad", pad), P_I("cu_div", 1), P_I("valid_stride", 1),
+            P_I("t_last", 1), P_I("groups", 1), P_S("act", "none"), P_S("dtype", "bf16")
+        };
+        bool shape_ok = k_c2 && k_c2->opd_shape != nullptr;
+        if (shape_ok) {
+            RadOpdDesc d4{};
+            shape_ok = (k_c2->opd_shape(pc2, 15, 4, &d4) == RAD_OK && d4.shape[0] == To && d4.shape[1] == Wo * cout);
+            /* Negative-numerator shape rejection (T=2, kh=3, st=2, pad=0 -> To must be rejected). */
+            RadParam pbad[15];
+            std::memcpy(pbad, pc2, sizeof pc2);
+            pbad[0] = P_I("M", 2); pbad[4] = P_I("kh", 3); pbad[8] = P_I("pad", 0);
+            shape_ok = shape_ok && (k_c2->opd_shape(pbad, 15, 4, &d4) == RAD_E_UNSUPPORTED);
+        }
+        RadTensor rt[] = {
+            make_2d(hx.data(), RAD_BF16, T, W * cin),
+            make_1d(hw.data(), RAD_BF16, cout * cin * kw * kh),
+            make_1d(hcu.data(), RAD_I32, 3),
+            RadTensor{},
+            make_2d(hy_ref.data(), RAD_BF16, To, Wo * cout),
+            RadTensor{}
+        };
+        RadArgs ra { rt, 6, pc2, 15, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok = shape_ok && launch_ref_ok(ref, "conv2d", ra);
+        if (g_dry_run) {
+            report("v330_conv2d_bf16_tlast_emptyseg", "conv2d", ok, 0.0, 1.0);
+        } else {
+            DevBuf dx(hx.size() * 2), dw(hw.size() * 2), dcu(3 * 4), dy(hy_bw.size() * 2);
+            ok = ok && dx.upload(hx.data()) && dw.upload(hw.data()) && dcu.upload(hcu.data());
+            RadTensor bt[] = {
+                make_2d(dx.ptr, RAD_BF16, T, W * cin),
+                make_1d(dw.ptr, RAD_BF16, cout * cin * kw * kh),
+                make_1d(dcu.ptr, RAD_I32, 3),
+                RadTensor{},
+                make_2d(dy.ptr, RAD_BF16, To, Wo * cout),
+                RadTensor{}
+            };
+            RadArgs ba { bt, 6, pc2, 15, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok = ok && launch_bw_ok(bw, "bw_conv2d", ba, s) && dy.download(hy_bw.data());
+            const double ratio = bf16_ulp_check(hy_ref, hy_bw, 2.0, 1e-2);
+            report("v330_conv2d_bf16_tlast_emptyseg", "conv2d", ok && ratio <= 1.0, ratio, 1.0);
+        }
+    }
+
+    {
+        /* 16f. attn_local_rel D=256 (HD_ITERS=8) with empty segment in cu_seqlens. */
+        const auto* k_alr = bw.find_kernel("bw_attn_local_rel");
+        const int64_t T = 10, H = 2, D = 256, L = 5;
+        const int64_t W = H * D;
+        std::vector<uint16_t> hq(T * W), hk(T * W), hv(T * W), hrk((L + 1) * W), hpds(D);
+        for (auto& v : hq)   v = rad_f32_to_bf16(dist(rng) * 0.3f);
+        for (auto& v : hk)   v = rad_f32_to_bf16(dist(rng) * 0.3f);
+        for (auto& v : hv)   v = rad_f32_to_bf16(dist(rng) * 0.3f);
+        for (auto& v : hrk)  v = rad_f32_to_bf16(dist(rng) * 0.2f);
+        for (auto& v : hpds) v = rad_f32_to_bf16(dist(rng) * 0.5f);
+        std::vector<int32_t> hcu = { 0, 4, 4, 10 };
+        std::vector<uint16_t> ho_ref(T * W, 0), ho_bw(T * W, 0);
+        RadParam palr[] = {
+            P_I("M", T), P_I("head_dim", D), P_I("n_head", H),
+            P_I("left", L), P_I("right", 0), P_F("softcap", 50.0),
+            P_I("cu_div", 1), P_S("dtype", "bf16")
+        };
+        RadTensor rt[] = {
+            make_2d(hq.data(), RAD_BF16, T, W), make_2d(hk.data(), RAD_BF16, T, W),
+            make_2d(hv.data(), RAD_BF16, T, W), make_2d(hrk.data(), RAD_BF16, L + 1, W),
+            make_1d(hpds.data(), RAD_BF16, D),  make_1d(hcu.data(), RAD_I32, 4),
+            make_2d(ho_ref.data(), RAD_BF16, T, W)
+        };
+        RadArgs ra { rt, 7, palr, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
+        bool ok = (k_alr != nullptr) && launch_ref_ok(ref, "attn_local_rel", ra);
+        if (g_dry_run) {
+            report("v330_attn_local_rel_d256_emptyseg", "attn_local_rel", ok, 0.0, 1.0);
+        } else {
+            DevBuf dq(hq.size() * 2), dk(hk.size() * 2), dv(hv.size() * 2), drk(hrk.size() * 2),
+                   dpds(D * 2), dcu(4 * 4), dout(ho_bw.size() * 2);
+            ok = ok && dq.upload(hq.data()) && dk.upload(hk.data()) && dv.upload(hv.data()) &&
+                 drk.upload(hrk.data()) && dpds.upload(hpds.data()) && dcu.upload(hcu.data());
+            RadTensor bt[] = {
+                make_2d(dq.ptr, RAD_BF16, T, W), make_2d(dk.ptr, RAD_BF16, T, W),
+                make_2d(dv.ptr, RAD_BF16, T, W), make_2d(drk.ptr, RAD_BF16, L + 1, W),
+                make_1d(dpds.ptr, RAD_BF16, D),  make_1d(dcu.ptr, RAD_I32, 4),
+                make_2d(dout.ptr, RAD_BF16, T, W)
+            };
+            RadArgs ba { bt, 7, palr, 8, nullptr, 0, nullptr, 0, 1, -1, 0 };
+            ok = ok && launch_bw_ok(bw, "bw_attn_local_rel", ba, s) && dout.download(ho_bw.data());
+            const double ratio = bf16_ulp_check(ho_ref, ho_bw, 2.0, 1e-2);
+            report("v330_attn_local_rel_d256_emptyseg", "attn_local_rel", ok && ratio <= 1.0, ratio, 1.0);
         }
     }
 }

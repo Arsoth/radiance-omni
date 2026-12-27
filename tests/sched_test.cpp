@@ -16355,3 +16355,221 @@ TEST(async_prefill_flush_clear_and_zero_step_allocs) {
     CHECK_EQ(ev1.queries, queries_before);
     CHECK_EQ(f.sch.take_retired_tps_events(retired, 4), 0);
 }
+
+#ifdef RAD_OMNI_ONLY
+/* OMNI-ONLY — DO NOT UPSTREAM: deterministic verification of CausalDflashEwma online
+ * E[tokens(d)]/step_ms(d) adaptive draft depth (d in {3, 5, 7}) for causal DFlash2 drafters. */
+TEST(causal_dflash2_ewma_adaptive_depth) {
+    /* Deterministic seeded geometric acceptance generator (exact unbiased right-censored trials). */
+    auto step_sim = [](CausalDflashEwma& ew, int active_c, double true_alpha,
+                       double ms3, double ms5, double ms7, uint64_t& rng) -> int {
+        const int d = ew.select_depth(active_c);
+        int succ = 0, trials = 0;
+        for (int s = 0; s < active_c; ++s) {
+            int acc = 0;
+            for (int k = 0; k < d; ++k) {
+                rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+                const double u = (double)((rng >> 11) & ((1ull << 53) - 1ull)) / (double)(1ull << 53);
+                if (u < true_alpha) ++acc;
+                else break;
+            }
+            succ   += acc;
+            trials += (acc < d) ? (acc + 1) : d;
+        }
+        const double ms = (d <= 3) ? ms3 : ((d <= 5) ? ms5 : ms7);
+        ew.observe_step(active_c, d, succ, trials, ms);
+        return d;
+    };
+
+    /* 1. High acceptance (alpha = 0.85, c = 1): smoothly ramps 3 -> 5 -> 7! */
+    {
+        CausalDflashEwma ew;
+        ew.configure(/*min_d=*/1, /*max_d=*/7, /*moe=*/true, /*tiered=*/false);
+        REQUIRE(ew.enabled);
+        CHECK_EQ(ew.n_cands, 3);
+        CHECK_EQ(ew.cands[0], 3);
+        CHECK_EQ(ew.cands[1], 5);
+        CHECK_EQ(ew.cands[2], 7);
+        CHECK_EQ(ew.select_depth(1), 3);
+
+        uint64_t rng = 0x123456789abcdef0ull;
+        bool saw3 = false, saw5 = false, saw7 = false;
+        int prev_d = 3;
+        bool skipped_rung = false;
+        for (int step = 0; step < 80; ++step) {
+            const int d = step_sim(ew, /*c=*/1, /*alpha=*/0.85, 11.8, 13.0, 14.2, rng);
+            if (d == 3) saw3 = true;
+            if (d == 5) saw5 = true;
+            if (d == 7) saw7 = true;
+            if (d == 7 && prev_d == 3) skipped_rung = true;
+            prev_d = d;
+        }
+        CHECK(saw3);
+        CHECK(saw5);
+        CHECK(saw7);
+        CHECK(!skipped_rung);              /* must ramp 3 -> 5 -> 7, never jump 3 -> 7 */
+        CHECK_EQ(ew.select_depth(1), 7);   /* settles cleanly at d=7 */
+        CHECK(ew.bucket_alpha(0) > 0.78 && ew.bucket_alpha(0) < 0.92);
+
+        /* 1b. Now acceptance drops sharply to alpha = 0.35 -> drops back to d=3! */
+        for (int step = 0; step < 60; ++step) {
+            (void)step_sim(ew, /*c=*/1, /*alpha=*/0.35, 11.8, 13.0, 14.2, rng);
+        }
+        CHECK_EQ(ew.select_depth(1), 3);
+        CHECK(ew.bucket_alpha(0) > 0.25 && ew.bucket_alpha(0) < 0.45);
+    }
+
+    /* 2. Low acceptance (alpha = 0.35, c = 1) holds at d=3 from the start (0 spurious switches). */
+    {
+        CausalDflashEwma ew;
+        ew.configure(1, 7, /*moe=*/true, /*tiered=*/false);
+        uint64_t rng = 0xfedcba9876543210ull;
+        for (int step = 0; step < 60; ++step) {
+            const int d = step_sim(ew, /*c=*/1, /*alpha=*/0.35, 11.8, 13.0, 14.2, rng);
+            CHECK_EQ(d, 3);
+        }
+        CHECK_EQ(ew.switches, (int64_t)0);
+    }
+
+    /* 3. High concurrency (c = 8) holds/drops to d=3 even at alpha = 0.90, while c=1 stays independent! */
+    {
+        CausalDflashEwma ew;
+        ew.configure(1, 7, /*moe=*/true, /*tiered=*/false);
+        uint64_t rng = 0x55aa55aa11223344ull;
+        for (int step = 0; step < 60; ++step) {
+            (void)step_sim(ew, /*c=*/1, /*alpha=*/0.88, 11.8, 13.0, 14.2, rng);
+        }
+        CHECK_EQ(ew.select_depth(1), 7);
+        /* Traffic spikes to c=8: immediately drops to d=3 on bucket 2. */
+        for (int step = 0; step < 30; ++step) {
+            const int d8 = step_sim(ew, /*c=*/8, /*alpha=*/0.90, 22.0, 29.0, 38.0, rng);
+            CHECK_EQ(d8, 3);
+        }
+        /* Traffic returns to c=1: bucket 0 retained its learned d=7! */
+        CHECK_EQ(ew.select_depth(1), 7);
+    }
+
+    /* 4. Expert-tiered paging holds/drops to d=3 even at c=1, alpha = 0.95! */
+    {
+        CausalDflashEwma ew;
+        ew.configure(1, 7, /*moe=*/true, /*tiered=*/true);
+        uint64_t rng = 0x9988776655443322ull;
+        for (int step = 0; step < 40; ++step) {
+            const int d = step_sim(ew, /*c=*/1, /*alpha=*/0.95, 25.0, 35.0, 48.0, rng);
+            CHECK_EQ(d, 3);
+        }
+        CHECK_EQ(ew.switches, (int64_t)0);
+    }
+
+    /* 5. Hysteresis prevents oscillation under noisy near-tie acceptance (d=3 vs d=5 tie). */
+    {
+        CausalDflashEwma ew;
+        ew.configure(1, 7, /*moe=*/true, /*tiered=*/false);
+        /* At alpha ~= 0.60 and ms=(11.8, 13.0, 14.2):
+         * E[tok(3)]/11.8 = 2.176/11.8 = 0.1844, E[tok(5)]/13.0 = 2.383/13.0 = 0.1833 (within 1%).
+         * Inject alternating noisy acceptance around 0.60; >=3% hysteresis + cooldown must avoid thrashing. */
+        int d_switches_after_warm = 0;
+        int prev_d = 3;
+        for (int step = 0; step < 120; ++step) {
+            const int d = ew.select_depth(1);
+            if (step > 12 && d != prev_d) ++d_switches_after_warm;
+            prev_d = d;
+            /* Deterministic alternating pattern with mean alpha = 0.60:
+             * 3 steps of (acc=1, trials=2) + 3 steps of (acc=2, trials=3) -> ratio 9/15 = 0.60 */
+            const int acc = ((step / 3) % 2 == 0) ? 1 : 2;
+            const int tr  = (acc < d) ? (acc + 1) : d;
+            const double ms = (d <= 3) ? 11.8 : ((d <= 5) ? 13.0 : 14.2);
+            ew.observe_step(1, d, acc, tr, ms);
+        }
+        CHECK(d_switches_after_warm <= 2);
+    }
+
+    /* 6. Capacity clamp: max_draft_depth < 7 strictly bounds candidates (GDP/KV safety). */
+    {
+        CausalDflashEwma ew5;
+        ew5.configure(1, 5, /*moe=*/true, /*tiered=*/false);
+        CHECK_EQ(ew5.n_cands, 2);
+        CHECK_EQ(ew5.cands[0], 3);
+        CHECK_EQ(ew5.cands[1], 5);
+        uint64_t rng = 0xabcdef0123456789ull;
+        for (int step = 0; step < 60; ++step) {
+            const int d = step_sim(ew5, 1, 0.95, 11.8, 12.5, 13.2, rng);
+            CHECK(d == 3 || d == 5);
+        }
+        CHECK_EQ(ew5.select_depth(1), 5);
+
+        CausalDflashEwma ew2;
+        ew2.configure(1, 2, /*moe=*/true, /*tiered=*/false);
+        CHECK_EQ(ew2.n_cands, 1);
+        CHECK_EQ(ew2.cands[0], 2);
+        CHECK_EQ(ew2.select_depth(1), 2);
+    }
+
+    /* 7. Measured step_ms latency cliff protection: if real ms(7) spikes on hardware,
+     *    controller steps back down from d=7 to d=5 even with high alpha! */
+    {
+        CausalDflashEwma ew;
+        ew.configure(1, 7, /*moe=*/true, /*tiered=*/false);
+        uint64_t rng = 0x13579bdf2468ace0ull;
+        /* First ramp to d=7 under normal latency */
+        for (int step = 0; step < 60; ++step) {
+            (void)step_sim(ew, 1, 0.85, 11.8, 13.0, 14.2, rng);
+        }
+        CHECK_EQ(ew.select_depth(1), 7);
+        /* Now d=7 hits a 22.0 ms latency cliff (E[7]/22.0 << E[5]/13.0): must drop back to d=5! */
+        for (int step = 0; step < 40; ++step) {
+            (void)step_sim(ew, 1, 0.85, 11.8, 13.0, 22.0, rng);
+        }
+        CHECK_EQ(ew.select_depth(1), 5);
+    }
+
+    /* 8. Transient >3x latency spike is ignored, while a sustained >3x cliff re-baselines cleanly
+     *    (never permanently locked out by kOutlierHi) and drops depth! */
+    {
+        CausalDflashEwma ew;
+        ew.configure(1, 7, /*moe=*/true, /*tiered=*/false);
+        uint64_t rng = 0x2468ace013579bdful;
+        for (int step = 0; step < 60; ++step) {
+            (void)step_sim(ew, 1, 0.85, 11.8, 13.0, 14.2, rng);
+        }
+        CHECK_EQ(ew.select_depth(1), 7);
+        const double ms7_before = ew.buckets[0].ms[2];
+        /* Single 10x transient spike (142 ms) must be rejected without corrupting ms(7). */
+        ew.observe_step(1, 7, 6, 7, 142.0);
+        CHECK_EQ(ew.buckets[0].ms[2], ms7_before);
+        /* An in-range sample resets the outlier streak. */
+        ew.observe_step(1, 7, 6, 7, 14.2);
+        CHECK_EQ(ew.buckets[0].ms_outlier_streak[2], 0);
+        /* Sustained 5x cliff (71.0 ms > 3 * 14.2 ms): after >= 3 consecutive outliers,
+         * re-baselines ms(7) and steps down from d=7! */
+        for (int step = 0; step < 30; ++step) {
+            (void)step_sim(ew, 1, 0.85, 11.8, 13.0, 71.0, rng);
+        }
+        CHECK(ew.buckets[0].ms[2] > 50.0);
+        CHECK_EQ(ew.select_depth(1), 5);
+    }
+
+    /* 9. Sustained >500 ms and >kMaxValidMs latency cliffs re-baseline cleanly (never locked out),
+     *    while a single >kMaxValidMs idle pause is ignored. */
+    {
+        CausalDflashEwma ew;
+        ew.configure(1, 7, /*moe=*/true, /*tiered=*/false);
+        uint64_t rng = 0x9988776655443322ull;
+        for (int step = 0; step < 60; ++step) {
+            (void)step_sim(ew, 1, 0.85, 11.8, 13.0, 14.2, rng);
+        }
+        CHECK_EQ(ew.select_depth(1), 7);
+        const double ms7_before = ew.buckets[0].ms[2];
+        /* Single 15s suspend/idle pause (> kMaxValidMs) must not corrupt ms(7). */
+        ew.observe_step(1, 7, 6, 7, 15000.0);
+        CHECK_EQ(ew.buckets[0].ms[2], ms7_before);
+        ew.observe_step(1, 7, 6, 7, 14.2);
+        /* Sustained 600 ms cliff on d=7 re-baselines and drops to d=5! */
+        for (int step = 0; step < 30; ++step) {
+            (void)step_sim(ew, 1, 0.85, 11.8, 13.0, 600.0, rng);
+        }
+        CHECK(ew.buckets[0].ms[2] > 500.0);
+        CHECK_EQ(ew.select_depth(1), 5);
+    }
+}
+#endif  /* RAD_OMNI_ONLY */

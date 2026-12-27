@@ -83,6 +83,7 @@ set(BW_CUDA_SRCS
   bw_spechub.cu
   bw_ml5.cu
   bw_sdsa.cu
+  bw_audio_gram.cu
 )
 
 if(RAD_CUDA_FOUND)

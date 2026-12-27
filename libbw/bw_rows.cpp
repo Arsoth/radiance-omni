@@ -705,6 +705,26 @@ static const RadOperandSpec oPixtralRope[] = { INOUT("qkv"), OPD("coord") };
 static const RadParamSpec   pEmbedAttn[]   = { P_INT("M"), P_INT("head_dim"), P_INT("gqa"), P_INT("causal"),
                                                P_INTO("max_seqlen"), P_STR("dtype"), P_F64O("scale") };
 static const RadOperandSpec oEmbedAttn[]   = { OPD("q"), OPD("k"), OPD("v"), OPD("cu_seqlens"), OUT("out") };
+
+/* GPTQ calibration Gram accumulator & Gemma-4 Audio conformer schemas (match abi/rad_op_schemas.h) */
+static const RadParamSpec   pGramAccum[]    = { P_INT("M"), P_INT("n"), P_INT("group"), P_STR("dtype"),
+                                                P_INTO("upper") };
+static const RadOperandSpec oGramAccum[]    = { OPD("a"), OPD_O("a_scale"), INOUT("h") };
+static const RadParamSpec   pRelSinusoid[]  = { P_INT("M"), P_INT("n"), P_F64O("max_timescale"),
+                                                P_STR("dtype") };
+static const RadOperandSpec oRelSinusoid[]  = { OUT("y") };
+static const RadParamSpec   pConv2d[]       = { P_INT("M"), P_INT("width"), P_INT("cin"), P_INT("cout"),
+                                                P_INT("kh"), P_INT("kw"), P_INT("stride"), P_INT("pad"),
+                                                P_INTO("cu_div"), P_INTO("valid_stride"), P_STR("dtype"),
+                                                P_INTO("t_last"), P_STRO("act"), P_INTO("stride_w"),
+                                                P_INTO("groups") };
+static const RadOperandSpec oConv2d[]       = { OPD("x"), WGT("w"), OPD("cu_seqlens"), OPD_O("valid"),
+                                                OUT("y"), WGT_O("b") };
+static const RadParamSpec   pAttnLocalRel[] = { P_INT("M"), P_INT("head_dim"), P_INT("n_head"),
+                                                P_INT("left"), P_INT("right"), P_F64("softcap"),
+                                                P_INTO("cu_div"), P_STR("dtype") };
+static const RadOperandSpec oAttnLocalRel[] = { OPD("q"), OPD("k"), OPD("v"), OPD("relk"), WGT("pds"),
+                                                OPD("cu_seqlens"), OUT("out") };
 static const RadParamSpec   pWindowOrder[]  = { P_INT("M"), P_INT("window") };
 static const RadOperandSpec oWindowOrder[]  = { OPD("crd"), OPD_O("cu"), OUT("idx"), OUT("inv"), OUT("pos"), OUT("cuw") };
 static const RadParamSpec   pTableAdd[]     = { P_INT("M"), P_INT("n"), P_INT("L"), P_STR("dtype") };
@@ -964,6 +984,10 @@ static const RadOpSchema kBwSchemas[] = {
     { "mqa_attn_sparse",                ARR(pMqaAttnSparse),      ARR(oMqaAttnSparse),      "Sparse MQA over selected physical slots (bf16/fp8_ds + optional o_q) on Blackwell sm_120." },
     { "pixtral_rope",                   ARR(pPixtralRope),        ARR(oPixtralRope),        "Pixtral 2D axial rotary with BF16 product rounding on Blackwell sm_120." },
     { "embed_attn",                     ARR(pEmbedAttn),          ARR(oEmbedAttn),          "Whole noncausal segment vision attention with dtype-rounded scores on Blackwell sm_120." },
+    { "gram_accum",                     ARR(pGramAccum),          ARR(oGramAccum),          "GPTQ calibration Gram matrix accumulation H += X^T X in FP32 on Blackwell sm_120." },
+    { "rel_sinusoid",                   ARR(pRelSinusoid),        ARR(oRelSinusoid),        "Sinusoidal relative-position table (Gemma 4 audio) on Blackwell sm_120." },
+    { "conv2d",                         ARR(pConv2d),             ARR(oConv2d),             "Segment-wise 2D convolution over (time, width) channels-innermost on Blackwell sm_120." },
+    { "attn_local_rel",                 ARR(pAttnLocalRel),       ARR(oAttnLocalRel),       "Local attention with relative-position keys and softcap (Gemma 4 audio) on Blackwell sm_120." },
 };
 
 /* ================================================================== constraint sets */
@@ -1764,6 +1788,27 @@ static const RadConstraint cMqaAttnSparse[] = {
     { "dtype",      RAD_C_IN, 0, "bf16,f16,f32" },
     { "kv_dtype",   RAD_C_IN, 0, "bf16,f16,f32,fp8_ds" },
 };
+static const RadConstraint cGramAccum[] = {
+    { "n",     RAD_C_GE, 1, nullptr },
+    { "dtype", RAD_C_IN, 0, "bf16,fp8a8,i8a8" },
+};
+static const RadConstraint cConv2d[] = {
+    { "width",  RAD_C_GE, 1, nullptr },
+    { "cin",    RAD_C_GE, 1, nullptr },
+    { "cout",   RAD_C_GE, 1, nullptr },
+    { "kh",     RAD_C_GE, 1, nullptr },
+    { "kw",     RAD_C_GE, 1, nullptr },
+    { "stride", RAD_C_GE, 1, nullptr },
+    { "dtype",  RAD_C_IN, 0, "bf16,f16,f32" },
+};
+static const RadConstraint cAttnLocalRel[] = {
+    { "head_dim", RAD_C_GE, 1,   nullptr },
+    { "head_dim", RAD_C_LE, 512, nullptr },
+    { "n_head",   RAD_C_GE, 1,   nullptr },
+    { "left",     RAD_C_GE, 0,   nullptr },
+    { "right",    RAD_C_EQ, 0,   nullptr },
+    { "dtype",    RAD_C_IN, 0,   "bf16,f16,f32" },
+};
 static const RadConstraint cPixtralRope[] = {
     { "M",        RAD_C_GE,  1, nullptr },
     { "head_dim", RAD_C_GE,  4, nullptr },
@@ -2137,6 +2182,14 @@ static const RadKernelInfo kBwKernels[] = {
     BW_ROW("bw_mqa_attn_sparse",                "mqa_attn_sparse",                "attn", "sm_120 sparse MQA (bf16/fp8_ds + o_q)", BW_PRIO_ONLY,       cMqaAttnSparse,  bw_rad_mqa_attn_sparse,             bw_shape_mqa_attn_sparse,             0),
     BW_ROW("bw_pixtral_rope",                   "pixtral_rope",                   "attn", "sm_120 Pixtral 2D axial RoPE",          BW_PRIO_ONLY,       cPixtralRope,    bw_rad_pixtral_rope,                bw_shape_pixtral_rope,                0),
     BW_ROW("bw_embed_attn",                     "embed_attn",                     "attn", "sm_120 noncausal vision embed attn",    BW_PRIO_ONLY,       cEmbedAttn,      bw_rad_embed_attn,                  bw_shape_embed_attn,                  0),
+    /* GPTQ calibration Gram accumulator & Gemma-4 Audio conformer ops (bw_audio_gram.cu) */
+    { "bw_gram_accum", "gram_accum", "quant", "sm_120 GPTQ Gram H += X^T X (FP32)", "any", "bf16,fp8a8,i8a8",
+      RAD_DOMAIN_DEVICE, BW_PRIO_ONLY, ARR(cGramAccum), nullptr, 0, nullptr,
+      bw_rad_gemm_init, bw_rad_gemm_fini, bw_rad_gram_accum, bw_rad_gemm_scratch, nullptr, nullptr,
+      bw_shape_gram_accum, nullptr, nullptr, 0 },
+    BW_ROW("bw_rel_sinusoid",                   "rel_sinusoid",                   "elem", "sm_120 sinusoidal rel-pos table",       BW_PRIO_ONLY,       cFloatDt,        bw_rad_rel_sinusoid,                bw_shape_rel_sinusoid,                0),
+    BW_ROW("bw_conv2d",                         "conv2d",                         "elem", "sm_120 segment-wise 2D convolution",    BW_PRIO_ONLY,       cConv2d,         bw_rad_conv2d,                      bw_shape_conv2d,                      0),
+    BW_ROW("bw_attn_local_rel",                 "attn_local_rel",                 "attn", "sm_120 local attn + rel-pos + softcap", BW_PRIO_ONLY,       cAttnLocalRel,   bw_rad_attn_local_rel,              bw_shape_attn_local_rel,              0),
 };
 
 extern "C" {

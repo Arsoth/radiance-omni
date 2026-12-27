@@ -298,6 +298,8 @@ struct ServerOptions {
      *                         (strictly zero host filesystem paths or secrets). */
     bool        defer_think_grammar = true;
     std::string resolved_defaults_json;
+    /* Live per-request supplier for /server_info["engine"]["speculation"]["causal_dflash2_ewma"]. */
+    std::function<std::string()> causal_dflash2_ewma_json;
 #endif
     /* The declared compute graph as JSON, for the Model view. A provider called per request, not
      * a string rendered once: the dump includes `OpInfo::issued`, which a pre-first-step snapshot

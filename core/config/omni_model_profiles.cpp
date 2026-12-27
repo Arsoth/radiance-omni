@@ -399,7 +399,7 @@ const std::vector<ModelDefaultProfile>& model_default_profiles() {
             ModelSamplingDefaults{ 1.0f, 1.0f, std::nullopt, 0.005f, std::nullopt },
             "NemoChonk official sampling default (T=1.0, top_p=1.0, min_p=0.005)",
             ModelDraftPolicy::MuseBlockVerify,
-            "Causal DFlash2 -> d=3 (block=4) + lossless draft-coupling=on + draft-verify=block (--num-speculative-tokens 7|15 overrides; MTP-3 unchanged)",
+            "Causal DFlash2 -> all-VRAM: d in {3,5,7} EWMA adaptive (cap=7) + lossless block verify; ExpertTiered: fixed d=3 + block verify (--draft-depth 3|7|fixed / --num-speculative-tokens N override; MTP-3 unchanged)",
             {},
             /*allow_tight_vram_i4r=*/false,
             /*kv_i6r_requires_h256_gqa6_12=*/false,

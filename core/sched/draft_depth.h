@@ -928,4 +928,261 @@ inline void draft_depth_block_decide(const DraftDepthCfg& cfg, int steps, int n,
         ++out_depth[greedy_idx[add_seq[s]]];
 }
 
+#ifdef RAD_OMNI_ONLY
+/* ================================================================== OMNI-ONLY — DO NOT UPSTREAM
+ * CausalDflashEwma -- Expected-Tokens/ms Online EWMA Adaptive Draft Depth (d in {3, 5, 7})
+ * for causal DFlash2 block drafters (e.g. NemoChonk-Nano-95B tlwu, is_causal=1).
+ *
+ * 100% LOSSLESS: depth d* is selected strictly BETWEEN steps from past committed verify outcomes
+ * and host steady_clock step latency (never inspecting current-step draft draws, Q laws, or
+ * target logits). Conditioned on step history F_{t-1}, d* is a constant, so target marginal
+ * token distributions are mathematically invariant under greedy, token-wise, traversal, and
+ * block verification.
+ *
+ * Per active concurrency bucket (c=1, c=2..3, c>=4):
+ *   - Tracks unbiased right-censored geometric MLE EWMA acceptance rate alpha:
+ *       trials_i = (acc_i < d_i) ? (acc_i + 1) : d_i,  succ_i = acc_i
+ *       E[succ] / E[trials] == alpha exactly for any depth d >= 1!
+ *   - Expected tokens per verify step: E[tokens(d)] = 1 + sum_{k=1..d} alpha^k.
+ *   - Tracks per-depth EWMA wall-clock verify step latency step_ms(d) (with outlier rejection
+ *     and MoE/dense cost-shape extrapolation for untimed depths).
+ *   - Selects d* = argmax_{d in cands} (E[tokens(d)] / est_step_ms(d)) subject to:
+ *       * strict capacity bound d <= max_draft_depth (respecting kv_draft, GDP state_copies,
+ *         RAD_MTP_COUPLE_MAX_ROUNDS, RAD_SCHED_MAX_SPEC);
+ *       * automatic floor lock to cands[0] (d=3) when active_decode_seqs >= 4 or expert_tiered;
+ *       * warmup (kWarmupSteps) + cooldown (kEvalInterval) + >=3% relative tok/s gain hysteresis;
+ *       * single-step upward ladder ramp (3 -> 5 -> 7) so intermediate latency is measured. */
+struct CausalDflashEwma {
+    static constexpr int    kMaxCands       = 3;
+    static constexpr int    kBuckets        = 3;
+    static constexpr int    kWarmupSteps    = 4;
+    static constexpr int    kEvalInterval   = 6;
+    static constexpr int    kMinMsSamples   = 3;
+    static constexpr double kAlphaGamma     = 0.90;   /* ~6.6-step half-life on (succ, trials) */
+    static constexpr double kMsGamma        = 0.85;   /* ~4.3-step half-life on step latency */
+    static constexpr double kPriorW         = 2.0;
+    static constexpr double kPriorAlpha     = 0.60;
+    static constexpr double kHystRel        = 0.03;   /* >= 3% relative tok/s gain to switch */
+    static constexpr double kMoeRowSlope    = 0.06;   /* prior latency slope per extra verify row (MoE) */
+    static constexpr double kDenseRowSlope  = 0.025;  /* prior latency slope per extra verify row (dense) */
+    static constexpr double kMaxValidMs        = 10000.0; /* single-step spike guard (sustained still re-baselines) */
+    static constexpr double kOutlierHi         = 3.0;
+    static constexpr double kOutlierLo         = 0.30;
+    static constexpr int    kOutlierRebaseline = 3;   /* consecutive outliers -> real regime shift */
+
+    struct Bucket {
+        double  ewma_succ   = 0.0;
+        double  ewma_trials = 0.0;
+        double  ms[kMaxCands]   = {};
+        int64_t ms_n[kMaxCands] = {};
+        int     ms_outlier_streak[kMaxCands] = {};
+        int     cur_ci      = 0;
+        int64_t steps       = 0;
+        int64_t since_eval  = 0;
+    };
+
+    bool    enabled        = false;
+    bool    is_moe         = true;
+    bool    expert_tiered  = false;
+    int     min_depth      = 1;
+    int     max_depth      = 7;
+    int     n_cands        = 0;
+    int     cands[kMaxCands] = {};
+    int     last_bucket    = 0;
+    int     current_depth  = 3;
+    int64_t total_steps    = 0;
+    int64_t switches       = 0;
+    Bucket  buckets[kBuckets] = {};
+
+    static int bucket_of(int active_decode_seqs) {
+        if (active_decode_seqs <= 1) return 0;
+        if (active_decode_seqs <= 3) return 1;
+        return 2;
+    }
+
+    static const char* bucket_label(int b) {
+        if (b == 0) return "c1";
+        if (b == 1) return "c2_3";
+        return "c4+";
+    }
+
+    void configure(int min_d, int max_d, bool moe, bool tiered) {
+        *this = CausalDflashEwma{};
+        if (max_d < 1) return;
+        const int cap = max_d > RAD_MTP_COUPLE_MAX_ROUNDS ? (int)RAD_MTP_COUPLE_MAX_ROUNDS : max_d;
+        min_depth     = min_d < 1 ? 1 : (min_d > cap ? cap : min_d);
+        max_depth     = cap;
+        is_moe        = moe;
+        expert_tiered = tiered;
+
+        static constexpr int kLadder[kMaxCands] = { 3, 5, 7 };
+        n_cands = 0;
+        for (int i = 0; i < kMaxCands; ++i) {
+            if (kLadder[i] >= min_depth && kLadder[i] <= max_depth)
+                cands[n_cands++] = kLadder[i];
+        }
+        if (n_cands == 0) {
+            cands[n_cands++] = max_depth;
+        }
+        current_depth = cands[0];
+        enabled = true;
+    }
+
+    int cand_index(int d) const {
+        for (int i = 0; i < n_cands; ++i)
+            if (cands[i] == d) return i;
+        return -1;
+    }
+
+    double bucket_alpha(int b) const {
+        if (b < 0 || b >= kBuckets) return kPriorAlpha;
+        const Bucket& bk = buckets[b];
+        if (!std::isfinite(bk.ewma_succ) || !std::isfinite(bk.ewma_trials) || bk.ewma_trials < 0.0)
+            return kPriorAlpha;
+        const double a = (bk.ewma_succ + kPriorW * kPriorAlpha) / (bk.ewma_trials + kPriorW);
+        if (!std::isfinite(a)) return kPriorAlpha;
+        return a < 0.0 ? 0.0 : (a > 1.0 ? 1.0 : a);
+    }
+
+    static double expected_tokens(double alpha, int d) {
+        if (d <= 0) return 1.0;
+        const double a = alpha < 0.0 ? 0.0 : (alpha > 1.0 ? 1.0 : alpha);
+        double e = 1.0;
+        double p = 1.0;
+        for (int k = 1; k <= d; ++k) {
+            p *= a;
+            e += p;
+        }
+        return e;
+    }
+
+    double prior_cost_shape(int b, int d) const {
+        const double c_rep = (b == 0) ? 1.0 : ((b == 1) ? 2.5 : 4.0);
+        const double rows  = c_rep * (double)(1 + d);
+        const double slope = is_moe ? kMoeRowSlope : kDenseRowSlope;
+        return 1.0 + slope * (rows - 1.0);
+    }
+
+    double est_step_ms(int b, int ci) const {
+        if (b < 0 || b >= kBuckets || ci < 0 || ci >= n_cands) return 1.0;
+        const Bucket& bk = buckets[b];
+        if (bk.ms_n[ci] >= kMinMsSamples && std::isfinite(bk.ms[ci]) && bk.ms[ci] > 0.0)
+            return bk.ms[ci];
+        /* Scale from nearest measured candidate in this bucket, else unitless prior shape. */
+        int best_ref = -1;
+        int best_dist = 1000;
+        for (int j = 0; j < n_cands; ++j) {
+            if (bk.ms_n[j] >= kMinMsSamples && std::isfinite(bk.ms[j]) && bk.ms[j] > 0.0) {
+                const int dist = std::abs(cands[j] - cands[ci]);
+                if (dist < best_dist) { best_dist = dist; best_ref = j; }
+            }
+        }
+        const double shape_ci = prior_cost_shape(b, cands[ci]);
+        if (best_ref >= 0) {
+            const double shape_ref = prior_cost_shape(b, cands[best_ref]);
+            return bk.ms[best_ref] * (shape_ci / (shape_ref > 0.0 ? shape_ref : 1.0));
+        }
+        return shape_ci;
+    }
+
+    /* Select depth for the upcoming verify step (strictly between steps, 100% lossless). */
+    int select_depth(int active_decode_seqs) {
+        if (!enabled || n_cands <= 0) return current_depth;
+        const int b = bucket_of(active_decode_seqs);
+        last_bucket = b;
+        if (expert_tiered || b >= 2) {
+            current_depth = cands[0];
+            return current_depth;
+        }
+        const int ci = buckets[b].cur_ci;
+        current_depth = (ci >= 0 && ci < n_cands) ? cands[ci] : cands[0];
+        return current_depth;
+    }
+
+    /* Record one committed pure-decode verify step:
+     *   active_decode_seqs  active decode sequences in the step
+     *   verified_depth      draft depth verified in the step (e.g. 3, 5, or 7)
+     *   step_succ           sum of accepted drafts across verified sequences
+     *   step_trials         sum of observed Bernoulli trials: (acc < d ? acc + 1 : d)
+     *   step_ms             measured steady_clock wall time in ms (<= 0 if not a clean sample) */
+    void observe_step(int active_decode_seqs, int verified_depth,
+                      int step_succ, int step_trials, double step_ms) {
+        if (!enabled || n_cands <= 0 || step_trials <= 0) return;
+        const int b = bucket_of(active_decode_seqs);
+        Bucket& bk = buckets[b];
+        last_bucket = b;
+
+        const double s = step_succ < 0 ? 0.0 : (step_succ > step_trials ? (double)step_trials : (double)step_succ);
+        const double t = (double)step_trials;
+        bk.ewma_succ   = kAlphaGamma * bk.ewma_succ + s;
+        bk.ewma_trials = kAlphaGamma * bk.ewma_trials + t;
+        ++bk.steps;
+        ++bk.since_eval;
+        ++total_steps;
+
+        const int ci = cand_index(verified_depth);
+        if (ci >= 0 && std::isfinite(step_ms) && step_ms > 0.0) {
+            const bool over_cap = (step_ms > kMaxValidMs);
+            const bool outlier  = over_cap ||
+                                  ((bk.ms_n[ci] >= 4) &&
+                                   (step_ms > kOutlierHi * bk.ms[ci] || step_ms < kOutlierLo * bk.ms[ci]));
+            if (!outlier) {
+                bk.ms_outlier_streak[ci] = 0;
+                const double w_min = 1.0 - kMsGamma;
+                const double w_avg = 1.0 / (double)(bk.ms_n[ci] + 1);
+                const double w = w_avg > w_min ? w_avg : w_min;
+                bk.ms[ci] = (bk.ms_n[ci] == 0) ? step_ms : (bk.ms[ci] + w * (step_ms - bk.ms[ci]));
+                ++bk.ms_n[ci];
+            } else if (++bk.ms_outlier_streak[ci] >= kOutlierRebaseline) {
+                /* Sustained >= 3x / <= 0.3x or > kMaxValidMs latency shift (e.g. long KV context or
+                 * thermal cliff): re-baseline instead of locking out updates forever. */
+                bk.ms[ci] = step_ms;
+                bk.ms_outlier_streak[ci] = 0;
+                if (bk.ms_n[ci] == 0 || bk.ms_n[ci] > kMinMsSamples) bk.ms_n[ci] = kMinMsSamples;
+            }
+        }
+
+        /* Bandwidth-heavy tiering or high concurrency (c >= 4) always holds/drops to cands[0] (d=3). */
+        if (expert_tiered || b >= 2) {
+            if (bk.cur_ci != 0) {
+                bk.cur_ci = 0;
+                bk.since_eval = 0;
+                ++switches;
+            }
+            current_depth = cands[0];
+            return;
+        }
+
+        /* Warmup + cooldown hysteresis before evaluating a depth change. */
+        if (n_cands <= 1 || bk.steps < kWarmupSteps || bk.since_eval < kEvalInterval) {
+            current_depth = cands[bk.cur_ci];
+            return;
+        }
+
+        const double alpha = bucket_alpha(b);
+        const double cur_score = expected_tokens(alpha, cands[bk.cur_ci]) / est_step_ms(b, bk.cur_ci);
+        int best_ci = bk.cur_ci;
+        double best_score = cur_score;
+        for (int j = 0; j < n_cands; ++j) {
+            const double sc = expected_tokens(alpha, cands[j]) / est_step_ms(b, j);
+            if (sc > best_score) {
+                best_score = sc;
+                best_ci = j;
+            }
+        }
+
+        if (best_ci != bk.cur_ci && best_score >= cur_score * (1.0 + kHystRel)) {
+            /* Smooth upward ramp one ladder rung at a time (3 -> 5 -> 7); direct step-down. */
+            const int next_ci = (best_ci > bk.cur_ci) ? (bk.cur_ci + 1) : best_ci;
+            bk.cur_ci = next_ci;
+            bk.since_eval = 0;
+            ++switches;
+        } else {
+            bk.since_eval = 0;
+        }
+        current_depth = cands[bk.cur_ci];
+    }
+};
+#endif  /* RAD_OMNI_ONLY */
+
 }  /* namespace rad */

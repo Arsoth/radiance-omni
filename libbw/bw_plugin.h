@@ -539,6 +539,17 @@ int bw_shape_kv_store_streamed                   (const RadParam*, int, int, Rad
 int bw_shape_qk_norm_rope_gate_kv_store_streamed (const RadParam*, int, int, RadOpdDesc*);
 int bw_shape_kv_resolve                          (const RadParam*, int, int, RadOpdDesc*);
 
+/* GPTQ calibration Gram accumulator & Gemma-4 Audio conformer ops (bw_audio_gram.cu) */
+int bw_rad_gram_accum     (const RadArgs*, RadStream);
+int bw_rad_rel_sinusoid   (const RadArgs*, RadStream);
+int bw_rad_conv2d         (const RadArgs*, RadStream);
+int bw_rad_attn_local_rel (const RadArgs*, RadStream);
+
+int bw_shape_gram_accum     (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_rel_sinusoid   (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_conv2d         (const RadParam*, int, int, RadOpdDesc*);
+int bw_shape_attn_local_rel (const RadParam*, int, int, RadOpdDesc*);
+
 #ifdef __cplusplus
 }
 #endif

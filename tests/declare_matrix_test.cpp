@@ -233,7 +233,8 @@ struct ShapeInfo {
 /* Run real Builder + arch_declare with authentic recipe encodings and check zero device misses. */
 void check_declare_case(BackendEnv& env, const std::string& case_name,
                         const std::string& arch_stem, MetaKV mk, const CompiledRecipe& cr,
-                        uint32_t kv_dtype, int tp, int max_spec = 0, int64_t max_tok = 2048) {
+                        uint32_t kv_dtype, int tp, int max_spec = 0, int64_t max_tok = 2048,
+                        int64_t max_audio_frames = 0) {
     const Plugin* ap = env.arch_plugin(arch_stem);
     if (!ap || !ap->arch_declare) {
         ::radtest::fail(__FILE__, __LINE__,
@@ -251,6 +252,7 @@ void check_declare_case(BackendEnv& env, const std::string& case_name,
     c2.max_spec = max_spec;
     c2.kv_dtype = kv_dtype;
     c2.max_enc_patches = 4096;
+    c2.max_audio_frames = max_audio_frames;
 
     Builder b2(env.reg, *meta, c2);
     b2.set_instances(false);
@@ -823,6 +825,28 @@ TEST(declare_matrix_gemma4) {
                                gemma4_31b_meta("", true), gem4_i8g, kv, 1);
             check_declare_case(env, "gemma4-26b-moe-iq8r", "gemma4",
                                gemma4_26b_moe_meta(), gem4_moe_iq8r, kv, 1);
+        }
+        /* Gemma-4 with native audio encoder (conv2d, rel_sinusoid, attn_local_rel) on libbw.so. */
+        if (lib == "libbw") {
+            MetaKV mk_aud = gemma4_31b_meta("bf16");
+            mk_aud.set("audio_config.model_type", "gemma4_audio")
+                  .set("audio_config.hidden_size", "1024")
+                  .set("audio_config.num_attention_heads", "8")
+                  .set("audio_config.output_proj_dims", "1536")
+                  .set("audio_config.attention_chunk_size", "12")
+                  .set("audio_config.attention_context_left", "13")
+                  .set("audio_config.attention_context_right", "0")
+                  .set("audio_config.attention_logit_cap", "50.0")
+                  .set("audio_config.rms_norm_eps", "1e-6")
+                  .set("audio_config.num_hidden_layers", "2")
+                  .set("audio_config.conv_kernel_size", "5")
+                  .set("audio_config.residual_weight", "0.5")
+                  .set("audio_config.hidden_act", "silu")
+                  .set("audio_config.subsampling_conv_channels", "128 32")
+                  .set("preprocessor.feature_size", "128");
+            check_declare_case(env, "gemma4-31b-audio-bf16", "gemma4_bf16",
+                               mk_aud, empty_r, (uint32_t)RAD_BF16, 1, 0, 2048,
+                               /*max_audio_frames=*/256);
         }
     }
 }

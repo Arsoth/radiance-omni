@@ -322,9 +322,22 @@ __device__ __forceinline__ float load_scale_kv(const uint8_t* row_ptr) {
     static_assert(HALF == 0 || HALF == 1, "HALF must be 0 (K) or 1 (V)");
     static_assert(kValidLayout<K_BITS, V_BITS>, "Unsupported (K_BITS, V_BITS) rotated KV layout");
     constexpr size_t SOFF = static_cast<size_t>(HD) * (K_BITS + V_BITS) / 8;
-    const uint8_t* sp = row_ptr + SOFF + 2 * HALF;
-    const uint16_t hs = static_cast<uint16_t>(sp[0]) | (static_cast<uint16_t>(sp[1]) << 8);
+    static_assert((SOFF & 3u) == 0u, "SOFF must be 4-byte aligned");
+    /* row_ptr is guaranteed 4-byte aligned, so SOFF + 2 * HALF is always 2-byte aligned. */
+    const uint16_t hs = *reinterpret_cast<const uint16_t*>(row_ptr + SOFF + 2 * HALF);
     return bw::f16_to_f32(hs);
+}
+
+/* Single 32-bit aligned load of both K and V f16 scales (SOFF is 4-byte aligned). */
+template <int HD, int K_BITS, int V_BITS>
+__device__ __forceinline__ void load_scales_kv_pair(const uint8_t* row_ptr,
+                                                    float& k_sc, float& v_sc) {
+    static_assert(kValidLayout<K_BITS, V_BITS>, "Unsupported (K_BITS, V_BITS) rotated KV layout");
+    constexpr size_t SOFF = static_cast<size_t>(HD) * (K_BITS + V_BITS) / 8;
+    static_assert((SOFF & 3u) == 0u, "SOFF must be 4-byte aligned");
+    const uint32_t pair = *reinterpret_cast<const uint32_t*>(row_ptr + SOFF);
+    k_sc = bw::f16_to_f32(static_cast<uint16_t>(pair & 0xFFFFu));
+    v_sc = bw::f16_to_f32(static_cast<uint16_t>(pair >> 16));
 }
 
 template <int HD, int BITS>
@@ -391,9 +404,9 @@ __device__ __forceinline__ void unpack_lane_kv(const uint8_t* row_ptr, int lane,
         if constexpr (BITS == 6) {
             const int e = (lane * VPL + j) & 15;
             u |= ((hb >> hi_bit(e)) & 3u) << 4;
-            c = (u >= 32u) ? (static_cast<int>(u) - 64) : static_cast<int>(u);
+            c = static_cast<int>(u << 26) >> 26;
         } else {
-            c = (u >= 8u) ? (static_cast<int>(u) - 16) : static_cast<int>(u);
+            c = static_cast<int>(u << 28) >> 28;
         }
         out[j] = __fmul_rn(static_cast<float>(c) + 0.5f, scale);
     }
@@ -463,9 +476,9 @@ __device__ __forceinline__ void unpack_lane_bf16_unscaled_kv(const uint8_t* row_
         if constexpr (BITS == 6) {
             const int e = (lane * VPL + j) & 15;
             u |= ((hb >> hi_bit(e)) & 3u) << 4;
-            c = (u >= 32u) ? (static_cast<int>(u) - 64) : static_cast<int>(u);
+            c = static_cast<int>(u << 26) >> 26;
         } else {
-            c = (u >= 8u) ? (static_cast<int>(u) - 16) : static_cast<int>(u);
+            c = static_cast<int>(u << 28) >> 28;
         }
         out[j] = bw::f32_to_bf16(static_cast<float>(c) + 0.5f);
     }

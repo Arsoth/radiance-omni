@@ -751,6 +751,7 @@ int Engine::run_server() {
 #ifdef RAD_OMNI_ONLY
     o.defer_think_grammar    = cfg_.defer_think_grammar;
     o.resolved_defaults_json = resolved_defaults_.to_json();
+    o.causal_dflash2_ewma_json = [this] { return causal_dflash2_ewma_json(); };
 #endif
     /* Per request, since OpInfo::issued changes once the run phase runs
      * (ServerOptions::graph_json). */

@@ -192,6 +192,18 @@ int Engine::step_state_init() {
     /* --draft-depth adaptive: the rule, the per-round readback of the chain's states and one host
      * event a round. Refused wherever the chain it stops does not exist, rather than served fixed. */
     depth_cfg_ = DraftDepthCfg{};
+#ifdef RAD_OMNI_ONLY
+    causal_ewma_on_ = false;
+    causal_ewma_ = CausalDflashEwma{};
+    causal_ewma_note_step_ = -2;
+    causal_ewma_note_bucket_ = -1;
+    causal_ewma_note_seqs_ = 0;
+    causal_ewma_note_depth_ = 0;
+    {
+        std::lock_guard<std::mutex> lk(causal_ewma_mu_);
+        causal_ewma_snap_ = CausalDflashEwma{};
+    }
+#endif
     if (cfg_.draft_depth_adaptive) {
         if (!mtp_couple_ || (drafter_.kind != RAD_DRAFT_SERIAL && drafter_.kind != RAD_DRAFT_BLOCK)) {
             RAD_ERR("--draft-depth adaptive needs a coupled serial or block draft head (--draft-coupling on); "
@@ -254,6 +266,61 @@ int Engine::step_state_init() {
                 depth_log_ = std::fopen(e, "w");
                 if (depth_log_) std::setvbuf(depth_log_, nullptr, _IOFBF, 1 << 20);
             }
+        }
+#ifdef RAD_OMNI_ONLY
+        /* OMNI-ONLY — DO NOT UPSTREAM: online EWMA E[tokens(d)]/step_ms(d) depth selector
+         * (d in {3, 5, 7}) for causal DFlash2 block drafters (is_causal=1). Disabled under
+         * --deterministic, --no-omni-defaults, tree verify, or explicit fixed --draft-depth.
+         * Evaluated before allocating depth_rb_/depth_ev_ so rejecting invalid --draft-verify block
+         * combinations returns cleanly without leaking device/event handles. */
+        if (drafter_.kind == RAD_DRAFT_BLOCK && !tree_ && cfg_.omni_defaults &&
+            !cfg_.deterministic && !cfg_.draft_depth_load) {
+            const long long nc = rad_meta_geti(&meta_, "draft.sliding_window_non_causal", -1);
+            bool df_causal = false;
+            if (nc >= 0) {
+                df_causal = (nc == 0);
+            } else {
+                const long long top = rad_meta_geti(&meta_, "draft.is_causal", LLONG_MIN);
+                if (top != LLONG_MIN) df_causal = (top != 0);
+                else df_causal = (rad_meta_geti(&meta_, "draft.dflash_config.is_causal", 0) != 0);
+            }
+            if (df_causal) {
+                bool any_tiered = false;
+                for (const auto& rk : ranks_) {
+                    if (rk && rk->plan.strategy == Strategy::ExpertTiered) any_tiered = true;
+                }
+                const int ewma_max = std::min({ depth_cfg_.max, (int)drafter_.depth,
+                                                (int)RAD_SCHED_MAX_SPEC });
+                causal_ewma_.configure(depth_cfg_.min, ewma_max, meta_.n_expert > 1, any_tiered);
+                causal_ewma_on_ = causal_ewma_.enabled;
+                if (causal_ewma_on_) {
+                    {
+                        std::lock_guard<std::mutex> lk(causal_ewma_mu_);
+                        causal_ewma_snap_ = causal_ewma_;
+                    }
+                    std::string clist;
+                    for (int ci = 0; ci < causal_ewma_.n_cands; ++ci)
+                        clist += fmt("%s%d", ci ? "," : "", causal_ewma_.cands[ci]);
+                    const char* vmode = cfg_.draft_verify_block ? "block"
+                                      : (cfg_.draft_verify_traversal ? "traversal" : "token");
+                    RAD_INFO("causal DFlash2 EWMA adaptive depth LIVE: candidates=[%s] start=%d "
+                             "(max=%d, %s, verify=%s, expert_tiered=%s; 100%% lossless between-step selector)",
+                             clist.c_str(), causal_ewma_.current_depth, causal_ewma_.max_depth,
+                             causal_ewma_.is_moe ? "MoE" : "dense", vmode,
+                             causal_ewma_.expert_tiered ? "on" : "off");
+                }
+            }
+        }
+#endif
+        if (cfg_.draft_depth_adaptive && cfg_.draft_verify_block
+#ifdef RAD_OMNI_ONLY
+            && (!causal_ewma_on_ || cfg_.draft_depth_load)
+#endif
+        ) {
+            RAD_ERR("--draft-depth adaptive with --draft-verify block requires a causal DFlash2 "
+                    "drafter with between-step EWMA depth (non-deterministic, non-tree, "
+                    "--draft-depth-load off); use --draft-verify token | traversal");
+            return RAD_E_INVAL;
         }
         depth_rb_ = static_cast<RadMtpCoupleState*>(rad_dev_alloc(
             (int64_t)RAD_MTP_COUPLE_MAX_ROUNDS * couple_rows_ * (int64_t)sizeof(RadMtpCoupleState),
@@ -1681,6 +1748,26 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
      * adapt per-sequence verify depth from right-censored empirical acceptance and batch load
      * (sched/draft_depth.h) before issue_ahead launches verify. Pure-greedy batches skip the
      * readback sync completely (zero host-GPU pipeline bubble). */
+#ifdef RAD_OMNI_ONLY
+    if (causal_ewma_on_ && depth_cfg_.on && !tree_) {
+        /* OMNI-ONLY — DO NOT UPSTREAM: between-step causal DFlash2 EWMA selector (d in {3, 5, 7}).
+         * Zero host-GPU mid-step sync bubble: selects strictly from prior committed steps and
+         * active decode concurrency, guaranteeing exact 100% lossless verification. */
+        int active_decode = 0;
+        for (const StepEntry& pe : sched_.plan().e) {
+            if (pe.produces_token && !pe.is_prefill) ++active_decode;
+        }
+        if (active_decode < n) active_decode = n;
+        const int d_raw = causal_ewma_.select_depth(active_decode);
+        const int d_sel = std::max(1, std::min(d_raw, steps));
+        const int n_eff = std::min(n, (int)depth_of_.size());
+        for (int i = 0; i < n_eff; ++i) depth_of_[(size_t)i] = d_sel;
+        {
+            std::lock_guard<std::mutex> lk(causal_ewma_mu_);
+            causal_ewma_snap_ = causal_ewma_;
+        }
+    } else
+#endif
     if (depth_cfg_.on && mtp_couple_ && !tree_) {
         bool any_stochastic = false;
         for (int i = 0; i < n; ++i) {
@@ -1754,7 +1841,11 @@ int Engine::finish_block_drafter(const StepOut& so) {
     }
     /* --draft-depth adaptive (block drafter): update per-sequence empirical acceptance for
      * verified greedy/lawless rows strictly from committed outcomes before sched_.block_end(). */
+#ifdef RAD_OMNI_ONLY
+    if (!causal_ewma_on_ && depth_cfg_.on && mtp_couple_ && !tree_ && !depth_greedy_.empty()) {
+#else
     if (depth_cfg_.on && mtp_couple_ && !tree_ && !depth_greedy_.empty()) {
+#endif
         const StepPlan& plan = sched_.plan();
         for (size_t i = 0; i < plan.e.size(); ++i) {
             const StepEntry& e = plan.e[i];
@@ -1814,5 +1905,69 @@ int Engine::finish_block_drafter(const StepOut& so) {
     }
     return RAD_OK;
 }
+
+#ifdef RAD_OMNI_ONLY
+/* OMNI-ONLY — DO NOT UPSTREAM: record one committed pure-decode verify step into CausalDflashEwma
+ * (acceptance rate alpha via unbiased right-censored geometric MLE + steady_clock step_ms(d)). */
+void Engine::causal_ewma_step_note(const RadBatch* b, const StepOut& so) {
+    if (!causal_ewma_on_ || !b) return;
+    const auto now = std::chrono::steady_clock::now();
+    const StepPlan& plan = sched_.plan();
+    bool pure = (b->phase == RAD_PHASE_DECODE);
+    int active_decode = 0;
+    int verified_seqs = 0;
+    int step_succ = 0;
+    int step_trials = 0;
+    int step_depth = 0;
+    bool mixed_depth = false;
+    for (size_t i = 0; i < plan.e.size(); ++i) {
+        const StepEntry& e = plan.e[i];
+        if (e.is_prefill || e.grammar_jump) pure = false;
+        if (e.produces_token && !e.is_prefill) ++active_decode;
+        if (i >= so.first_row.size() || so.first_row[i] < 0 ||
+            i >= so.accepted.size() ||
+            (i < so.stop_cut.size() && so.stop_cut[i] != 0) ||
+            e.n_spec <= 0 || e.ngram || e.suffix || e.grammar_jump)
+            continue;
+        const int d_ver = e.n_spec;
+        const int acc   = std::max(0, std::min((int)so.accepted[i], d_ver));
+        step_succ   += acc;
+        step_trials += (acc < d_ver) ? (acc + 1) : d_ver;
+        if (verified_seqs == 0) step_depth = d_ver;
+        else if (step_depth != d_ver) mixed_depth = true;
+        ++verified_seqs;
+    }
+
+    const int bucket = CausalDflashEwma::bucket_of(active_decode);
+    if (pure && verified_seqs > 0 && step_trials > 0) {
+        const bool clean_timing = (!mixed_depth && verified_seqs == active_decode && step_depth > 0);
+        const int timing_depth = clean_timing ? step_depth : 0;
+        double ms = 0.0;
+        if (clean_timing &&
+            causal_ewma_note_step_ == b->step - 1 &&
+            causal_ewma_note_bucket_ == bucket &&
+            causal_ewma_note_seqs_ == active_decode &&
+            causal_ewma_note_depth_ == timing_depth) {
+            ms = std::chrono::duration<double, std::milli>(now - causal_ewma_note_t_).count();
+        }
+        causal_ewma_.observe_step(active_decode, timing_depth, step_succ, step_trials, ms);
+        {
+            std::lock_guard<std::mutex> lk(causal_ewma_mu_);
+            causal_ewma_snap_ = causal_ewma_;
+        }
+        causal_ewma_note_t_      = now;
+        causal_ewma_note_step_   = clean_timing ? b->step : -2;
+        causal_ewma_note_bucket_ = clean_timing ? bucket : -1;
+        causal_ewma_note_seqs_   = clean_timing ? active_decode : 0;
+        causal_ewma_note_depth_  = timing_depth;
+    } else {
+        causal_ewma_note_t_      = now;
+        causal_ewma_note_step_   = -2;
+        causal_ewma_note_bucket_ = -1;
+        causal_ewma_note_seqs_   = 0;
+        causal_ewma_note_depth_  = 0;
+    }
+}
+#endif
 
 }  /* namespace rad */

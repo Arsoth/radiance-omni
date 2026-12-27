@@ -2426,8 +2426,47 @@ void resolve_qwen4_dflash2(const ModelDefaultProfile* profile,
             out->entries.push_back(std::move(e));
         }
     } else {
-        /* Non-Qwen4 DFlash2 model: keep stock fixed draft-depth until empirically verified. */
-        {
+        /* Muse Glimmer 1.5 & NemoChonk DFlash2:
+         *   - Non-causal DFlash2 (Muse Glimmer 1.5, non-causal NemoChonk): lossless
+         *     --draft-coupling on + --draft-verify block at trained depth (draft-depth=fixed).
+         *   - Causal DFlash2 (e.g. NemoChonk tlwu is_causal=1):
+         *       * Non-ExpertTiered all-VRAM (e.g. 2x32GB TP=2, 1x96GB): auto-enables
+         *         CausalDflashEwma (--draft-depth adaptive, d in {3,5,7}) + caps
+         *         --num-speculative-tokens 7 (halves staging rings & keeps GDP state_copies=2) +
+         *         lossless --draft-coupling on + --draft-verify block (exact joint block verify
+         *         over uniform between-step d_sel in {3,5,7}).
+         *       * Strategy::ExpertTiered (e.g. 1x32GB, 1x16GB): stays fixed d=3 (block=4) +
+         *         lossless --draft-coupling on + --draft-verify block (minimal staging, 0% reg).
+         *       * Explicit --draft-depth adaptive (on either tier) still gets cap=7 (when
+         *         --num-speculative-tokens is unset) and lossless --draft-verify block!
+         * Strictly respects user --draft-depth / --num-speculative-tokens / --draft-coupling /
+         * --draft-verify / incompatible drafting flags, --no-omni-defaults, --deterministic /
+         * KLD / calib / capture, and couple_ops_ready. */
+        const bool profile_auto_muse =
+            profile && (profile->draft_policy == ModelDraftPolicy::MuseBlockVerify) &&
+            (ctx.probe.draft_depth > 0);
+        const bool profile_causal_depth =
+            profile_auto_muse &&
+            (profile->dflash2_causal_default_depth > 0) &&
+            ctx.dflash2_is_causal &&
+            (ctx.probe.draft_depth > profile->dflash2_causal_default_depth);
+
+        /* Roll back any prior omni-auto drafting mutations so re-resolving on the same Config
+         * (including across causal/non-causal or placement changes) is 100% idempotent. */
+        auto rollback_omni_auto = [&](const char* flag, auto reset_fn) {
+            if (auto it = cfg->given.find(flag);
+                it != cfg->given.end() && it->second.rfind("omni-auto", 0) == 0) {
+                cfg->given.erase(it);
+                reset_fn();
+            }
+        };
+        rollback_omni_auto("--draft-depth", [&]() { cfg->draft_depth_adaptive = false; });
+        rollback_omni_auto("--num-speculative-tokens", [&]() { cfg->n_spec = -1; });
+        rollback_omni_auto("--draft-coupling", [&]() { cfg->draft_coupling = false; });
+        rollback_omni_auto("--draft-verify", [&]() { cfg->draft_verify_block = false; });
+
+        if (!profile_causal_depth) {
+            /* Non-Qwen4 / non-causal DFlash2 model: keep stock fixed draft-depth. */
             ResolvedDefault e;
             e.key          = "draft-depth";
             e.base_value   = "fixed";
@@ -2443,44 +2482,133 @@ void resolve_qwen4_dflash2(const ModelDefaultProfile* profile,
                 e.changed_from_base = false;
             } else {
                 e.source            = DefaultSource::BaseDefault;
-                e.reason            = "kept fixed (adaptive depth auto-policy verified for qwen4exp DFlash2 only)";
+                e.reason            = "kept fixed (adaptive depth auto-policy verified for qwen4exp / causal DFlash2 only)";
                 e.changed_from_base = false;
             }
             out->entries.push_back(std::move(e));
         }
 
-        /* Muse Glimmer 1.5 & NemoChonk DFlash2: lossless --draft-coupling on + --draft-verify block,
-         * plus optional causal operating-point depth override (e.g. NemoChonk tlwu causal DFlash2
-         * d=3 / block=4: undefeated strict win across 2x32GB c=1/c=8, 1x32GB, 1x16GB).
-         * Strictly respects user --num-speculative-tokens / --draft-coupling / --draft-verify /
-         * incompatible drafting flags, --no-omni-defaults, --deterministic/KLD/calib/capture, and
-         * couple_ops_ready. */
-        const bool profile_auto_muse =
-            profile && (profile->draft_policy == ModelDraftPolicy::MuseBlockVerify) &&
-            (ctx.probe.draft_depth > 0);
         if (profile_auto_muse) {
             const std::string p_tag  = profile->profile_id + " DFlash2";
             const std::string p_name = profile->display_name + " DFlash2";
 
-            /* 0. Optional causal DFlash2 default depth (e.g. NemoChonk tlwu is_causal=1 -> d=3).
-             *    Independent of couple_ops_ready and --draft-verify/--draft-coupling so opting
-             *    out of block-verify still gets the proven causal d=3 operating point, while
-             *    explicit --num-speculative-tokens 7|15|0 or --no-omni-defaults override cleanly. */
-            const bool profile_causal_depth =
-                (profile->dflash2_causal_default_depth > 0) &&
-                ctx.dflash2_is_causal &&
-                (ctx.probe.draft_depth > profile->dflash2_causal_default_depth);
+            const bool user_verify = has_user_flag(*cfg, "--draft-verify");
+
+            /* Detect whether this deployment will use ExpertTiered / layer_offload (e.g. 1x32GB
+             * or 1x16GB NemoChonk) vs all-VRAM (e.g. 2x32GB TP=2 or 1x96GB). */
+            const int64_t eff_vram = effective_card_vram_bytes(ctx);
+            const bool placement_is_tiered =
+                (cfg->placement == "expert_tiered" || cfg->placement == "layer_offload");
+            const bool placement_is_all_vram = (cfg->placement == "all_vram");
+            constexpr int64_t kCausalTieredReserveBytes = 2LL << 30;
+            bool weights_need_tiered = false;
+            if (!placement_is_all_vram && ctx.static_weight_bytes_per_card >= 0 &&
+                ctx.expert_weight_bytes_per_card > 0 && eff_vram > 0) {
+                const __int128 total_w =
+                    (__int128)ctx.static_weight_bytes_per_card +
+                    (__int128)ctx.expert_weight_bytes_per_card;
+                weights_need_tiered =
+                    (total_w > ((__int128)eff_vram - (__int128)kCausalTieredReserveBytes));
+            }
+            const bool causal_needs_tiered = placement_is_tiered || weights_need_tiered;
+
+            bool causal_ewma_applied = false;
+            /* 0. Causal DFlash2 adaptive depth (all-VRAM: EWMA d in {3,5,7} capped at 7;
+             *    ExpertTiered: fixed d=3) + num-speculative-tokens resolution. */
             if (profile_causal_depth) {
-                const int causal_target = profile->dflash2_causal_default_depth;
+                const int causal_fixed_target = profile->dflash2_causal_default_depth;
+                const int ewma_cap = std::min(7, ctx.probe.draft_depth);
+                const bool mode_blocks_causal_ewma =
+                    cfg->deterministic || cfg->kld() || cfg->calib() || cvec_capture ||
+                    forced_spec_zero ||
+                    cfg->spec_ngram > 0 ||
+                    cfg->draft_suffix ||
+                    cfg->grammar_jump_forward ||
+                    cfg->draft_depth_load ||
+                    cfg->draft_window != DraftWindow::Fixed ||
+                    ctx.probe.tree_pays != 0 ||
+                    !couple_ops_ready;
+                const bool causal_ewma_policy_active =
+                    !master_disabled && !causal_needs_tiered && !mode_blocks_causal_ewma;
+                const bool user_blocks_causal_ewma =
+                    user_depth ||
+                    user_nspec_explicit ||
+                    (user_coupling && !cfg->draft_coupling) ||
+                    (user_verify && !cfg->draft_verify_block) ||
+                    cfg->spec_online_estimator;
+                const bool causal_ewma_auto_apply =
+                    causal_ewma_policy_active && !user_blocks_causal_ewma;
+                const bool user_matches_causal_ewma =
+                    !user_nspec_explicit &&
+                    !(user_coupling && !cfg->draft_coupling) &&
+                    !(user_verify && !cfg->draft_verify_block) &&
+                    !cfg->spec_online_estimator &&
+                    user_depth && cfg->draft_depth_adaptive;
+
+                if (causal_ewma_auto_apply) {
+                    cfg->draft_depth_adaptive = true;
+                    cfg->given["--draft-depth"] = "omni-auto (" + p_tag + ")";
+                    causal_ewma_applied = true;
+                }
+
+                /* 0a. draft-depth entry for causal DFlash2 */
+                {
+                    ResolvedDefault e;
+                    e.key          = "draft-depth";
+                    e.base_value   = "fixed";
+                    e.opt_out_hint = "--draft-depth 3";
+                    if (user_depth && !cfg->draft_depth_adaptive) {
+                        e.value             = "fixed";
+                        e.source            = causal_ewma_policy_active ? DefaultSource::OptOut
+                                                                        : DefaultSource::LegacyOptinIgnored;
+                        e.reason            = causal_ewma_policy_active
+                                                  ? ("explicitly opted out of " + p_name + " EWMA adaptive depth")
+                                                  : "matches fixed draft depth";
+                        e.changed_from_base = false;
+                    } else if (user_depth && cfg->draft_depth_adaptive) {
+                        e.value             = "adaptive";
+                        e.source            = (causal_ewma_policy_active && user_matches_causal_ewma)
+                                                  ? DefaultSource::LegacyOptinIgnored
+                                                  : DefaultSource::UserOverride;
+                        e.reason            = (causal_ewma_policy_active && user_matches_causal_ewma)
+                                                  ? ("matches " + p_name + " EWMA adaptive depth (d in {3,5,7})")
+                                                  : "explicitly enabled by user";
+                        e.changed_from_base = true;
+                    } else if (causal_ewma_auto_apply) {
+                        e.value             = "adaptive";
+                        e.source            = DefaultSource::AutoModel;
+                        e.reason            = p_name + " online EWMA adaptive depth (d in {3,5,7}, 100% lossless; --draft-depth 3 overrides)";
+                        e.changed_from_base = true;
+                    } else if (master_disabled && !causal_needs_tiered && !mode_blocks_causal_ewma &&
+                               !user_blocks_causal_ewma) {
+                        e.value             = "fixed";
+                        e.source            = DefaultSource::OptOut;
+                        e.reason            = "reverted to fixed via --no-omni-defaults";
+                        e.changed_from_base = false;
+                    } else {
+                        e.value             = "fixed";
+                        e.source            = DefaultSource::BaseDefault;
+                        e.reason            = causal_needs_tiered
+                                                  ? "kept fixed d=3 on ExpertTiered (minimal staging + lossless block verify)"
+                                                  : (!couple_ops_ready
+                                                         ? "kept fixed (coupled DFlash2 ops unavailable on backend)"
+                                                         : "kept fixed for current execution mode or explicit user flags");
+                        e.changed_from_base = false;
+                    }
+                    out->entries.push_back(std::move(e));
+                }
+
+                /* 0b. num-speculative-tokens entry for causal DFlash2:
+                 *     - When EWMA adaptive is active (auto or explicit --draft-depth adaptive
+                 *       without explicit --num-speculative-tokens): cap at ewma_cap (7) to halve
+                 *       draft staging rings and keep GDP state_copies=2.
+                 *     - Otherwise (ExpertTiered or fixed depth): causal operating point d=3. */
+                const bool use_ewma_cap = cfg->draft_depth_adaptive && !cfg->deterministic;
+                const int causal_target = use_ewma_cap ? ewma_cap : causal_fixed_target;
                 const std::string causal_target_s = std::to_string(causal_target);
-                const auto nspec_git = cfg->given.find("--num-speculative-tokens");
-                const bool nspec_was_omni_auto =
-                    (nspec_git != cfg->given.end() &&
-                     nspec_git->second.rfind("omni-auto", 0) == 0);
                 const bool mode_blocks_causal_depth =
                     cfg->deterministic || forced_spec_zero ||
                     cfg->spec_ngram > 0 ||
-                    cfg->draft_depth_adaptive ||
                     cfg->draft_window != DraftWindow::Fixed ||
                     ctx.probe.tree_pays != 0;
                 const bool causal_depth_policy_active =
@@ -2493,10 +2621,6 @@ void resolve_qwen4_dflash2(const ModelDefaultProfile* profile,
                 e.base_value   = base_nspec;
                 e.opt_out_hint = "--num-speculative-tokens " + base_nspec;
                 if (forced_spec_zero) {
-                    if (nspec_was_omni_auto) {
-                        cfg->n_spec = -1;
-                        cfg->given.erase("--num-speculative-tokens");
-                    }
                     e.value             = "0";
                     e.source            = DefaultSource::BaseDefault;
                     e.reason            = "speculation disabled by execution mode (KLD/calib/capture/generator)";
@@ -2523,15 +2647,14 @@ void resolve_qwen4_dflash2(const ModelDefaultProfile* profile,
                     cfg->given["--num-speculative-tokens"] = "omni-auto (" + p_tag + ")";
                     e.value             = causal_target_s;
                     e.source            = DefaultSource::AutoModel;
-                    e.reason            = p_name + " causal operating point (d=" + causal_target_s +
-                                          ", block=" + std::to_string(causal_target + 1) +
-                                          "; --num-speculative-tokens 7|15 overrides)";
+                    e.reason            = use_ewma_cap
+                                              ? (p_name + " causal EWMA ceiling (d=" + causal_target_s +
+                                                 " for d in {3,5,7}, half staging & GDP state_copies=2; --num-speculative-tokens 15 overrides)")
+                                              : (p_name + " causal operating point (d=" + causal_target_s +
+                                                 ", block=" + std::to_string(causal_target + 1) +
+                                                 "; --num-speculative-tokens 7|15 overrides)");
                     e.changed_from_base = (e.value != e.base_value);
                 } else {
-                    if (nspec_was_omni_auto) {
-                        cfg->n_spec = -1;
-                        cfg->given.erase("--num-speculative-tokens");
-                    }
                     e.value             = cfg->n_spec < 0 ? base_nspec : std::to_string(cfg->n_spec);
                     e.source            = (master_disabled && !mode_blocks_causal_depth)
                                               ? DefaultSource::OptOut
@@ -2544,18 +2667,23 @@ void resolve_qwen4_dflash2(const ModelDefaultProfile* profile,
                 out->entries.push_back(std::move(e));
             }
 
-            const bool user_verify = has_user_flag(*cfg, "--draft-verify");
             const int eff_muse_n_spec =
                 (cfg->n_spec >= 0) ? cfg->n_spec : ctx.probe.draft_depth;
             const bool muse_depth_supported =
                 eff_muse_n_spec > 0 && eff_muse_n_spec <= (int)RAD_MTP_COUPLE_MAX_ROUNDS;
+            /* Causal DFlash2 runs between-step CausalDflashEwma (uniform d in {3,5,7} chosen from
+             * F_{t-1}), which is 100% mathematically exact with --draft-verify block! Non-causal
+             * DFlash2 adaptive depth inspects current-step probabilities, so block verify stays
+             * disabled whenever !ctx.dflash2_is_causal && draft_depth_adaptive. */
+            const bool adaptive_blocks_block_verify =
+                cfg->draft_depth_adaptive && (!ctx.dflash2_is_causal || cfg->draft_depth_load);
             const bool mode_blocks_block_verify =
                 cfg->deterministic || cfg->kld() || cfg->calib() || cvec_capture ||
                 forced_spec_zero || !muse_depth_supported ||
                 cfg->spec_ngram > 0 ||
                 cfg->draft_suffix ||
                 cfg->grammar_jump_forward ||
-                cfg->draft_depth_adaptive ||
+                adaptive_blocks_block_verify ||
                 cfg->draft_verify_traversal ||
                 cfg->draft_window != DraftWindow::Fixed ||
                 ctx.probe.tree_pays != 0 ||
@@ -2563,19 +2691,24 @@ void resolve_qwen4_dflash2(const ModelDefaultProfile* profile,
             const bool muse_policy_active = !master_disabled && !mode_blocks_block_verify;
             const bool muse_user_blocks =
                 user_coupling || user_verify || cfg->spec_online_estimator ||
-                (user_depth && cfg->draft_depth_adaptive);
+                (user_depth && adaptive_blocks_block_verify);
             const bool muse_auto_apply = muse_policy_active && !muse_user_blocks;
             const bool muse_user_matches_auto =
                 !cfg->spec_online_estimator &&
-                !(user_depth && cfg->draft_depth_adaptive) &&
+                !(user_depth && adaptive_blocks_block_verify) &&
                 !(user_coupling && !cfg->draft_coupling) &&
                 user_verify && cfg->draft_verify_block;
 
             if (muse_auto_apply) {
-                cfg->draft_coupling = true;
-                cfg->given["--draft-coupling"] = "omni-auto (" + p_tag + ")";
+                if (!cfg->draft_coupling) {
+                    cfg->draft_coupling = true;
+                    cfg->given["--draft-coupling"] = "omni-auto (" + p_tag + ")";
+                }
                 cfg->draft_verify_block = true;
                 cfg->given["--draft-verify"] = "omni-auto (" + p_tag + ")";
+            } else if (causal_ewma_applied && !cfg->draft_coupling && !user_coupling) {
+                cfg->draft_coupling = true;
+                cfg->given["--draft-coupling"] = "omni-auto (" + p_tag + ")";
             }
 
             /* 1. draft-coupling */

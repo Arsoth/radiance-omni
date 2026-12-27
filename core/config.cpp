@@ -499,6 +499,13 @@ static const Flag g_flags[] = {
     "                                    root-to-leaf path bottom-up (Traversal Verification, arXiv\n"
     "                                    2505.12398; needs --draft-coupling on). The same output law in\n"
     "                                    every mode, more drafts accepted per step in block and traversal" },
+#ifdef RAD_OMNI_ONLY
+    { "--draft-depth",        "MODE",   "fixed (default) | adaptive | N (0..64, fixed lock) -- a coupled\n"
+    "                                    serial chain stops within the step once the product of the head's\n"
+    "                                    probabilities falls below --draft-depth-stop; causal DFlash2\n"
+    "                                    drafters run online EWMA adaptive depth (d in {3,5,7}); a numeric\n"
+    "                                    N locks fixed speculative depth N" },
+#else
     { "--draft-depth",        "MODE",   "fixed (default) | adaptive -- a coupled serial chain stops within\n"
     "                                    the step once the product of the head's probabilities along it falls\n"
     "                                    below --draft-depth-stop, and the next verify carries only the drafts\n"
@@ -506,6 +513,7 @@ static const Flag g_flags[] = {
     "                                    draft's own laws only); switches --draft-coupling on (an explicit\n"
     "                                    off is refused) and needs --draft-window fixed (both choose the\n"
     "                                    depth, so they are not served together)" },
+#endif
     { "--draft-depth-max",    "N",      "--draft-depth adaptive: the deepest chain (default 0 =\n"
                                         "num-speculative-tokens)" },
     { "--draft-depth-min",    "N",      "--draft-depth adaptive: rounds that always run (default 1)" },
@@ -1069,6 +1077,10 @@ static bool parse_template_kwargs(const char* v, std::map<std::string, std::stri
  * is an error, not a warning, since a mistyped budget flag changes the plan. */
 int config_parse(int argc, char** argv, Config* c, bool dry_run) {
     bool pool_all = false;   /* --host-pool-mib was given: a total, split among the ranks at the end */
+#ifdef RAD_OMNI_ONLY
+    bool draft_depth_numeric_set = false;
+    int  draft_depth_saved_n_spec = -1;
+#endif
     /* --help wins from anywhere on the line, even after an otherwise fatal argument. */
     for (int i = 1; i < argc; ++i)
         if (!std::strcmp(argv[i], "--help") || !std::strcmp(argv[i], "-h")) return 1;
@@ -1756,6 +1768,13 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
         }
         else if (S("--num-speculative-tokens")) {
             if (!(v = need(i))) return RAD_E_INVAL;
+#ifdef RAD_OMNI_ONLY
+            if (draft_depth_numeric_set) {
+                RAD_ERR("--num-speculative-tokens conflicts with numeric --draft-depth %d; give one",
+                        c->n_spec);
+                return RAD_E_INVAL;
+            }
+#endif
             /* "auto" is -1, resolved once the container is open from the architecture plugin
              * (rad_arch_probe): a serial head's measured operating point, or a block drafter's
              * trained block length. Any negative depth means auto downstream, so only the word
@@ -1841,11 +1860,40 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
         }
         else if (S("--draft-depth")) {
             if (!(v = need(i))) return RAD_E_INVAL;
-            if      (!std::strcmp(v, "fixed"))    c->draft_depth_adaptive = false;
-            else if (!std::strcmp(v, "adaptive")) c->draft_depth_adaptive = true;
-            else {
+            if      (!std::strcmp(v, "fixed") || !std::strcmp(v, "adaptive")) {
+                c->draft_depth_adaptive = (!std::strcmp(v, "adaptive"));
+#ifdef RAD_OMNI_ONLY
+                if (draft_depth_numeric_set) {
+                    c->n_spec = draft_depth_saved_n_spec;
+                    c->given.erase("--num-speculative-tokens");
+                    draft_depth_numeric_set = false;
+                }
+#endif
+            } else {
+#ifdef RAD_OMNI_ONLY
+                /* OMNI-ONLY — DO NOT UPSTREAM: accept explicit numeric --draft-depth N (0..64)
+                 * as a fixed-depth lock (disables adaptive depth and sets num-speculative-tokens). */
+                char* end = nullptr;
+                const long long dn = (*v >= '0' && *v <= '9') ? std::strtoll(v, &end, 10) : -1;
+                if (end && end != v && *end == '\0' && dn >= 0 && dn <= 64) {
+                    if (c->given.count("--num-speculative-tokens") && !draft_depth_numeric_set) {
+                        RAD_ERR("--draft-depth %lld conflicts with explicit --num-speculative-tokens; "
+                                "give one", dn);
+                        return RAD_E_INVAL;
+                    }
+                    if (!draft_depth_numeric_set) draft_depth_saved_n_spec = c->n_spec;
+                    draft_depth_numeric_set = true;
+                    c->draft_depth_adaptive = false;
+                    c->n_spec = (int)dn;
+                    c->given["--num-speculative-tokens"] = "command line (via --draft-depth)";
+                } else {
+                    RAD_ERR("--draft-depth takes fixed, adaptive, or an integer in 0..64, not '%s'", v);
+                    return RAD_E_INVAL;
+                }
+#else
                 RAD_ERR("--draft-depth takes fixed or adaptive, not '%s'", v);
                 return RAD_E_INVAL;
+#endif
             }
         }
         else if (S("--draft-depth-max"))       { if (!num(0, 16, &c->draft_depth_max)) return RAD_E_INVAL; }
@@ -2917,9 +2965,22 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
             return RAD_E_INVAL;
         }
         if (c->draft_verify_block) {
+#ifdef RAD_OMNI_ONLY
+            /* OMNI-ONLY — DO NOT UPSTREAM: between-step CausalDflashEwma chooses a uniform
+             * d in {3, 5, 7} strictly from F_{t-1}, so exact joint Block Verification
+             * (--draft-verify block) is mathematically lossless. Engine::step_state_init()
+             * enforces that --draft-depth adaptive + --draft-verify block is active ONLY on
+             * causal DFlash2 EWMA (and refuses it on serial/non-causal/deterministic/tree). */
+            if (c->draft_depth_load) {
+                RAD_ERR("--draft-depth adaptive --draft-depth-load on cannot be combined with "
+                        "--draft-verify block; use --draft-verify token | traversal");
+                return RAD_E_INVAL;
+            }
+#else
             RAD_ERR("--draft-depth adaptive is verified token by token or by traversal "
                     "(--draft-verify token | traversal), not as a fixed block");
             return RAD_E_INVAL;
+#endif
         }
         if (c->draft_depth_min > 1 && c->draft_depth_max > 0 && c->draft_depth_min > c->draft_depth_max) {
             RAD_ERR("--draft-depth-min is above --draft-depth-max");
@@ -3223,7 +3284,14 @@ const ShowRow kShow[] = {
     { "--draft-coupling",     [](const Config& c) { return onoff(c.draft_coupling); } },
     { "--draft-verify",       [](const Config& c) {
           return std::string(c.draft_verify_block ? "block" : c.draft_verify_traversal ? "traversal" : "token"); } },
-    { "--draft-depth",        [](const Config& c) { return std::string(c.draft_depth_adaptive ? "adaptive" : "fixed"); } },
+    { "--draft-depth",        [](const Config& c) {
+#ifdef RAD_OMNI_ONLY
+          auto it = c.given.find("--num-speculative-tokens");
+          if (!c.draft_depth_adaptive && it != c.given.end() &&
+              it->second == "command line (via --draft-depth)")
+              return num(c.n_spec);
+#endif
+          return std::string(c.draft_depth_adaptive ? "adaptive" : "fixed"); } },
     { "--draft-depth-max",    [](const Config& c) {
           return c.draft_depth_max > 0 ? num(c.draft_depth_max) : std::string("auto"); } },
     { "--draft-depth-min",    [](const Config& c) { return num(c.draft_depth_min); } },
