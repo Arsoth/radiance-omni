@@ -42,9 +42,14 @@ Every hardware auto-default is computed live at load time from **`dp.vram_free`*
      ```
    - **Zero-Docker Native Linux Install (No Docker Required!):**
      ```bash
+     # Option A — Zero-sudo relocatable .tar.zst (any x86-64 Linux distro; requires zstd):
      curl -fsSL https://raw.githubusercontent.com/rkcth/radiance-omni/main/install.sh | sh -s -- --native --version v3.2.0
      radiance-omni run muse            # auto-picks 16gb SuperQuant vs 32gb m500!
      radiance-omni update --apply      # upgrades existing .omni files via < 8 MiB .omnipatch deltas!
+
+     # Option B — Native .deb package on Ubuntu 22.04+ / Linux Mint 21+ / Debian (swap cuda -> rocm for AMD):
+     curl -fLO https://github.com/rkcth/radiance-omni/releases/download/v3.2.0/radiance-omni-cuda_3.2.0-1_amd64.deb
+     sudo apt install ./radiance-omni-cuda_3.2.0-1_amd64.deb
      ```
    - **`.omni` Embedded `.hats`, Per-Route Sampling & Anti-Benchmaxxing Policy:** Serving a `.omni` container auto-activates its embedded `auto` `.hats` profile (`Qwen4-35B-A3B` also auto-discovers bundled SoftShield). With `omni-defaults: true`, **`hats-route-sampling`** tunes unset sampling per latched prefill route (while API & CLI overrides always win), and **`hats-tools-neutral`** defaults strictly **`off`** so real-world coding/agent harnesses always receive full HATS steering alongside caller tools (Guard 2 fence suspension stays active inside `<tool_call>` and code fences; pass `--hats-tools-neutral on` to explicitly opt in).
    - **Opt-In Multilingual Guard:** Add `multilingual-guard: auto` (or `--multilingual-guard auto`) on `Qwen4-35B-A3B` to load the bundled `$RADIANCE_HOME/vectors/qwen4_multilingual_guard_v2b_real.bin` (stays OFF by default).
@@ -130,7 +135,9 @@ Add to your MCP client config (zero path flags needed!):
 }
 ```
 
-### Option B: Zero-Flag OpenAI Tool Proxy (Works With Any OpenAI Client & Any Model!)
+### Option B: Optional Standalone OpenAI Tool Proxy (External Proxy Mode)
+
+> **Note (`v3.2.0+`):** You no longer need `radiance-omni-proxy` to use `omni_5` tools — `radiance` now runs `omni_kb_search`, `omni_kb_get`, `omni_math`, `omni_sym`, and sandboxed `omni_lua` **natively in C++ directly on port `:8000`** (`--omni-tools auto` by default, `--omni-tools omni_5` to force on any model). Keep `radiance-omni-proxy` only if you specifically want an external standalone proxy or cross-server wrapper:
 
 ```bash
 radiance-omni-proxy --upstream http://127.0.0.1:8000 --port 8003
