@@ -310,6 +310,7 @@ cli_path, rad_bin, cvec_bin = sys.argv[1:4]
 loader = importlib.machinery.SourceFileLoader("ro_audit", cli_path)
 spec = importlib.util.spec_from_loader("ro_audit", loader)
 mod = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = mod
 loader.exec_module(mod)
 env = mod._build_native_env(rad_bin)
 assert "LD_LIBRARY_PATH" not in env
