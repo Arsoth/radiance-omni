@@ -1629,6 +1629,14 @@ struct Config {
      * model's output slightly, so the dtype is explicit and bf16 is the default. No "auto": it
      * would always resolve to bf16 and only add another name. */
     std::string kv_cache_dtype = "bf16";
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY: per-group SWA bf16 split, lossless <bos> sink tokens (0 or 4), and PRO-KV
+     * centering (--kv-sliding-bf16, --kv-sink-tokens, --kv-prokv). All default off/0 so
+     * lossless bf16 stays the default unless explicitly requested. */
+    bool kv_sliding_bf16 = false;
+    int  kv_sink_tokens  = 0;
+    bool kv_prokv        = false;
+#endif
     std::string state_cache_dtype = "f32";   /* --state-cache-dtype: f32 | f16 | f16sr */
     /* --kv-resident N: tokens of the sparse attention group's context its VRAM ring holds
      * (docs/KV-STREAMING.md). 0 is off; a ring that covers `max_seqs x max_ctx` streams nothing; a

@@ -469,6 +469,11 @@ int Engine::configure_kv() {
                     }
                     mix_s(cfg_.kv_cache_dtype);
                     mix_s(cfg_.state_cache_dtype);
+#ifdef RAD_OMNI_ONLY
+                    mix_i(cfg_.kv_sliding_bf16 ? 1 : 0);
+                    mix_i((int64_t)cfg_.kv_sink_tokens);
+                    mix_i(cfg_.kv_prokv ? 1 : 0);
+#endif
                     /* P0 fix: mix checkpoint_dtype, resolved trunk/draft RoPE overrides, and any
                      * --weight-sidecar into sig/base_sig so mismatched checkpoint precisions,
                      * RoPE overrides, or weight sidecars never hand off corrupt state. */

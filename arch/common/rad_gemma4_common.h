@@ -118,6 +118,7 @@ struct ClassGeom {
     bool    has_v       = true;    /* false: k == v (global) */
     bool    kv_rep      = false;
     int64_t kv_off = 0, n_head_kv_all = 0;
+    const char* kv_dtype = nullptr;   /* per-class KV dtype override (null => g.kv_dtype) */
     int64_t q_dim()  const { return n_head * head_dim; }
     int64_t kv_dim() const { return n_head_kv * head_dim; }
     int64_t gqa()    const { return n_head / n_head_kv; }
@@ -412,7 +413,8 @@ struct Gemma4HeadT {
                                         RAD_INT("window", L.cls.window), RAD_INT("n_head", L.cls.n_head),
                                         RAD_INT("block_size", RAD_KV_BLOCK), RAD_INT("max_seqs", rows),
                                         RAD_INT("max_ctx", g.max_ctx), RAD_F64("scale", 1.0),
-                                        RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype)),
+                                        RAD_STR("q_dtype", g.dtype),
+                                        RAD_STR("kv_dtype", L.cls.kv_dtype ? L.cls.kv_dtype : g.kv_dtype)),
                              RAD_NOWEIGHTS),
                            {L.q}, {L.attn});
             if (g.world > 1) L.op_ar = all_reduce();

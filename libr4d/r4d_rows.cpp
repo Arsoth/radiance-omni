@@ -2239,6 +2239,35 @@ static const RadConstraint cQkvNormRopeKvI64r[] = {
     C_IN("head_dim", "128 256 512"), C_IN("dtype", "bf16"),
     C_GE("block_size", 1), C_IN("kv_dtype", "i6-4r"),
 };
+static const RadConstraint cGemma4ProkvUpd[] = {
+    C_EQ("head_dim", 512), C_IN("dtype", "bf16"), C_LE("n_sink", 4),
+};
+static const RadConstraint cGemma4ProkvQnr[] = {
+    C_EQ("head_dim", 512), C_IN("dtype", "bf16"), C_EQ("v_from_k", 1),
+    C_GE("block_size", 1), C_IN("kv_dtype", "bf16 i8 i4r i6r i6-4r"),
+    C_LE("n_sink", 4), C_LE("rotary_dim", 128), C_IN("ladder", "head"),
+};
+#define R4D_PROKV_ATTN_C(NAME, G, KV)                                                             \
+    static const RadConstraint NAME[] = {                                                         \
+        C_EQ("head_dim", 512), C_EQ("gqa", G), C_EQ("block_size", 16),                            \
+        C_IN("q_dtype", "bf16"), C_IN("kv_dtype", KV),                                            \
+        C_LE("n_sink", 4), C_LE("rotary_dim", 128), C_IN("ladder", "head"),                       \
+    };                                                                                            \
+    static const RadConstraint NAME##Tree[] = {                                                   \
+        C_EQ("head_dim", 512), C_EQ("gqa", G), C_EQ("block_size", 16), C_EQ("causal", 1),         \
+        C_LE("q_len", 64), C_IN("q_dtype", "bf16"), C_IN("kv_dtype", KV),                         \
+        C_LE("n_sink", 4), C_LE("rotary_dim", 128), C_IN("ladder", "head"),                       \
+    };
+#define R4D_PROKV_ATTN_C_ALL(G)                                                                   \
+    R4D_PROKV_ATTN_C(cProkvH512G##G##Bf16, G, "bf16")                                             \
+    R4D_PROKV_ATTN_C(cProkvH512G##G##I8,   G, "i8")                                               \
+    R4D_PROKV_ATTN_C(cProkvH512G##G##I4r,  G, "i4r")                                              \
+    R4D_PROKV_ATTN_C(cProkvH512G##G##I6r,  G, "i6r")                                              \
+    R4D_PROKV_ATTN_C(cProkvH512G##G##I64r, G, "i6-4r")
+R4D_PROKV_ATTN_C_ALL(1) R4D_PROKV_ATTN_C_ALL(2) R4D_PROKV_ATTN_C_ALL(4)
+R4D_PROKV_ATTN_C_ALL(8) R4D_PROKV_ATTN_C_ALL(16)
+#undef R4D_PROKV_ATTN_C_ALL
+#undef R4D_PROKV_ATTN_C
 #endif
 /* x is the message, pushed as 16B words, and the row is staged in LDS for the fragment store. */
 static const RadConstraint cArRmsNormQuantI8[] = {
@@ -3480,6 +3509,18 @@ ROW_DEV_NOTUNE("qkv_norm_rope_kv_store_i64r", "qkv_norm_rope_kv_store", "attn",
     "head_dim 128, 256 or 512; bf16 q/k/v; cache [n_blocks, kv_heads, block_size, 1.25*head_dim+4]",
     "bf16 in/out, rotated i6-4r paged KV cache (kv_store_i64r's bytes), i32 slot mapping",
     R4D_PRIO_ONLY, cQkvNormRopeKvI64r, r4d_rad_qkv_norm_rope_kv_store_i4r, nullptr, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("gemma4_prokv_update_h512", "gemma4_prokv_update", "attn",
+    "OMNI-ONLY: freeze Gemma-4 global-layer PRO-KV means mu_V and mu_K = mu_V * w_kn on chunk 1",
+    "head_dim 512; bf16 k; i32 positions/cu_seqlens/state_index/prokv_state",
+    "bf16 k/k_w, i32 prokv_state",
+    R4D_PRIO_ONLY, cGemma4ProkvUpd, r4d_rad_gemma4_prokv_update, nullptr, nullptr, nullptr, nullptr),
+
+ROW_DEV_NOTUNE("gemma4_prokv_qnr_store_h512", "gemma4_prokv_qnr_store", "attn",
+    "OMNI-ONLY: Gemma-4 global qkv_norm_rope + lossless <bos> sink capture + PRO-KV centering + paged KV store",
+    "head_dim 512; v_from_k=1; bf16 q/k/v; bf16/i8/i4r/i6r/i6-4r paged KV cache",
+    "bf16 in/out, paged KV cache, i32 prokv_state",
+    R4D_PRIO_ONLY, cGemma4ProkvQnr, r4d_rad_gemma4_prokv_qnr_store, nullptr, nullptr, nullptr, nullptr),
 #endif
 
 /* The same store into a bf16 cache: the mirror and the ring hold the values themselves, as
@@ -4143,6 +4184,40 @@ R4D_WIN_TREE_ROT_PAIR(512, 8) R4D_WIN_TREE_ROT_PAIR(512, 16)
 #undef R4D_WIN_TREE_ROT_I64R_ROW
 #undef R4D_WIN_TREE_PAIR
 #undef R4D_WIN_TREE_ROW
+
+#ifdef RAD_OMNI_ONLY
+/* OMNI-ONLY: Gemma-4 global h512 paged attention with lossless <bos> sink + PRO-KV restoration
+ * (scalar split-KV decode/verify + WMMA prefill, plus tree verify). */
+#define R4D_PROKV_ATTN_ROW(G, KVN, KVS, C, KVDOC)                                                 \
+{ "attn_prokv_h512_gqa" #G "_" #KVN, "attn_paged_prokv", "attn",                                  \
+  "OMNI-ONLY: Gemma-4 h512 paged attention with lossless <bos> sink + PRO-KV restoration",         \
+  "head_dim 512, " #G " queries per kv head, paged block 16, any q_len, varlen",                  \
+  "bf16 query (any row pitch), " KVDOC " kv cache, i32 prokv_state, bf16 out",                    \
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,                                                               \
+  ROW(C), NOTUNE,                                                                                 \
+  nullptr, nullptr, r4d_rad_attn_prokv_h512_gqa##G##_##KVS,                                       \
+  r4d_rad_attn_prokv_h512_scratch,                                                                \
+  nullptr, nullptr, nullptr },                                                                    \
+{ "attn_prokv_tree_h512_gqa" #G "_" #KVN, "attn_paged_prokv_tree", "attn",                        \
+  "OMNI-ONLY: Gemma-4 h512 tree-verify paged attention with lossless <bos> sink + PRO-KV",        \
+  "head_dim 512, " #G " queries per kv head, paged block 16, causal tree verify (q_len<=64)",     \
+  "bf16 query (any row pitch), " KVDOC " kv cache, i32 spec_parent & prokv_state, bf16 out",      \
+  RAD_DOMAIN_DEVICE, R4D_PRIO_ONLY,                                                               \
+  ROW(C##Tree), NOTUNE,                                                                           \
+  nullptr, nullptr, r4d_rad_attn_prokv_tree_h512_gqa##G##_##KVS,                                  \
+  r4d_rad_attn_prokv_h512_scratch,                                                                \
+  nullptr, nullptr, nullptr },
+#define R4D_PROKV_ATTN_ALL(G)                                                                     \
+    R4D_PROKV_ATTN_ROW(G, bf16kv, bf16, cProkvH512G##G##Bf16, "bf16")                             \
+    R4D_PROKV_ATTN_ROW(G, i8kv,   i8,   cProkvH512G##G##I8,   "int8")                             \
+    R4D_PROKV_ATTN_ROW(G, i4rkv,  i4r,  cProkvH512G##G##I4r,  "rotated-int4")                     \
+    R4D_PROKV_ATTN_ROW(G, i6rkv,  i6r,  cProkvH512G##G##I6r,  "rotated-int6")                     \
+    R4D_PROKV_ATTN_ROW(G, i64rkv, i64r, cProkvH512G##G##I64r, "rotated-i6-4r")
+R4D_PROKV_ATTN_ALL(1) R4D_PROKV_ATTN_ALL(2) R4D_PROKV_ATTN_ALL(4)
+R4D_PROKV_ATTN_ALL(8) R4D_PROKV_ATTN_ALL(16)
+#undef R4D_PROKV_ATTN_ALL
+#undef R4D_PROKV_ATTN_ROW
+#endif
 
 ROW_DEV_NOTUNE("attn_prefill_h256_gqa12_bf16kv", "attn_paged", "attn",
     D_0,

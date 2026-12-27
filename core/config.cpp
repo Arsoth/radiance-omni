@@ -172,6 +172,15 @@ static const Flag g_flags[] = {
 #endif
                                         "Qwen3.8-Flash-Next only. fp8 (E4M3): GLM-5.3's latent cache;\n"
                                         "DeepSeek-V4.1's compressed latent and index keys, exact" },
+#ifdef RAD_OMNI_ONLY
+    { "--kv-sliding-bf16",    "[MODE]", "off (default) | on -- keep Gemma-4 sliding-window KV group in\n"
+                                        "lossless bf16 while quantising only kv_global (bare flag = on)" },
+    { "--kv-sink-tokens",     "N",      "0 (default) | 1..4 -- keep the first N tokens (pos < N, e.g. 4\n"
+                                        "for <bos> attention sink) in lossless bf16 on Gemma-4 global layers" },
+    { "--kv-prokv",           "[MODE]", "off (default) | on -- enable PRO-KV (arXiv:2612.19709)\n"
+                                        "pre-RoPE K centering (mu_K = mu_V * w_kn) + V-centering on\n"
+                                        "Gemma-4 global layers (bare flag = on)" },
+#endif
     { "--state-cache-dtype",  "T",      "f32 (default) | f16 | f16sr -- the recurrent state cache (delta net):\n"
                                         "f16 halves the state pool, its checkpoints and its traffic;\n"
                                         "f16sr adds deterministic Philox stochastic rounding on f16 state\n"
@@ -1322,6 +1331,31 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
 #endif
             c->kv_cache_dtype = v;
         }
+#ifdef RAD_OMNI_ONLY
+        else if (S("--kv-sliding-bf16")) {
+            if (i + 1 < argc && (!std::strcmp(argv[i + 1], "on") || !std::strcmp(argv[i + 1], "off") ||
+                                 !std::strcmp(argv[i + 1], "true") || !std::strcmp(argv[i + 1], "false"))) {
+                v = argv[++i];
+                c->kv_sliding_bf16 = (!std::strcmp(v, "on") || !std::strcmp(v, "true"));
+            } else {
+                c->kv_sliding_bf16 = true;
+            }
+        }
+        else if (S("--kv-sink-tokens")) {
+            int64_t n = 0;
+            if (!num(0, RAD_PROKV_MAX_SINK, &n)) return RAD_E_INVAL;
+            c->kv_sink_tokens = (int)n;
+        }
+        else if (S("--kv-prokv")) {
+            if (i + 1 < argc && (!std::strcmp(argv[i + 1], "on") || !std::strcmp(argv[i + 1], "off") ||
+                                 !std::strcmp(argv[i + 1], "true") || !std::strcmp(argv[i + 1], "false"))) {
+                v = argv[++i];
+                c->kv_prokv = (!std::strcmp(v, "on") || !std::strcmp(v, "true"));
+            } else {
+                c->kv_prokv = true;
+            }
+        }
+#endif
         else if (S("--state-cache-dtype")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             if (std::strcmp(v, "f32") && std::strcmp(v, "f16") && std::strcmp(v, "f16sr")) {
@@ -3056,6 +3090,11 @@ const ShowRow kShow[] = {
           return c.gpu_memory_mib ? num(c.gpu_memory_mib) : std::string("0 (use --gpu-headroom-mib)"); } },
     { "--gpu-headroom-mib",   [](const Config& c) { return num(c.gpu_headroom_mib); } },
     { "--kv-cache-dtype",     [](const Config& c) { return c.kv_cache_dtype; } },
+#ifdef RAD_OMNI_ONLY
+    { "--kv-sliding-bf16",    [](const Config& c) { return c.kv_sliding_bf16 ? std::string("on") : std::string("off"); } },
+    { "--kv-sink-tokens",     [](const Config& c) { return num(c.kv_sink_tokens); } },
+    { "--kv-prokv",           [](const Config& c) { return c.kv_prokv ? std::string("on") : std::string("off"); } },
+#endif
     { "--state-cache-dtype",  [](const Config& c) { return c.state_cache_dtype; } },
     { "--kv-resident",        [](const Config& c) {
           return c.kv_resident > 0 ? num(c.kv_resident) : std::string("0 (off)"); } },

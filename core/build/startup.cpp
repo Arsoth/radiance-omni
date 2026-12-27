@@ -515,7 +515,11 @@ std::vector<std::string> CheckpointSources::refused() const {
 int rad_tools_declare(const LoadedPlugins& lp, const RadModelMeta& meta, const RadBuildCtx& ctx,
                       Program* out, const std::function<int(RadBuilder*, int64_t)>& also,
                       const Program* ref, const WeightSourceFn& sources, bool instances,
-                      const LoraDeclare* lora, const std::vector<RadFileProfile>* profile) {
+                      const LoraDeclare* lora, const std::vector<RadFileProfile>* profile
+#ifdef RAD_OMNI_ONLY
+                      , const KvProkvDeclareOpts* kv_prokv
+#endif
+                      ) {
     if (!out) return RAD_E_INVAL;
 
     Registry& r = lp.registry ? *lp.registry : rad_tools_registry();
@@ -531,6 +535,9 @@ int rad_tools_declare(const LoadedPlugins& lp, const RadModelMeta& meta, const R
     if (sources) b.set_sources(sources);
     b.set_instances(instances);
     if (profile && !profile->empty()) b.set_expert_profile(profile->data(), (int64_t)profile->size());
+#ifdef RAD_OMNI_ONLY
+    if (kv_prokv) b.set_kv_prokv_opts(kv_prokv->sliding_bf16, kv_prokv->sink_tokens, kv_prokv->prokv);
+#endif
     const bool with_lora = lora && lora->cfg && lora->cfg->enabled();
     if (with_lora) b.set_lora_targets(&lora->targets);
 
