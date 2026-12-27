@@ -146,6 +146,9 @@ struct OaiRequest {
      * OpenAI shape answers the whole message, as llama-server does; Anthropic's answers only what
      * follows it, as Anthropic's API does. */
     std::string     continued;
+    /* True whenever assistant prefill (`continue_final_message` or trailing assistant message)
+     * was active — even if `continued` is empty (e.g. `reasoning_content`-only prefill). */
+    bool            is_assistant_prefill = false;
     /* Anthropic's `context_management` was sent: the answer reports `applied_edits: []`, as the
      * conversation is served as sent. */
     bool            context_management = false;

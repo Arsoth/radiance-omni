@@ -1323,6 +1323,9 @@ struct Request {
     /* Optional assistant-prefill text (`continue_final_message`) so Guard 2 initializes its
      * markdown code-fence / <tool_call> state to match any open fence in the prefilled prefix. */
     std::string          cast_continued_text;
+    /* True whenever assistant prefill (`continue_final_message` or trailing assistant message)
+     * was active (covers both `content` and `reasoning_content` prefills). */
+    bool                 is_assistant_prefill = false;
     /* Effective reasoning effort (e.g. "low", "medium", "high", "xhigh") for per-effort
      * Stage-2 zero-KV </think> exit resolution (empty => base think_exit). */
     std::string          reasoning_effort;
@@ -2333,6 +2336,19 @@ struct Config {
      * (--hats-think-loop-exit on|off; default off globally unless enabled in .hats
      * cast.think_exit.loop_detect or explicitly enabled via CLI/YAML). */
     bool    hats_think_loop_exit            = false;
+    /* OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream)):
+     * v3.3.0 Arm B2-Net Thinking-Only Loop Breaker & Universal Remaining-Budget Safety Net
+     * (`core/think_loop_guard.{h,cpp}`).
+     *   think_loop_breaker: default ON when omni_defaults is active and not in deterministic /
+     *                       KLD / calib / cvec-capture mode (--think-loop-breaker on|off;
+     *                       env RADIANCE_THINK_LOOP_BREAKER).
+     *   think_safety_net:   default ON under the same conditions (--think-safety-net on|off;
+     *                       env RADIANCE_THINK_SAFETY_NET).
+     *   think_soft_ceiling: default 0 (OFF; strictly opt-in exact <think> token cap,
+     *                       --think-soft-ceiling <N>; env RADIANCE_THINK_SOFT_CEILING). */
+    bool    think_loop_breaker              = true;
+    bool    think_safety_net                = true;
+    int32_t think_soft_ceiling              = 0;
     /* HATS Per-Route Sampling (--hats-route-sampling auto|on|off):
      *   auto (default): ON when omni_defaults is active and a HATS CAST profile is loaded.
      *   on / off: explicit operator override (opt-out via --hats-route-sampling off or
