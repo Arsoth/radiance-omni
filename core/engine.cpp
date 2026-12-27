@@ -2869,6 +2869,9 @@ int Engine::step_loop() {
         if (st < 0) return fail_loop(st);
         /* --draft-depth-load: the step's time and tokens, for the rule's rate and prices. */
         if (depth_load_on_) depth_step_note(b, so);
+#ifdef RAD_OMNI_ONLY
+        if (causal_ewma_on_) causal_ewma_step_note(b, so);
+#endif
         /* The step ends here, after its draft rounds, so step timing includes them
          * (Scheduler::step_finished). Non-final prefill chunks that did not sync with the device
          * pass their completion event so prefill_tps credits them on real GPU completion. */
@@ -8240,6 +8243,53 @@ std::string Engine::cvec_json() const {
 /* The engine's part of /server_info: model, cards, KV, drafting and wire, for a running process.
  * The server holds only interfaces, so the engine renders this object and the server splices it in
  * verbatim. */
+#ifdef RAD_OMNI_ONLY
+static Json causal_dflash2_ewma_to_json(const CausalDflashEwma& snap) {
+    Json ew;
+    ew["enabled"] = snap.enabled;
+    if (snap.enabled) {
+        ew["current_depth"]  = snap.current_depth;
+        ew["active_bucket"]  = CausalDflashEwma::bucket_label(snap.last_bucket);
+        ew["expert_tiered"]  = snap.expert_tiered;
+        ew["steps_observed"] = snap.total_steps;
+        ew["switches"]       = snap.switches;
+        Json cands = Json::array();
+        for (int ci = 0; ci < snap.n_cands; ++ci) cands.push_back(snap.cands[ci]);
+        ew["candidates"] = std::move(cands);
+        Json bks = Json::array();
+        for (int b = 0; b < CausalDflashEwma::kBuckets; ++b) {
+            const auto& bk = snap.buckets[b];
+            Json bj;
+            bj["bucket"]        = CausalDflashEwma::bucket_label(b);
+            bj["alpha"]         = snap.bucket_alpha(b);
+            bj["current_depth"] = (snap.expert_tiered || b >= 2)
+                                      ? snap.cands[0]
+                                      : snap.cands[bk.cur_ci];
+            bj["steps"]         = bk.steps;
+            Json ms_map = Json::object();
+            for (int ci = 0; ci < snap.n_cands; ++ci) {
+                if (bk.ms_n[ci] > 0)
+                    ms_map[std::to_string(snap.cands[ci])] = bk.ms[ci];
+            }
+            bj["step_ms"] = std::move(ms_map);
+            bks.push_back(std::move(bj));
+        }
+        ew["buckets"] = std::move(bks);
+    }
+    return ew;
+}
+
+std::string Engine::causal_dflash2_ewma_json() const {
+    if (drafter_.kind != RAD_DRAFT_BLOCK) return {};
+    CausalDflashEwma snap;
+    {
+        std::lock_guard<std::mutex> lk(causal_ewma_mu_);
+        snap = causal_ewma_snap_;
+    }
+    return causal_dflash2_ewma_to_json(snap).dump();
+}
+#endif
+
 std::string Engine::engine_info() const {
     Json e;
     e["arch"]        = meta_.arch_id ? meta_.arch_id : "";
@@ -8362,6 +8412,16 @@ std::string Engine::engine_info() const {
         sp["drafter"] = drafter_name_;
         sp["kind"]    = drafter_.kind == RAD_DRAFT_BLOCK ? "block" : "serial";
         sp["depth"]   = drafter_.depth;
+#ifdef RAD_OMNI_ONLY
+        if (drafter_.kind == RAD_DRAFT_BLOCK) {
+            CausalDflashEwma snap;
+            {
+                std::lock_guard<std::mutex> lk(causal_ewma_mu_);
+                snap = causal_ewma_snap_;
+            }
+            sp["causal_dflash2_ewma"] = causal_dflash2_ewma_to_json(snap);
+        }
+#endif
     }
     sp["grammar_jump_forward"] = cfg_.grammar_jump_forward;
     if (cfg_.grammar_jump_forward)

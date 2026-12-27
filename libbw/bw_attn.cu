@@ -1025,6 +1025,218 @@ __global__ __launch_bounds__(512, 1) void bw_attn_paged_gqa_rot_kernel(const voi
     }
 }
 
+/* Batched 8-token cooperative GQA decode kernel for HD == 128, gqa in [8..16] (e.g. Muse
+ * h128/gqa16 i6-4r/i6r and Qwen4 h128/gqa8):
+ *   - 8x fewer CTA-wide __syncthreads() barriers (2 per 8 KV tokens instead of 2 per token).
+ *   - At gqa == 16 (512 threads = 16 warps): warps 0..7 unpack K[0..7] while warps 8..15 unpack
+ *     V[0..7] simultaneously (100% warp utilization during unpack vs 12.5%, 8x HBM MLP).
+ *   - At 8 <= gqa < 16: warps 0..7 unpack K[wid] and V[wid] in parallel (8 concurrent KV rows).
+ *   - Transposed SMEM s_k[BK][VPL*32] / s_v[BK][VPL*32] (8 KiB total, 0-way bank conflicts). */
+template <int K_BITS, int V_BITS, bool BS16>
+__global__ __launch_bounds__(512, 1) void bw_attn_paged_gqa_h128_rot_kernel(
+    const void* q, const uint8_t* kv,
+    const int32_t* block_table, const void* seqused,
+    const void* cu_seqlens, const void* tpar,
+    const void* sinks, void* out, void* lse_out,
+    float* __restrict__ scratch, AttnPagedCfg cfg) {
+    constexpr int HD  = 128;
+    constexpr int VPL = HD / 32;   /* 4 */
+    constexpr int BK  = 8;
+
+    const int64_t blk  = static_cast<int64_t>(blockIdx.x);
+    const int64_t sp   = blk % cfg.n_splits;
+    const int64_t rkvh = blk / cfg.n_splits;
+    const int64_t kvh  = rkvh % cfg.kv_heads;
+    const int64_t row  = rkvh / cfg.kv_heads;
+    if (row >= cfg.rows) return;
+
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int lane = tid & 31;
+    const int64_t qh = kvh * cfg.gqa + wid;
+    const int64_t head_idx = row * cfg.q_heads + qh;
+
+    const QueryBounds qb = bw_compute_query_bounds(row, seqused, cu_seqlens, tpar, cfg);
+    if (!qb.valid) {
+        if (cfg.n_splits > 1 && lane == 0) {
+            const int64_t stride_f = HD + 2;
+            float* dst = scratch + (head_idx * cfg.n_splits + sp) * stride_f;
+            dst[HD]     = -INFINITY;
+            dst[HD + 1] = 0.0f;
+        }
+        return;
+    }
+
+    int64_t s_lo = qb.k_lo;
+    int64_t s_hi = qb.k_hi;
+    if (cfg.n_splits > 1) {
+        const int64_t span  = (qb.k_hi > qb.k_lo) ? (qb.k_hi - qb.k_lo) : 0;
+        const int64_t chunk = (span + cfg.n_splits - 1) / cfg.n_splits;
+        s_lo = qb.k_lo + sp * chunk;
+        s_hi = (s_lo + chunk < qb.k_hi) ? (s_lo + chunk) : qb.k_hi;
+        if (s_lo >= s_hi) {
+            if (lane == 0) {
+                const int64_t stride_f = HD + 2;
+                float* dst = scratch + (head_idx * cfg.n_splits + sp) * stride_f;
+                dst[HD]     = -INFINITY;
+                dst[HD + 1] = 0.0f;
+            }
+            return;
+        }
+    }
+
+    float q_reg[VPL];
+    float acc[VPL];
+    const int64_t q_row_base = bw::rowoff(cfg.q_v, row, cfg.q_heads * cfg.head_dim);
+    const int64_t q_base     = q_row_base + qh * cfg.q_head_stride;
+#pragma unroll
+    for (int j = 0; j < VPL; ++j) {
+        const int64_t d = static_cast<int64_t>(lane * VPL + j);
+        q_reg[j] = bw::ld_dt(cfg.q_v.dtype, q, q_base + d * cfg.q_ds);
+        acc[j]   = 0.0f;
+    }
+    bw_kvr::fwd<HD>(q_reg, lane, cfg.wht_norm, cfg.rot_mask & 1);
+
+    const int32_t* bt_row = block_table + qb.seq * cfg.bt_pitch;
+    const bool dual_half_unpack = (cfg.gqa == 16);
+
+    __shared__ float s_k[BK][VPL * 32];
+    __shared__ float s_v[BK][VPL * 32];
+    __shared__ int   s_valid[BK];
+
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+
+    for (int64_t k_base = s_lo; k_base < s_hi; k_base += BK) {
+        if (dual_half_unpack) {
+            const int t = wid & 7;
+            const int64_t k_pos = k_base + t;
+            bool ok = (k_pos < s_hi);
+            if (ok && qb.tree && k_pos >= qb.base) {
+                const int64_t rel = k_pos - qb.base;
+                if (rel >= 64 || !((qb.tmask >> rel) & 1ull)) ok = false;
+            }
+            int32_t phys_blk = -1;
+            int64_t blk_off = 0;
+            if (ok) {
+                const int64_t blk_idx = BS16 ? (k_pos >> 4) : (k_pos / cfg.block_size);
+                blk_off               = BS16 ? (k_pos & 15) : (k_pos % cfg.block_size);
+                if (blk_idx >= 0 && blk_idx < cfg.max_blocks)
+                    phys_blk = bt_row[blk_idx * cfg.bt_cs];
+                if (phys_blk < 0 || phys_blk >= cfg.kv_blocks) ok = false;
+            }
+            if (wid < 8 && lane == 0) s_valid[t] = ok ? 1 : 0;
+            if (ok) {
+                const uint8_t* rp = kv + static_cast<int64_t>(phys_blk) * cfg.kv_sb
+                                  + kvh * cfg.kv_sh + blk_off * cfg.kv_so;
+                float tmp[VPL];
+                if (wid < 8) {
+                    bw_kvr::unpack_lane_kv<HD, K_BITS, V_BITS, 0>(rp, lane, tmp);
+#pragma unroll
+                    for (int j = 0; j < VPL; ++j) s_k[t][j * 32 + lane] = tmp[j];
+                } else {
+                    bw_kvr::unpack_lane_kv<HD, K_BITS, V_BITS, 1>(rp, lane, tmp);
+#pragma unroll
+                    for (int j = 0; j < VPL; ++j) s_v[t][j * 32 + lane] = tmp[j];
+                }
+            }
+        } else if (wid < BK) {
+            const int t = wid;
+            const int64_t k_pos = k_base + t;
+            bool ok = (k_pos < s_hi);
+            if (ok && qb.tree && k_pos >= qb.base) {
+                const int64_t rel = k_pos - qb.base;
+                if (rel >= 64 || !((qb.tmask >> rel) & 1ull)) ok = false;
+            }
+            int32_t phys_blk = -1;
+            int64_t blk_off = 0;
+            if (ok) {
+                const int64_t blk_idx = BS16 ? (k_pos >> 4) : (k_pos / cfg.block_size);
+                blk_off               = BS16 ? (k_pos & 15) : (k_pos % cfg.block_size);
+                if (blk_idx >= 0 && blk_idx < cfg.max_blocks)
+                    phys_blk = bt_row[blk_idx * cfg.bt_cs];
+                if (phys_blk < 0 || phys_blk >= cfg.kv_blocks) ok = false;
+            }
+            if (lane == 0) s_valid[t] = ok ? 1 : 0;
+            if (ok) {
+                const uint8_t* rp = kv + static_cast<int64_t>(phys_blk) * cfg.kv_sb
+                                  + kvh * cfg.kv_sh + blk_off * cfg.kv_so;
+                float tmp[VPL];
+                bw_kvr::unpack_lane_kv<HD, K_BITS, V_BITS, 0>(rp, lane, tmp);
+#pragma unroll
+                for (int j = 0; j < VPL; ++j) s_k[t][j * 32 + lane] = tmp[j];
+                bw_kvr::unpack_lane_kv<HD, K_BITS, V_BITS, 1>(rp, lane, tmp);
+#pragma unroll
+                for (int j = 0; j < VPL; ++j) s_v[t][j * 32 + lane] = tmp[j];
+            }
+        }
+        __syncthreads();  /* Barrier 1: all BK unpacked K/V tiles visible */
+
+#pragma unroll
+        for (int t = 0; t < BK; ++t) {
+            if (!s_valid[t]) continue;
+            float partial = 0.0f;
+#pragma unroll
+            for (int j = 0; j < VPL; ++j) partial = fmaf(q_reg[j], s_k[t][j * 32 + lane], partial);
+            const float score = bw::warp_sum_f32(partial) * cfg.scale;
+            if (score != -INFINITY) {
+                const float m_new = (isnan(m_max) || isnan(score)) ? NAN : fmaxf(m_max, score);
+                const float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
+                const float p_val = (m_new == -INFINITY) ? 0.0f : expf(score - m_new);
+                l_sum = l_sum * alpha + p_val;
+                m_max = m_new;
+#pragma unroll
+                for (int j = 0; j < VPL; ++j) acc[j] = fmaf(p_val, s_v[t][j * 32 + lane], acc[j] * alpha);
+            }
+        }
+        __syncthreads();  /* Barrier 2: all warps finished reading s_k/s_v */
+    }
+
+    if (cfg.n_splits > 1) {
+        const int64_t stride_f = HD + 2;
+        float* dst = scratch + (head_idx * cfg.n_splits + sp) * stride_f;
+#pragma unroll
+        for (int j = 0; j < VPL; ++j) dst[j * 32 + lane] = acc[j];
+        if (lane == 0) {
+            dst[HD]     = m_max;
+            dst[HD + 1] = l_sum;
+        }
+        return;
+    }
+
+    const bool has_keys = (l_sum > 0.0f) || isnan(m_max) || isnan(l_sum);
+    if (cfg.has_sinks && has_keys) {
+        const float sk = bw::ld_dt(cfg.sk_v.dtype, sinks, bw::offlin(cfg.sk_v, qh));
+        if (isnan(sk)) {
+            m_max = NAN; l_sum = NAN;
+        } else if (sk > -INFINITY) {
+            const float m_new = isnan(m_max) ? NAN : fmaxf(m_max, sk);
+            const float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
+            l_sum = l_sum * alpha + expf(sk - m_new);
+            m_max = m_new;
+#pragma unroll
+            for (int j = 0; j < VPL; ++j) acc[j] *= alpha;
+        }
+    }
+
+    const bool bad = (__any_sync(0xffffffffu, isnan(m_max) || isnan(l_sum)) != 0);
+    if (lane == 0) bw_store_lse(lse_out, cfg, row, qh, m_max, l_sum, bad);
+    const bool has_out = !bad && (__all_sync(0xffffffffu, l_sum > 0.0f) != 0);
+    if (has_out) {
+        const float inv_l = 1.0f / l_sum;
+#pragma unroll
+        for (int j = 0; j < VPL; ++j) acc[j] *= inv_l;
+        bw_kvr::inv<HD>(acc, lane, cfg.wht_norm, (cfg.rot_mask >> 1) & 1);
+    }
+    const int64_t o_row_base = bw::rowoff(cfg.o_v, row, cfg.q_heads * cfg.head_dim);
+    const int64_t o_base     = o_row_base + qh * cfg.o_head_stride;
+#pragma unroll
+    for (int j = 0; j < VPL; ++j) {
+        const int64_t d = static_cast<int64_t>(lane * VPL + j);
+        bw::st_dt(cfg.o_v.dtype, out, o_base + d * cfg.o_ds, bad ? NAN : (has_out ? acc[j] : 0.0f));
+    }
+}
+
 template <int HD, int K_BITS, int V_BITS, bool BS16>
 __global__ void bw_attn_paged_splitk_rot_kernel(const void* q, const uint8_t* kv,
                                                 const int32_t* block_table, const void* seqused,
@@ -1445,8 +1657,8 @@ __global__ __launch_bounds__(128, 2) void bw_attn_paged_tc_kernel(
                     if constexpr (ROT_BITS != 0) {
                         constexpr int VPL = HD_PAD / 32;
                         const uint8_t* rp = static_cast<const uint8_t*>(kv) + kv_row;
-                        const float k_sc = bw_kvr::load_scale_kv<HD_PAD, K_BITS, V_BITS, 0>(rp);
-                        const float v_sc = bw_kvr::load_scale_kv<HD_PAD, K_BITS, V_BITS, 1>(rp);
+                        float k_sc = 0.0f, v_sc = 0.0f;
+                        bw_kvr::load_scales_kv_pair<HD_PAD, K_BITS, V_BITS>(rp, k_sc, v_sc);
                         if (lane == 0) {
                             s_ksc[n] = k_sc;
                             s_vsc[n] = v_sc;
@@ -1455,11 +1667,23 @@ __global__ __launch_bounds__(128, 2) void bw_attn_paged_tc_kernel(
                         uint16_t kb[VPL], vb[VPL];
                         bw_kvr::unpack_lane_bf16_unscaled_kv<HD_PAD, K_BITS, V_BITS, 0>(rp, lane, k_sc, kb);
                         bw_kvr::unpack_lane_bf16_unscaled_kv<HD_PAD, K_BITS, V_BITS, 1>(rp, lane, v_sc, vb);
+                        if constexpr (VPL == 4) {
+                            /* Vectorized 64-bit SMEM store for sK[n][lane*4..+3] (8B-aligned). */
+                            const uint32_t k01 = static_cast<uint32_t>(kb[0]) | (static_cast<uint32_t>(kb[1]) << 16);
+                            const uint32_t k23 = static_cast<uint32_t>(kb[2]) | (static_cast<uint32_t>(kb[3]) << 16);
+                            *reinterpret_cast<uint2*>(&smem.kv.sK[n][lane * 4]) = make_uint2(k01, k23);
 #pragma unroll
-                        for (int j = 0; j < VPL; ++j) {
-                            const int d = lane * VPL + j;
-                            smem.kv.sK[n][d] = kb[j];
-                            smem.kv.sV_T[d][bw_sv_swiz32(d, n)] = vb[j];
+                            for (int j = 0; j < 4; ++j) {
+                                const int d = lane * 4 + j;
+                                smem.kv.sV_T[d][bw_sv_swiz32(d, n)] = vb[j];
+                            }
+                        } else {
+#pragma unroll
+                            for (int j = 0; j < VPL; ++j) {
+                                const int d = lane * VPL + j;
+                                smem.kv.sK[n][d] = kb[j];
+                                smem.kv.sV_T[d][bw_sv_swiz32(d, n)] = vb[j];
+                            }
                         }
                     } else if (cfg.kv_dt == RAD_BF16) {
                         if (lane == 0) { s_ksc[n] = 1.0f; s_vsc[n] = 1.0f; }
@@ -3376,7 +3600,35 @@ int launch_attn_paged_rot_hd(const RadArgs* a, const RadTensor* q, const RadTens
         if (!bw::grid_fits_1d(gqa_grid_i64)) return RAD_E_SHAPE;
         const unsigned gqa_grid = static_cast<unsigned>(gqa_grid_i64);
         const unsigned gqa_blk  = static_cast<unsigned>(cfg.gqa * 32);
-        if (bs16) {
+        if constexpr (HD == 128) {
+            if (cfg.gqa >= 8 && cfg.gqa <= 16) {
+                if (bs16) {
+                    bw_attn_paged_gqa_h128_rot_kernel<K_BITS, V_BITS, true><<<gqa_grid, gqa_blk, 0, cs>>>(
+                        q->data, kv_u8, static_cast<const int32_t*>(bt->data), su->data,
+                        cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
+                        sinks ? sinks->data : nullptr, out->data, lse_p,
+                        (cfg.n_splits > 1) ? static_cast<float*>(a->scratch) : nullptr, cfg);
+                } else {
+                    bw_attn_paged_gqa_h128_rot_kernel<K_BITS, V_BITS, false><<<gqa_grid, gqa_blk, 0, cs>>>(
+                        q->data, kv_u8, static_cast<const int32_t*>(bt->data), su->data,
+                        cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
+                        sinks ? sinks->data : nullptr, out->data, lse_p,
+                        (cfg.n_splits > 1) ? static_cast<float*>(a->scratch) : nullptr, cfg);
+                }
+            } else if (bs16) {
+                bw_attn_paged_gqa_rot_kernel<HD, K_BITS, V_BITS, true><<<gqa_grid, gqa_blk, 0, cs>>>(
+                    q->data, kv_u8, static_cast<const int32_t*>(bt->data), su->data,
+                    cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
+                    sinks ? sinks->data : nullptr, out->data, lse_p,
+                    (cfg.n_splits > 1) ? static_cast<float*>(a->scratch) : nullptr, cfg);
+            } else {
+                bw_attn_paged_gqa_rot_kernel<HD, K_BITS, V_BITS, false><<<gqa_grid, gqa_blk, 0, cs>>>(
+                    q->data, kv_u8, static_cast<const int32_t*>(bt->data), su->data,
+                    cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,
+                    sinks ? sinks->data : nullptr, out->data, lse_p,
+                    (cfg.n_splits > 1) ? static_cast<float*>(a->scratch) : nullptr, cfg);
+            }
+        } else if (bs16) {
             bw_attn_paged_gqa_rot_kernel<HD, K_BITS, V_BITS, true><<<gqa_grid, gqa_blk, 0, cs>>>(
                 q->data, kv_u8, static_cast<const int32_t*>(bt->data), su->data,
                 cus ? cus->data : nullptr, tpar ? tpar->data : nullptr,

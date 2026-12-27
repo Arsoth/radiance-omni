@@ -650,6 +650,19 @@ HttpResponse Server::handle_server_info(const HttpRequest& req) {
         if (e.is_discarded() || !e.is_object())
             RAD_WARN("server: engine_info is not a JSON object; /server_info omits it");
         else {
+#ifdef RAD_OMNI_ONLY
+            /* Splice fresh live EWMA adaptive draft-depth telemetry on every /server_info query. */
+            if (opt_.causal_dflash2_ewma_json) {
+                const std::string live = opt_.causal_dflash2_ewma_json();
+                if (!live.empty()) {
+                    json ew = json::parse(live, nullptr, false);
+                    if (!ew.is_discarded() && ew.is_object() &&
+                        e.contains("speculation") && e["speculation"].is_object()) {
+                        e["speculation"]["causal_dflash2_ewma"] = std::move(ew);
+                    }
+                }
+            }
+#endif
             /* Strip filesystem paths for non-admin callers (including read-only remote dashboard
              * clients): never expose host directory paths, xstats file paths, checkpoint dirs, or
              * control vector file paths. Keep only the container filename so the dashboard label

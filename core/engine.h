@@ -1119,6 +1119,20 @@ private:
      * on block drafters (sched/draft_depth.h); sized to max_seqs at init (zero step-path allocs). */
     std::vector<DraftDepthGreedy>        depth_greedy_;
     std::vector<const DraftDepthGreedy*> depth_greedy_ptrs_;
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: online EWMA E[tokens(d)]/step_ms(d) adaptive draft depth
+     * (d in {3, 5, 7}) for causal DFlash2 block drafters (sched/draft_depth.h). */
+    CausalDflashEwma causal_ewma_;
+    bool             causal_ewma_on_ = false;
+    std::chrono::steady_clock::time_point causal_ewma_note_t_{};
+    int              causal_ewma_note_step_   = -2;
+    int              causal_ewma_note_bucket_ = -1;
+    int              causal_ewma_note_seqs_   = 0;
+    int              causal_ewma_note_depth_  = 0;
+    mutable std::mutex causal_ewma_mu_;
+    CausalDflashEwma   causal_ewma_snap_;
+    void causal_ewma_step_note(const RadBatch* b, const StepOut& so);
+#endif
     int           depth_seen_ = 0;                      /* rounds observed this step */
     static constexpr int64_t kDepthSpinUs = 3000;      /* poll this long for a round, then block */
     struct DepthStats {
@@ -1388,6 +1402,10 @@ private:
     long long calib_tokens_ = 0;
     /* The engine half of /server_info, as a JSON object. See the definition in engine.cpp. */
     std::string engine_info() const;
+#ifdef RAD_OMNI_ONLY
+    /* Live per-request JSON snapshot for /server_info["engine"]["speculation"]["causal_dflash2_ewma"]. */
+    std::string causal_dflash2_ewma_json() const;
+#endif
     /* The sampler a request that sends no settings runs with: the container's generation defaults
      * with the operator's flags over them (resolve_sampling_defaults, engine.cpp). A mode that
      * builds requests with no client -- --diagnose -- samples with what the server would. */

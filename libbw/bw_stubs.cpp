@@ -242,6 +242,10 @@ BW_WEAK_STUB(bw_rad_dsa_token_select)
 BW_WEAK_STUB(bw_rad_mqa_attn_sparse)
 BW_WEAK_STUB(bw_rad_pixtral_rope)
 BW_WEAK_STUB(bw_rad_embed_attn)
+BW_WEAK_STUB(bw_rad_gram_accum)
+BW_WEAK_STUB(bw_rad_rel_sinusoid)
+BW_WEAK_STUB(bw_rad_conv2d)
+BW_WEAK_STUB(bw_rad_attn_local_rel)
 
 extern "C" __attribute__((weak)) int bw_rad_ar_init(const RadParam*, int, int, int, void** state) {
     if (state) *state = nullptr;

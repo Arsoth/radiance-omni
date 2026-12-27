@@ -1465,6 +1465,31 @@ TEST(draft_depth_adaptive_parses_and_needs_a_coupled_chain) {
     CHECK_EQ(parse_fresh({ "--draft-depth", "adaptive", "--draft-verify", "block" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--draft-depth", "adaptive", "--draft-depth-min", "4", "--draft-depth-max", "3" }),
              RAD_E_INVAL);
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY: explicit numeric --draft-depth N locks fixed depth N and disables adaptive. */
+    Config numd;
+    CHECK_EQ(parse({ "--draft-depth", "3" }, &numd), RAD_OK);
+    CHECK(!numd.draft_depth_adaptive);
+    CHECK_EQ(numd.n_spec, 3);
+    CHECK(numd.given.count("--num-speculative-tokens") == 1);
+    CHECK_EQ(numd.given.at("--num-speculative-tokens"), std::string("command line (via --draft-depth)"));
+    Config numd_det;
+    CHECK_EQ(parse({ "--draft-depth", "3", "--deterministic" }, &numd_det), RAD_OK);
+    CHECK(!numd_det.draft_depth_adaptive);
+    CHECK_EQ(numd_det.n_spec, 3);
+    CHECK(numd_det.deterministic);
+    /* A later --draft-depth adaptive overrides an earlier numeric --draft-depth N and unlocks n_spec. */
+    Config numd_over;
+    CHECK_EQ(parse({ "--draft-depth", "3", "--draft-depth", "adaptive" }, &numd_over), RAD_OK);
+    CHECK(numd_over.draft_depth_adaptive);
+    CHECK_EQ(numd_over.n_spec, -1);
+    CHECK(numd_over.given.count("--num-speculative-tokens") == 0);
+    /* Conflicting explicit --num-speculative-tokens + numeric --draft-depth N are rejected in either order. */
+    CHECK_EQ(parse_fresh({ "--num-speculative-tokens", "7", "--draft-depth", "3" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--draft-depth", "3", "--num-speculative-tokens", "7" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--draft-depth", "65" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--draft-depth", "-1" }), RAD_E_INVAL);
+#endif
 }
 
 /* --draft-depth-load is off unless asked for: the load-aware rule of the adaptive chain. It needs

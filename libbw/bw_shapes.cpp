@@ -2996,4 +2996,93 @@ int bw_shape_dfly2_block_gated_attn(const RadParam* p, int n_p, int operand, Rad
     return o.finish(operand, out);
 }
 
+/* GPTQ calibration Gram accumulator & Gemma-4 Audio conformer shapes (match libref/ref_shapes.cpp) */
+int bw_shape_gram_accum(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0);
+    const int64_t n = gi(p, n_p, "n", 0);
+    const char* dt  = gs(p, n_p, "dtype");
+    if (M <= 0 || n <= 0) return RAD_E_UNSUPPORTED;
+    OpdList o;
+    if (dt && std::strcmp(dt, "bf16") == 0) {
+        o.t(RAD_BF16, { M, n });
+        o.skip();
+    } else {
+        const int64_t g = gi(p, n_p, "group", 0);
+        if (g <= 0) return RAD_E_UNSUPPORTED;
+        const int64_t ng = (n + g - 1) / g;
+        const uint32_t xdt = (dt && std::strcmp(dt, "i8a8") == 0) ? (uint32_t)RAD_I8 : (uint32_t)RAD_F8E4M3;
+        o.t(xdt, { M, n });
+        o.t(RAD_F32, { M, ng });
+    }
+    o.t(RAD_F32, { n, n });
+    return o.finish(operand, out);
+}
+
+int bw_shape_rel_sinusoid(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = gi(p, n_p, "M", 0);
+    const int64_t n = gi(p, n_p, "n", 0);
+    if (M <= 0 || n <= 0 || (n & 1) != 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    OpdList o;
+    o.t(D, { M, n });
+    return o.finish(operand, out);
+}
+
+int bw_shape_conv2d(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M    = gi(p, n_p, "M", 0);
+    const int64_t W    = gi(p, n_p, "width", 0);
+    const int64_t cin  = gi(p, n_p, "cin", 0);
+    const int64_t cout = gi(p, n_p, "cout", 0);
+    const int64_t kh   = gi(p, n_p, "kh", 0);
+    const int64_t kw   = gi(p, n_p, "kw", 0);
+    const int64_t st   = gi(p, n_p, "stride", 1);
+    const int64_t pad  = gi(p, n_p, "pad", 0);
+    const int64_t cdiv = gi(p, n_p, "cu_div", 1);
+    const int64_t vst  = gi(p, n_p, "valid_stride", 1);
+    const int64_t sw   = gi(p, n_p, "stride_w", st);
+    const int64_t grp  = gi(p, n_p, "groups", 1);
+    if (M <= 0 || W <= 0 || cin <= 0 || cout <= 0 || kh <= 0 || kw <= 0 ||
+        st <= 0 || sw <= 0 || pad < 0 || cdiv <= 0 || vst <= 0 || grp <= 0 ||
+        (cin % grp) != 0 || (cout % grp) != 0 || (M % (cdiv * st)) != 0)
+        return RAD_E_UNSUPPORTED;
+    const int64_t T  = M / cdiv;
+    if (T + 2 * pad < kh || W + 2 * pad < kw) return RAD_E_UNSUPPORTED;
+    const int64_t To = (T + 2 * pad - kh) / st + 1;
+    const int64_t Wo = (W + 2 * pad - kw) / sw + 1;
+    if (To <= 0 || Wo <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t cin_g = cin / grp;
+    OpdList o;
+    o.t(D, { T, W * cin });
+    if (gi(p, n_p, "t_last", 0) != 0) o.t(D, { cout, cin_g, kw, kh });
+    else                              o.t(D, { cout, cin_g, kh, kw });
+    o.t_idx({ 2 }, 0, -1, RAD_OPD_F_IDX_CU);
+    o.t_idx({ T * vst }, 2);
+    o.t(D, { To, Wo * cout });
+    o.t(D, { cout });
+    return o.finish(operand, out);
+}
+
+int bw_shape_attn_local_rel(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M    = gi(p, n_p, "M", 0);
+    const int64_t hd   = gi(p, n_p, "head_dim", 0);
+    const int64_t H    = gi(p, n_p, "n_head", 0);
+    const int64_t L    = gi(p, n_p, "left", 0);
+    const int64_t R    = gi(p, n_p, "right", 0);
+    const int64_t cdiv = gi(p, n_p, "cu_div", 1);
+    if (M <= 0 || hd <= 0 || H <= 0 || L < 0 || R != 0 || cdiv <= 0 || (M % cdiv) != 0)
+        return RAD_E_UNSUPPORTED;
+    const int64_t T = M / cdiv;
+    const uint32_t D = act_dt(p, n_p);
+    OpdList o;
+    o.t(D, { T, H * hd });
+    o.t(D, { T, H * hd });
+    o.t(D, { T, H * hd });
+    o.t(D, { L + 1, H * hd });
+    o.t(D, { hd });
+    o.t_idx({ 2 }, 0, -1, RAD_OPD_F_IDX_CU);
+    o.t(D, { T, H * hd });
+    return o.finish(operand, out);
+}
+
 }  /* extern "C" */
