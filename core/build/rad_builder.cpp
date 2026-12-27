@@ -1052,6 +1052,7 @@ int Builder::op_reads(rad_op h, const rad_buf* b, int n) {
     for (int i = 0; i < n; ++i) {
         if (b[i] == 0 || b[i] >= prog_.buffers.size()) return RAD_E_INVAL;
         op_bufs_[h].reads.push_back(b[i]);
+        prog_.ops[h].reads.push_back(b[i]);
     }
     return RAD_OK;
 }
@@ -1061,6 +1062,7 @@ int Builder::op_writes(rad_op h, const rad_buf* b, int n) {
     for (int i = 0; i < n; ++i) {
         if (b[i] == 0 || b[i] >= prog_.buffers.size()) return RAD_E_INVAL;
         op_bufs_[h].writes.push_back(b[i]);
+        prog_.ops[h].writes.push_back(b[i]);
     }
     return RAD_OK;
 }

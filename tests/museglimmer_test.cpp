@@ -2648,4 +2648,57 @@ TEST(museglimmer_fuses_qkv_norm_rope_kv_store_and_act_mul) {
     CHECK_EQ(count_issued(issued_ops(fb, *v_fb[0]), "sigmoid"), 8);
 }
 
+/* Bug 1 (v3.3.0 live R9700 Gate 2): Muse Glimmer 1.5 compressed-video tower
+ * (`video_compression_ratio = 4`, `video_pool = 2`) MUST succeed on pure RAD_MM_IMAGE and pure
+ * RAD_MM_VIDEO passes (as BatchBuilder::build_encoder() now emits), while still failing cleanly
+ * if a buggy caller mixes RAD_MM_IMAGE | RAD_MM_VIDEO in one pass. */
+TEST(v330_muse15_compressed_video_tower_accepts_pure_image_and_video_passes) {
+    MetaKV mk = with_vision(muse_meta());
+    mk.set("vision_config.video_compression_ratio", "4");
+    RadBuilder b;
+    RadBuildCtx ctx = muse_ctx(0, 1, 64);
+    REQUIRE_EQ(museglimmer::declare(&b, mk.meta(), &ctx), RAD_OK);
+    static uint16_t pix[64 * 1176];
+    static int32_t coord[4 * 64];
+    for (int64_t i = 0; i < 64; ++i) {
+        const int64_t in = i % 32;
+        coord[0 * 64 + i] = (int32_t)(in / 4);
+        coord[1 * 64 + i] = (int32_t)(in % 4);
+        coord[2 * 64 + i] = 8;
+        coord[3 * 64 + i] = 4;
+    }
+    static const int32_t cu[] = { 0, 32, 64 };
+    static const int32_t sh[] = { 8, 8 }, sw[] = { 4, 4 };
+    auto run_with_enc = [&](int32_t enc_mask) {
+        RadBatch batch{};
+        batch.enc         = enc_mask;
+        batch.enc_n_patch = 64;
+        batch.enc_pixels  = pix;
+        batch.enc_coord   = coord;
+        batch.enc_n_seg   = 2;
+        batch.enc_cu      = cu;
+        batch.enc_seg_h   = sh;
+        batch.enc_seg_w   = sw;
+        batch.enc_max_seg = 32;
+        RadCtx c{ .b = &b, .batch = &batch };
+        c.rank = 0;
+        c.world = 1;
+        museglimmer::step(&c, &batch);
+        c.batch = nullptr; /* avoid dangling stack pointer after return */
+        return c;
+    };
+
+    RadCtx c_img = run_with_enc((int32_t)RAD_MM_IMAGE);
+    CHECK(c_img.step_fail.empty());
+    CHECK_LINT(b, &c_img);
+
+    RadCtx c_vid = run_with_enc((int32_t)RAD_MM_VIDEO);
+    CHECK(c_vid.step_fail.empty());
+    CHECK_LINT(b, &c_vid);
+
+    RadCtx c_mix = run_with_enc((int32_t)(RAD_MM_IMAGE | RAD_MM_VIDEO));
+    CHECK(!c_mix.step_fail.empty());
+    CHECK(c_mix.issues.empty());
+}
+
 RAD_TEST_MAIN()

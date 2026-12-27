@@ -769,7 +769,7 @@ private:
      * forward pass alone (kIssueModel: the next step's, issued before this one is read back), or
      * that pass's sampler alone (kIssueSampler, once the host has committed its inputs). Every
      * release must set it; a stale value would make a draft pass issue only its sampler. */
-    enum { kIssueAll = 0, kIssueModel = 1, kIssueSampler = 2 };
+    enum { kIssueAll = 0, kIssueModel = 1, kIssueSampler = 2, kIssueModelRank0 = 3 };
     std::atomic<int>              issue_what_{kIssueAll};
     std::atomic<int>              step_status_{RAD_OK};
     std::atomic<bool>             stopping_{false};
@@ -1056,7 +1056,7 @@ private:
      * wants this step committed first. See Scheduler::step_next. */
     int  issue_ahead(const RadBatch** out);
     /* The arena level and the followers' pools, before any release that runs a forward pass. */
-    int  prepare_release(const RadBatch* b);
+    int  prepare_release(const RadBatch* b, bool rank0_only = false);
     /* Whether a step may be issued ahead: requires that the drafter, if any, runs on the card (the
      * prompt-lookup drafter reads the committed sequence). */
     bool pipelining_ = false;
@@ -1266,6 +1266,7 @@ private:
      * inside one. `enc_cache_` caches encoded embeddings across requests and turns by content key. */
     int  run_encodes();
     int32_t enc_step_ = 0;
+    bool    enc_rank0_only_ = false;
     void drain_completed();
     /* Terminal ids drain_completed() took, reused so steady state allocates nothing. */
     std::vector<uint64_t> done_;
@@ -1318,7 +1319,7 @@ private:
      * level k serves (level 0 is the full plan); empty when the arena lends nothing. The floor is
      * the largest recent step: the loan grows past it only after no step that large has run for a
      * while, so a run of prefill chunks does not refill and recall the slab between chunks. */
-    int  arena_step(const RadBatch* b);
+    int  arena_step(const RadBatch* b, bool rank0_only = false);
     void arena_tick(uint64_t now_ns);
     int  arena_level(int64_t rows) const;
     std::vector<int64_t> arena_rows_;

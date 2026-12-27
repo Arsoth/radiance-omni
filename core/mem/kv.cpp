@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cassert>
 #include <cstring>
+#include <numeric>
 
 namespace rad {
 
@@ -501,6 +502,19 @@ int64_t KVManager::paged_split(int64_t budget_bytes, std::vector<int64_t>* block
         else if (!stream_.windowed(p.index)) open.push_back(p.index);
     }
     kvstream_split_windows(plans_, stream_, max_ctx_, max_seqs_, &remaining, &out);
+    const bool has_unstreamed_full = has_unstreamed_full_group();
+    bool has_window = false, open_has_unbounded = false;
+    for (const auto& p : plans_) {
+        if (!p.paged()) continue;
+        if (p.kind == RAD_KV_WINDOW && !p.runtime_win && !stream_.windowed(p.index)) {
+            has_window = true;
+        }
+    }
+    for (int32_t i : open) {
+        const auto& p = plans_[i];
+        if (p.kind != RAD_KV_WINDOW || p.runtime_win) { open_has_unbounded = true; break; }
+    }
+
     /* Every paged group is zero: this rank limits nothing, so take the cap, or report unbounded. */
     if (open.empty() && !zeros.empty()) {
         const int64_t tokens = tokens_cap_ > 0 ? tokens_cap_ : kUnboundedTokens;
@@ -512,30 +526,101 @@ int64_t KVManager::paged_split(int64_t budget_bytes, std::vector<int64_t>* block
     }
 
     int64_t tokens = 0;
-    while (!open.empty() && remaining > 0) {
-        double cost = 0;
-        for (int32_t i : open)
-            cost += (double)plans_[i].bytes_per_block / (double)plans_[i].block_size;
-        if (cost <= 0) break;
-        tokens = (int64_t)((double)remaining / cost);
-        /* One block table serves every rank (Engine::serve checks it), so no rank carves more
-         * than the least of them. */
-        if (tokens_cap_ > 0 && tokens > tokens_cap_) tokens = tokens_cap_;
-
-        /* A windowed group cannot address past its pool cap; cap it and give the bytes back to
-         * the others. A runtime-window group's cap is the context plus its ring (a fixed cost). */
-        int32_t capped = -1;
-        for (int32_t i : open) {
-            const auto& p = plans_[i];
-            if (p.kind != RAD_KV_WINDOW || p.runtime_win) continue;
-            if (tokens / p.block_size > window_pool_cap(p)) { capped = i; break; }
+    if (has_unstreamed_full && has_window && !open.empty() && remaining > 0) {
+        /* Hybrid SWA + Global balance: find the exact largest token count T (monotone in
+         * remaining, rank-invariant across uneven TP & zero groups) whose per-group blocks
+         * fit in `remaining`. Windowed groups use window_blocks_for_tokens(p, T, true),
+         * preventing high-max-num-seqs sliding groups (e.g. Gemma-4's 50 SWA layers @ 400 KiB/tok)
+         * from absorbing >90% of KV VRAM and starving the global context pool. */
+        auto blocks_for_tok = [&](const KVGroupPlan& p, int64_t t) -> int64_t {
+            if (p.kind == RAD_KV_WINDOW && !p.runtime_win)
+                return window_blocks_for_tokens(p, t, /*has_full=*/true);
+            return p.block_size > 0 ? t / p.block_size : 0;
+        };
+        auto fits = [&](int64_t t) -> bool {
+            __int128 sum = 0;
+            for (int32_t i : open) {
+                const auto& p = plans_[i];
+                const int64_t b = blocks_for_tok(p, t);
+                sum += (__int128)b * (__int128)p.bytes_per_block;
+                if (sum > (__int128)remaining) return false;
+            }
+            return sum <= (__int128)remaining;
+        };
+        if (!open_has_unbounded) {
+            /* All full and runtime-window groups are zero on this rank; only fixed-window groups
+             * are open. If every open fixed-window group fits its full window_pool_cap, this rank
+             * limits nothing. */
+            __int128 cap_cost = 0;
+            for (int32_t i : open)
+                cap_cost += (__int128)window_pool_cap(plans_[i]) * (__int128)plans_[i].bytes_per_block;
+            if (cap_cost <= (__int128)remaining) {
+                tokens = tokens_cap_ > 0 ? tokens_cap_ : kUnboundedTokens;
+                for (int32_t i : open)
+                    out[i] = tokens == kUnboundedTokens
+                                 ? window_pool_cap(plans_[i])
+                                 : blocks_for_tok(plans_[i], tokens);
+                for (int32_t i : zeros) out[i] = zero_blocks(plans_[i], tokens);
+                if (blocks) *blocks = std::move(out);
+                return tokens;
+            }
         }
-        if (capped < 0) break;
-        out[capped] = window_pool_cap(plans_[capped]);
-        remaining -= out[capped] * plans_[capped].bytes_per_block;
-        open.erase(std::find(open.begin(), open.end(), capped));
+        /* Search on multiples of gcd(open block sizes) so every group's block boundaries are
+         * reachable even under heterogeneous block sizes, using exponential doubling to establish
+         * a guaranteed infeasible upper bound before binary searching. */
+        int64_t step = 0;
+        for (int32_t i : open) {
+            if (plans_[i].block_size > 0)
+                step = step > 0 ? std::gcd(step, plans_[i].block_size) : plans_[i].block_size;
+        }
+        if (step > 0) {
+            const int64_t cap_units = tokens_cap_ > 0 ? (tokens_cap_ / step) : (INT64_MAX / step);
+            int64_t lo = 0;
+            int64_t hi = std::min<int64_t>(1, cap_units);
+            while (hi < cap_units && fits(hi * step)) {
+                lo = hi;
+                hi = (hi <= cap_units / 2) ? (hi * 2) : cap_units;
+            }
+            if (hi == cap_units && fits(hi * step)) {
+                lo = hi;
+            } else {
+                while (lo < hi) {
+                    const int64_t mid = lo + (hi - lo + 1) / 2;
+                    if (fits(mid * step)) lo = mid;
+                    else                  hi = mid - 1;
+                }
+            }
+            tokens = lo * step;
+            if (tokens_cap_ > 0 && tokens_cap_ > tokens && fits(tokens_cap_))
+                tokens = tokens_cap_;
+        }
+        for (int32_t i : open) out[i] = remaining > 0 ? blocks_for_tok(plans_[i], tokens) : 0;
+    } else {
+        while (!open.empty() && remaining > 0) {
+            double cost = 0;
+            for (int32_t i : open)
+                cost += (double)plans_[i].bytes_per_block / (double)plans_[i].block_size;
+            if (cost <= 0) break;
+            tokens = (int64_t)((double)remaining / cost);
+            /* One block table serves every rank (Engine::serve checks it), so no rank carves more
+             * than the least of them. */
+            if (tokens_cap_ > 0 && tokens > tokens_cap_) tokens = tokens_cap_;
+
+            /* A windowed group cannot address past its pool cap; cap it and give the bytes back to
+             * the others. A runtime-window group's cap is the context plus its ring (a fixed cost). */
+            int32_t capped = -1;
+            for (int32_t i : open) {
+                const auto& p = plans_[i];
+                if (p.kind != RAD_KV_WINDOW || p.runtime_win) continue;
+                if (tokens / p.block_size > window_pool_cap(p)) { capped = i; break; }
+            }
+            if (capped < 0) break;
+            out[capped] = window_pool_cap(plans_[capped]);
+            remaining -= out[capped] * plans_[capped].bytes_per_block;
+            open.erase(std::find(open.begin(), open.end(), capped));
+        }
+        for (int32_t i : open) out[i] = remaining > 0 ? tokens / plans_[i].block_size : 0;
     }
-    for (int32_t i : open) out[i] = remaining > 0 ? tokens / plans_[i].block_size : 0;
     for (int32_t i : zeros) out[i] = remaining > 0 ? zero_blocks(plans_[i], tokens) : 0;
     /* A dense-read group's floor is already charged; with no other open group the pool still pages
      * one full-length sequence, which is what the report and the admission cap see, or under
@@ -568,12 +653,21 @@ int64_t KVManager::pool_mib_for_tokens(int64_t tokens, int64_t max_mib) const {
     return hi;
 }
 
+bool KVManager::has_unstreamed_full_group() const {
+    for (const auto& q : plans_) {
+        if (q.paged() && q.kind == RAD_KV_FULL &&
+            !stream_.windowed(q.index) && !kvstream_dense(q, plans_, stream_))
+            return true;
+    }
+    return false;
+}
+
 int64_t KVManager::zero_blocks(const KVGroupPlan& p, int64_t tokens) const {
     if (tokens == kUnboundedTokens) return 0;
-    const int64_t b = tokens / p.block_size;
-    if (p.kind == RAD_KV_WINDOW && !p.runtime_win && b > window_pool_cap(p))
-        return window_pool_cap(p);
-    return b;
+    if (p.kind == RAD_KV_WINDOW && !p.runtime_win) {
+        return window_blocks_for_tokens(p, tokens, has_unstreamed_full_group());
+    }
+    return tokens / p.block_size;
 }
 
 int KVManager::carve_into(Pool& kv_pool) {
@@ -1533,6 +1627,34 @@ int64_t KVManager::window_seq_cap(const KVGroupPlan& p) const {
 
 int64_t KVManager::window_pool_cap(const KVGroupPlan& p) const {
     return max_seqs_ * (p.window_blocks + 1) + step_blocks(p);
+}
+
+int64_t KVManager::window_blocks_for_tokens(const KVGroupPlan& p, int64_t tokens,
+                                            bool has_full) const {
+    if (tokens <= 0 || p.block_size <= 0) return 0;
+    const int64_t raw = tokens / p.block_size;
+    if (p.kind != RAD_KV_WINDOW || p.runtime_win) return raw;
+    const int64_t hard = window_pool_cap(p);
+    /* When concurrency is already explicitly bounded (max_seqs <= 8), honor exact window_pool_cap
+     * so every configured slot gets its full sliding window. Only when max_seqs > 8 (e.g. stock
+     * default 256) apply hybrid SWA+Global balance so an oversized sliding cap cannot absorb >90%
+     * of KV VRAM and starve the global context pool. */
+    if (!has_full || max_seqs_ <= 8) return std::min(raw, hard);
+    const int64_t floor_b = std::min(hard, window_seq_cap(p));
+    if (raw <= floor_b) return raw;
+    /* Hybrid SWA + Global pool balance: once one full-length sequence's sliding window
+     * (window_seq_cap) is covered, grow the sliding pool at 1 block per K global blocks
+     * (K = clamp(ctx_ref / (4 * window), 1, 32), scaling with the context-to-window ratio)
+     * up to window_pool_cap. Short-context configs (max_ctx <= 4 * window) keep K = 1
+     * (stock 1:1 split), while long-context hybrid models like Gemma-4 (131K / 1040 -> K = 31,
+     * 262K / 1040 -> K = 32) prevent high max_num_seqs sliding pools from starving the global
+     * context pool. Pure rank-invariant function of `tokens` and model geometry (zero dependence
+     * on bytes_per_block), so uneven TP ranks and zero groups carve identical block counts. */
+    const int64_t win_tok = p.window_blocks * p.block_size;
+    const int64_t ctx_ref = max_ctx_ > 0 ? max_ctx_ : 131072;
+    const int64_t k = std::clamp<int64_t>(win_tok > 0 ? (ctx_ref / 4) / win_tok : 1, 1, 32);
+    const int64_t scaled = floor_b + (raw - floor_b) / k;
+    return std::min(hard, scaled);
 }
 
 int64_t KVManager::step_blocks(const KVGroupPlan& p) const {

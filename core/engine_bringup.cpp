@@ -676,6 +676,10 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     const bool tower_is_omni_auto = false;
 #endif
     TablePlacement tw = cfg_.tower_placement;
+    if (tw == TablePlacement::Auto) {
+        /* Stock / non-Omni / --no-omni-defaults fallback for --vision-tower-placement auto. */
+        tw = TablePlacement::Vram;
+    }
     if (tw == TablePlacement::Ram) {
         if (tower_max == 0) {
             const auto mm_git = cfg_.given.find("--mm-max-patches");
@@ -3022,6 +3026,7 @@ int Engine::declare() {
                     (__int128)n_sliding * kv_h_rank * 2 * hd * 2 * ((__int128)sw_win + 32);
                 actx.kv_window_bytes_per_seq_bf16 =
                     sw_per_seq > (__int128)INT64_MAX ? INT64_MAX : (int64_t)sw_per_seq;
+                actx.kv_window_tokens = sw_win;
             }
         }
         actx.is_omni_container = (omni_ != nullptr);
@@ -4932,6 +4937,15 @@ int Engine::plan() {
         int64_t ck_slot = 0, host_arenas = 0;
         bool ngram_device = false, ngram_host = false;
         const int64_t ctx = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
+        /* Check rank-0-only TP encoder eligibility across ALL ranks before building facts so
+         * BatchBuilder::device_bytes() accurately omits peer encoder staging on ranks > 0. */
+        enc_rank0_only_ = !ranks_.empty();
+        for (const auto& r : ranks_) {
+            if (!r || !encoder_supports_rank0_only(r->program, cfg_.tp)) {
+                enc_rank0_only_ = false;
+                break;
+            }
+        }
         for (auto& r : ranks_) {
             RAD_TRY(rad_dev_set(r->device));
             VramFacts f{};
@@ -5068,7 +5082,9 @@ int Engine::plan() {
                       : r->program.is_image_filter() ? gen::FilterDriver::device_bytes(r->program)
                       : r->program.is_restoration()  ? gen::RestorationDriver::device_bytes(r->program, rad_tools_encode_geom(plugins_))
                       : r->program.is_shape_generator() ? gen::ShapeDriver::device_bytes(r->program)
-                                                        : BatchBuilder::device_bytes(r->program, cfg_, kg);
+                                                        : BatchBuilder::device_bytes(
+                                                              r->program, cfg_, kg,
+                                                              enc_rank0_only_ && r->index > 0);
             if (f.staging < 0) return RAD_E_INVAL;
             late_step_bytes_ = std::max(late_step_bytes_, f.staging);
             int64_t lazy = r->program.scratch_regions > 1 ? f.queue_bytes : 0;
@@ -5258,9 +5274,20 @@ int Engine::plan() {
             auto pin_for = [&](bool emb, bool tw_ram, bool hp_omni) {
                 const TablePlacement at = emb ? TablePlacement::Ram : TablePlacement::Vram;
                 int64_t pin = late + (hp_omni ? ((int64_t)cfg_.tp * cfg_.host_pool_mib * ((int64_t)1 << 20)) : 0);
+                int64_t tw_max = 0, tw_sharded_max = 0;
                 for (size_t i = 0; i < wfs.size(); ++i) {
                     if (emb) pin += emb_bytes[i];
-                    if (tw_ram) pin += tower_pin_bytes(wfs[i], at);
+                    if (tw_ram) {
+                        tw_max = std::max(tw_max, tower_pin_bytes(wfs[i], at));
+                        const int64_t sh =
+                            wfs[i].tower_sharded - (at == TablePlacement::Ram ? wfs[i].tower_sharded_lookup : 0);
+                        tw_sharded_max = std::max(tw_sharded_max, std::max<int64_t>(0, sh));
+                    }
+                }
+                if (tw_ram && tw_max > 0) {
+                    pin += align_up(tw_max, (int64_t)1 << 20) +
+                           (int64_t)std::max(0, cfg_.tp - 1) *
+                               align_up(tw_sharded_max, (int64_t)1 << 20);
                 }
                 return pin;
             };
@@ -5340,13 +5367,16 @@ int Engine::plan() {
             ask.cards = rank_devices();
             /* The tables that will sit in host memory (resolve_table_placement, after the grant)
              * are no part of what the card must hold. Asked for, a model whose encoder towers are
-             * pinned could not load beside anything, its claim being larger than the card. */
+             * pinned could not load beside anything, its claim being larger than the card.
+             * Under rank-0-only TP encoder execution in VRAM, peer ranks omit replicated towers. */
             std::vector<VramFacts> on_card = facts;
             const bool emb_ram = cfg_.embedding_placement == TablePlacement::Ram;
             const TablePlacement emb_at = emb_ram ? TablePlacement::Ram : TablePlacement::Vram;
             for (size_t i = 0; i < on_card.size(); ++i) {
                 if (emb_ram) on_card[i].statics -= emb_bytes[i];
                 if (cfg_.tower_placement == TablePlacement::Ram)
+                    on_card[i].statics -= tower_pin_bytes(wfs[i], emb_at);
+                else if (enc_rank0_only_ && i > 0)
                     on_card[i].statics -= tower_pin_bytes(wfs[i], emb_at);
             }
 #ifdef RAD_OMNI_ONLY
@@ -5471,14 +5501,25 @@ int Engine::plan() {
                          humanb(draft_max).c_str(), (long long)add);
             }
         }
+        if (enc_rank0_only_) {
+            RAD_INFO("encoder: TP=%d rank-0-only execution active (replicated encoder tower; "
+                     "peer ranks skip ViT compute%s)", cfg_.tp,
+                     cfg_.tower_resolved == TablePlacement::Vram
+                         ? " and omit tower VRAM"
+                         : " and host PCIe reads");
+        }
         /* The n-gram table was counted off the card; on it, every rank holds the whole table. */
         if (cfg_.ngram_resolved == TablePlacement::Vram)
             for (VramFacts& f : facts) f.statics += ngram_bytes;
         if (cfg_.embedding_resolved == TablePlacement::Ram)
             for (size_t i = 0; i < facts.size(); ++i) facts[i].statics -= emb_bytes[i];
-        if (cfg_.tower_resolved == TablePlacement::Ram)
+        if (cfg_.tower_resolved == TablePlacement::Ram) {
             for (size_t i = 0; i < facts.size(); ++i)
                 facts[i].statics -= tower_pin_bytes(wfs[i], cfg_.embedding_resolved);
+        } else if (enc_rank0_only_) {
+            for (size_t i = 1; i < facts.size(); ++i)
+                facts[i].statics -= tower_pin_bytes(wfs[i], cfg_.embedding_resolved);
+        }
 #ifdef RAD_OMNI_ONLY
         /* Always check omni-auto max-model-len against exact final VramFacts before
          * vram_budget_resolve() so real device context/KV/DFlash2/arena overhead (or any
@@ -5768,6 +5809,23 @@ int Engine::plan() {
                                          : "");
             }
         }
+        /* Dense TP peers under rank-0-only VRAM encoder execution omit the vision tower; shrink
+         * their weights pool to their actual static footprint (when --vram-weights-mib was not
+         * explicitly pinned) so Pools::configure() frees the saved VRAM instead of reserving an
+         * unused gap. MoE models (facts[i].experts > 0) keep the full pool for extra experts. */
+        if (enc_rank0_only_ && cfg_.tower_resolved == TablePlacement::Vram &&
+            !cfg_.given.count("--vram-weights-mib")) {
+            for (size_t i = 1; i < ranks_.size() && i < facts.size(); ++i) {
+                if (facts[i].experts > 0) continue;
+                const int64_t own_mib = std::max<int64_t>(1, (facts[i].statics + kMiB - 1) / kMiB);
+                if (own_mib < rank_cfg_[i].vram_weights_mib) {
+                    RAD_INFO("vram: rank %d weights pool shrunk %lld -> %lld MiB (rank-0-only "
+                             "encoder tower omitted on dense TP peer)", ranks_[i]->index,
+                             (long long)rank_cfg_[i].vram_weights_mib, (long long)own_mib);
+                    rank_cfg_[i].vram_weights_mib = own_mib;
+                }
+            }
+        }
         /* Each rank's own ring, above every planned buffer, as the common one is placed above. */
         for (size_t i = 0; i < ranks_.size(); ++i) {
             if (rank_stage[i] <= 0) continue;
@@ -5848,6 +5906,7 @@ int Engine::plan() {
         in.container = file_ != nullptr;
         in.file_relayout = file_ != nullptr;
         in.host_backend = device_is_host();
+        in.enc_rank0_only = enc_rank0_only_;
         Planner planner(in);
         s = planner.plan(&r->plan);
         if (cfg_.debug_placement || s < 0)

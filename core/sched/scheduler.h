@@ -489,11 +489,16 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         enc_cache_ = cache;
     }
+    /* Rank-0-only encoder execution (call before init()). */
+    void     set_enc_rank0_only(bool on) {
+        std::lock_guard<std::mutex> lk(mu_);
+        builder_.set_enc_rank0_only(on);
+    }
     /* An encoder pass over whole segments; see BatchBuilder::build_encoder. */
     const RadBatch* build_encoder(const std::vector<BatchBuilder::EncoderPart>& parts, int step,
-                                  const RadEncoderDecl& enc) {
+                                  const RadEncoderDecl& enc, bool rank0_only = false) {
         std::lock_guard<std::mutex> lk(mu_);
-        return builder_.build_encoder(parts, step, enc);
+        return builder_.build_encoder(parts, step, enc, rank0_only);
     }
 
     /* Live concurrency cap (`scheduler.max-in-flight` / POST /admin/models/<name>/max-in-flight):
@@ -1226,6 +1231,7 @@ private:
      * prefilling requests the last step() held back. step_next_locked stops issuing ahead once
      * the hold is spent, or the chunk would wait as long as the decoders keep stepping ahead. */
     int64_t interleave_left_ = 0;
+    int64_t enc_yield_left_ = 0;
     int64_t held_prefill_ = 0;
     /* --prefill-interleave auto: the decode-only steps after a chunk (interleave_steps), sized by
      * the running means of a step that carried a chunk and of a decode step, in seconds, fed by
@@ -1344,6 +1350,10 @@ private:
     /* A fresh prefill: the whole prompt plus one decode position fits in every FULL paged group,
      * with one block past that for every running sequence. WINDOW/RING recycle. */
     bool fresh_prefill_can_fit(const SchedReq& s) const;
+    /* Bounded sliding-window concurrency guard: checks fixed RAD_KV_WINDOW groups scaled below
+     * window_pool_cap so concurrent admissions reserve per-sequence steady-state windows plus
+     * active multi-chunk prefill headroom (independent of --prefill-room-gate). */
+    bool window_room(const SchedReq& s, bool count_cache) const;
     bool prefill_room(const SchedReq& s, bool count_cache) const;
     bool fresh_prefill_could_fit(const SchedReq& s) const;
     bool preempt_wait_overdue(const SchedReq& s) const;

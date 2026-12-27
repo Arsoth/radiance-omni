@@ -4108,6 +4108,191 @@ TEST(tower_ram_pins_every_tower_unit_in_the_pool_and_costs_no_vram) {
     CHECK_EQ(plan2.tower_host_bytes, 0ll);
 }
 
+/* Fix 2 (v3.3.0): Rank-0-only vision/audio encoder detection & peer-rank VRAM omission.
+ * Under TP > 1, replicated encoders (RAD_SHARD_NONE, zero collective ops touching encoder
+ * weights/outputs, non-generator) execute on rank 0 only, omitting peer-rank tower VRAM in
+ * vram mode while falling back cleanly if any tower weight is sharded or collective-bound. */
+TEST(v330_rank0_only_encoder_detection_and_peer_vram_omission) {
+    Fixture f;
+    build_dense_lookup(f, /*layers=*/2, /*per_layer=*/4 * MiB);
+    const size_t first_tower = f.prog.weights.size();
+    const size_t first_enc_op = f.prog.ops.size();
+    add_tower(f, /*first_layer=*/2, /*blocks=*/3, /*per_block=*/2 * MiB);
+
+    /* Without buffer reads/writes reaching encoder.out, detection MUST fail closed. */
+    f.prog.encoder.modalities = RAD_MM_IMAGE;
+    if (f.prog.buffers.empty()) f.prog.buffers.push_back(BufferInfo{});
+    auto add_buf = [&](Program& pr, const char* name, uint32_t kind = RAD_BUF_TRANSIENT) -> rad_buf {
+        BufferInfo b{};
+        b.name = name;
+        b.decl.kind = kind;
+        pr.buffers.push_back(std::move(b));
+        return (rad_buf)(pr.buffers.size() - 1);
+    };
+    const rad_buf b_pix = add_buf(f.prog, "v.pix");
+    const rad_buf b_mid = add_buf(f.prog, "v.mid");
+    const rad_buf b_out = add_buf(f.prog, "v.out");
+    f.prog.encoder.out = b_out;
+    CHECK(!encoder_supports_rank0_only(f.prog, /*tp=*/2, /*allow_env_override=*/false));
+
+    /* Wire realistic encoder buffer chain: stem -> blocks -> merger -> v.out. */
+    const size_t n_enc_ops = f.prog.ops.size() - first_enc_op;
+    REQUIRE(n_enc_ops >= 3);
+    f.prog.ops[first_enc_op].reads.push_back(b_pix);
+    f.prog.ops[first_enc_op].writes.push_back(b_mid);
+    for (size_t oi = first_enc_op + 1; oi + 1 < f.prog.ops.size(); ++oi) {
+        f.prog.ops[oi].reads.push_back(b_mid);
+        f.prog.ops[oi].writes.push_back(b_mid);
+    }
+    f.prog.ops.back().reads.push_back(b_mid);
+    f.prog.ops.back().writes.push_back(b_out);
+
+    /* Detection matrix: tp==1 -> false; tp==2 replicated -> true; generator -> false;
+     * plugin_words > 0 (clef/clef4) -> false; non-encoder PER_REQUEST weight -> false;
+     * sharded tower or sharded non-PER_REQUEST encoder weight -> false; weightless intermediate
+     * or in-place collective -> false. */
+    CHECK(!encoder_supports_rank0_only(f.prog, /*tp=*/1, /*allow_env_override=*/false));
+    CHECK(encoder_supports_rank0_only(f.prog, /*tp=*/2, /*allow_env_override=*/false));
+
+    {
+        Program sh = f.prog;
+        sh.weights[first_tower].decl.shard = RAD_SHARD_ROW;
+        CHECK(!encoder_supports_rank0_only(sh, /*tp=*/2, /*allow_env_override=*/false));
+    }
+    {
+        /* Sharded encoder weight with RAD_ACCESS_PER_TOKEN (not PER_REQUEST) MUST fail closed. */
+        Program sh_tok = f.prog;
+        WeightInfo wi{};
+        wi.name = "v.sharded_tok";
+        wi.decl.access = RAD_ACCESS_PER_TOKEN;
+        wi.decl.shard = RAD_SHARD_COL;
+        wi.decl.group = { -1, -1 };
+        sh_tok.weights.push_back(wi);
+        sh_tok.ops[first_enc_op].weights.push_back((rad_weight)(sh_tok.weights.size() - 1));
+        CHECK(!encoder_supports_rank0_only(sh_tok, /*tp=*/2, /*allow_env_override=*/false));
+    }
+    {
+        /* Weight alias pointing to a sharded base weight MUST fail closed. */
+        Program sh_alias = f.prog;
+        WeightInfo base{};
+        base.name = "v.base_sh";
+        base.decl.access = RAD_ACCESS_PER_TOKEN;
+        base.decl.shard = RAD_SHARD_ROW;
+        base.decl.group = { -1, -1 };
+        sh_alias.weights.push_back(base);
+        const rad_weight bw = (rad_weight)(sh_alias.weights.size() - 1);
+        WeightInfo al{};
+        al.name = "v.alias_sh";
+        al.alias_of = bw;
+        al.decl.access = RAD_ACCESS_PER_REQUEST;
+        al.decl.shard = RAD_SHARD_NONE;
+        al.decl.group = { -1, -1 };
+        sh_alias.weights.push_back(al);
+        sh_alias.ops[first_enc_op].weights.push_back((rad_weight)(sh_alias.weights.size() - 1));
+        CHECK(!encoder_supports_rank0_only(sh_alias, /*tp=*/2, /*allow_env_override=*/false));
+    }
+    {
+        /* Weightless intermediate all_reduce on b_mid inside encoder subgraph MUST fail closed. */
+        Program col_mid = f.prog;
+        OpInfo ar{};
+        ar.op = "all_reduce";
+        ar.index = (int32_t)col_mid.ops.size();
+        ar.reads.push_back(b_mid);
+        ar.writes.push_back(b_mid);
+        col_mid.ops.push_back(std::move(ar));
+        CHECK(!encoder_supports_rank0_only(col_mid, /*tp=*/2, /*allow_env_override=*/false));
+    }
+    {
+        /* In-place weightless all_reduce on PERSIST encoder.out MUST fail closed. */
+        Program col_out = f.prog;
+        col_out.buffers[b_out].decl.kind = RAD_BUF_PERSIST;
+        col_out.buffers[b_out].first_def = 0;
+        OpInfo ar{};
+        ar.op = "all_reduce";
+        ar.index = (int32_t)col_out.ops.size();
+        ar.reads.push_back(b_out);
+        ar.writes.push_back(b_out);
+        col_out.ops.push_back(std::move(ar));
+        CHECK(!encoder_supports_rank0_only(col_out, /*tp=*/2, /*allow_env_override=*/false));
+    }
+    {
+        /* Clef / clef4: plugin_words > 0 MUST fail closed. */
+        Program clef = f.prog;
+        clef.plugin_words = 16;
+        CHECK(!encoder_supports_rank0_only(clef, /*tp=*/2, /*allow_env_override=*/false));
+    }
+    {
+        /* Non-encoder PER_REQUEST weight read by a token-step op (e.g. ClefHead without
+         * plugin_words check) MUST fail closed AND Planner::omit_peer_towers MUST never omit it! */
+        Fixture clef_f = f;
+        const rad_weight chw = clef_f.weight("clef.hidden_norm.weight", 2 * MiB,
+                                             RAD_ACCESS_PER_REQUEST, -1, -1);
+        clef_f.op("rms_norm", { chw }, false); /* non-encoder op: does not write enc_bufs */
+        CHECK(!encoder_supports_rank0_only(clef_f.prog, /*tp=*/2, /*allow_env_override=*/false));
+        Config cfg_c = make_config("all_vram", 12);
+        cfg_c.tp = 2;
+        cfg_c.tower_resolved = TablePlacement::Vram;
+        Plan pc;
+        PlannerInput inc{&clef_f.prog, &cfg_c, /*rank=*/1, /*world_size=*/2};
+        inc.enc_rank0_only = true; /* even if forced, omit_peer_towers must keep chw resident! */
+        CHECK_OK(Planner(inc).plan(&pc));
+        CHECK(pc.weight[chw].tier == Tier::VRAM);
+        CHECK(!pc.units[(size_t)pc.weight[chw].unit].omitted_tower);
+    }
+    {
+        /* Non-collective token-step op reading encoder.out directly (e.g. out-of-tree plugin
+         * reading a PERSIST encoder buffer instead of batch->mm_embd) MUST fail closed! */
+        Program direct_read = f.prog;
+        OpInfo trk{};
+        trk.op = "gemm_nt";
+        trk.index = (int32_t)direct_read.ops.size();
+        trk.reads.push_back(b_out);
+        direct_read.ops.push_back(std::move(trk));
+        CHECK(!encoder_supports_rank0_only(direct_read, /*tp=*/2, /*allow_env_override=*/false));
+    }
+    {
+        Program gen = f.prog;
+        gen.generator.layout = 1;
+        CHECK(!encoder_supports_rank0_only(gen, /*tp=*/2, /*allow_env_override=*/false));
+    }
+
+    /* Peer-rank VRAM omission in Planner::plan():
+     * Rank 0 keeps all 18 MiB (10 MiB text + 8 MiB tower) in VRAM.
+     * Rank 1 omits the 8 MiB replicated tower (0 B VRAM, fits in 10 MiB weights budget!). */
+    Config cfg = make_config("all_vram", 18);
+    cfg.tp = 2;
+    cfg.tower_resolved = TablePlacement::Vram;
+
+    Plan p0;
+    PlannerInput in0{&f.prog, &cfg, /*rank=*/0, /*world_size=*/2};
+    in0.enc_rank0_only = true;
+    CHECK_OK(Planner(in0).plan(&p0));
+    CHECK_EQ(p0.tower_omitted_bytes, 0ll);
+    CHECK_EQ(p0.totals.bytes[(int)Tier::VRAM], 18 * MiB);
+    for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w)
+        CHECK(p0.weight[w].tier == Tier::VRAM);
+
+    Config cfg_r1 = make_config("all_vram", 10); /* only enough for text trunk! */
+    cfg_r1.tp = 2;
+    cfg_r1.tower_resolved = TablePlacement::Vram;
+    Plan p1;
+    PlannerInput in1{&f.prog, &cfg_r1, /*rank=*/1, /*world_size=*/2};
+    in1.enc_rank0_only = true;
+    CHECK_OK(Planner(in1).plan(&p1));
+    CHECK_EQ(p1.tower_omitted_bytes, 8 * MiB);
+    CHECK_EQ(p1.totals.bytes[(int)Tier::VRAM], 10 * MiB);
+    CHECK_EQ(p1.totals.bytes[(int)Tier::Mapped], 0ll);
+    for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w) {
+        if ((size_t)w < first_tower) {
+            CHECK(p1.weight[w].tier == Tier::VRAM);
+        } else {
+            CHECK(p1.weight[w].tier == Tier::Mapped);
+            CHECK(p1.units[(size_t)p1.weight[w].unit].omitted_tower);
+        }
+    }
+    CHECK(p1.report(f.prog).find("rank-0-only, omitted on peer TP rank") != std::string::npos);
+}
+
 /* A tower too large for its room is refused, and so is ram for a program with no tower (the
  * resolver only picks Ram when the footprint found one, so that is a wiring fault). */
 TEST(tower_ram_refuses_a_pool_too_small_and_a_program_with_no_tower) {
