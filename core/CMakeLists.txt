@@ -38,7 +38,8 @@ list(REMOVE_ITEM RAD_CORE_SRC ${CMAKE_CURRENT_SOURCE_DIR}/util/simd.cpp
 if(NOT RAD_OMNI_ONLY)
   list(REMOVE_ITEM RAD_CORE_SRC ${CMAKE_CURRENT_SOURCE_DIR}/server/omni_lua_pool.cpp
                                 ${CMAKE_CURRENT_SOURCE_DIR}/server/omni_tools.cpp
-                                ${CMAKE_CURRENT_SOURCE_DIR}/server/omni_loop.cpp)
+                                ${CMAKE_CURRENT_SOURCE_DIR}/server/omni_loop.cpp
+                                ${CMAKE_CURRENT_SOURCE_DIR}/think_loop_guard.cpp)
 endif()
 add_library(rad_core STATIC ${RAD_CORE_SRC})
 target_link_libraries(rad_core PUBLIC rad_abi ${CMAKE_DL_LIBS} Threads::Threads)

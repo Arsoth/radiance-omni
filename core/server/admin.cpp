@@ -688,6 +688,14 @@ HttpResponse Server::handle_server_info(const HttpRequest& req) {
         lbj["think_loop_enabled"]        = lb.think_loop_on;
         lbj["think_loop_triggers_total"] = lb.think_loop_triggers;
         lbj["think_loop_exits_total"]    = lb.think_loop_exits;
+#ifdef RAD_OMNI_ONLY
+        lbj["think_loop_breaker_enabled"] = lb.think_loop_breaker_on;
+        lbj["think_safety_net_enabled"]   = lb.think_safety_net_on;
+        lbj["think_soft_ceiling"]         = lb.think_soft_ceiling;
+        lbj["think_loop_breaks"]          = lb.think_loop_breaks;
+        lbj["think_safety_net_closes"]    = lb.think_safety_net_closes;
+        lbj["think_ceiling_closes"]       = lb.think_ceiling_closes;
+#endif
         if (o.contains("engine") && o["engine"].is_object()) {
             o["engine"]["loop_breaker"] = lbj;
         }

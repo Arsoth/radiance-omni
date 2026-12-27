@@ -1336,6 +1336,16 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
                     was_thinking && r.sp.grammar_defer_think &&
                     r.sp.reasoning.close >= 0 && buf[i].token == r.sp.reasoning.close;
                 g.think.push(r.sp.reasoning, buf[i].token);
+#ifdef RAD_OMNI_ONLY
+                /* Guard-forced close bypasses Layer-2 code-fence lookahead ONLY when the token
+                 * actually closed thinking (preventing a grammar-refused non-close token under
+                 * e.dev==true from pushing a bogus offset into think_close_forced_ungated). */
+                const bool guard_forced =
+                    was_thinking && !g.think.inside() && g.sink &&
+                    g.sink->forced_think_close_pos() == g.n_tokens_seen;
+#else
+                const bool guard_forced = false;
+#endif
                 if (r.shape == ApiShape::LlamaNative || r.return_tokens)
                     g.tokens.push_back(buf[i].token);
                 const bool detok_was_stopped = g.detok->stopped();
@@ -1343,11 +1353,11 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
                 if (g.think_close_gated && !detok_was_stopped &&
                     buf[i].token == r.think_close_token) {
                     const size_t close_idx = g.think_close_pushed++;
-                    if (budget_forced || defer_grammar_closed)
+                    if (budget_forced || guard_forced || defer_grammar_closed)
                         g.think_close_forced_indices.push_back(close_idx);
                 }
                 if (!piece.empty()) g.text += piece;
-                if (!g.think_close_gated && !detok_was_stopped && budget_forced) {
+                if (!g.think_close_gated && !detok_was_stopped && (budget_forced || guard_forced)) {
                     size_t end_off = g.text.size();
                     while (end_off > 0 && (unsigned char)g.text[end_off - 1] <= ' ') --end_off;
                     if (end_off > 0) g.think_close_forced_ungated.push_back(end_off);

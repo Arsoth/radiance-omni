@@ -808,6 +808,14 @@ static const Flag g_flags[] = {
     "                                    smooth think_exit ceiling clamped to max_model_len / 2 (OMNI-ONLY)" },
     { "--hats-think-loop-exit", "BOOL", "off (default) | on -- thinking-only soft loop breaker escape hatch\n"
     "                                    (OMNI-ONLY; default off globally unless enabled in .hats cast.think_exit)" },
+    { "--think-loop-breaker",  "BOOL", "on (default) | off -- v3.3.0 Arm B2-Net thinking-only pure loop breaker\n"
+    "                                    (OMNI-ONLY; default on with --omni-defaults outside deterministic/KLD/calib/capture;\n"
+    "                                    env RADIANCE_THINK_LOOP_BREAKER)" },
+    { "--think-safety-net",    "BOOL", "on (default) | off -- v3.3.0 universal remaining-budget thinking close reserve\n"
+    "                                    (OMNI-ONLY; default on with --omni-defaults outside deterministic/KLD/calib/capture;\n"
+    "                                    env RADIANCE_THINK_SAFETY_NET)" },
+    { "--think-soft-ceiling",  "N",    "0 (default=off) | N -- opt-in exact thinking token cap before forced close\n"
+    "                                    (OMNI-ONLY; e.g. 10240; env RADIANCE_THINK_SOFT_CEILING)" },
     { "--hats-route-sampling", "MODE", "auto (default) | on | off -- HATS per-route sampling (OMNI-ONLY;\n"
     "                                    default on when --omni-defaults is active and HATS CAST is loaded;\n"
     "                                    user API & CLI/--generation-config always win)" },
@@ -2344,6 +2352,31 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
                 return RAD_E_INVAL;
             }
         }
+        else if (S("--think-loop-breaker")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            std::string lo = v;
+            for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+            if      (lo == "true" || lo == "on" || lo == "1" || lo == "yes")  c->think_loop_breaker = true;
+            else if (lo == "false" || lo == "off" || lo == "0" || lo == "no") c->think_loop_breaker = false;
+            else {
+                RAD_ERR("--think-loop-breaker takes on/off, true/false, or 1/0 -- got '%s'", v);
+                return RAD_E_INVAL;
+            }
+        }
+        else if (S("--think-safety-net")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            std::string lo = v;
+            for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+            if      (lo == "true" || lo == "on" || lo == "1" || lo == "yes")  c->think_safety_net = true;
+            else if (lo == "false" || lo == "off" || lo == "0" || lo == "no") c->think_safety_net = false;
+            else {
+                RAD_ERR("--think-safety-net takes on/off, true/false, or 1/0 -- got '%s'", v);
+                return RAD_E_INVAL;
+            }
+        }
+        else if (S("--think-soft-ceiling")) {
+            if (!num(0, 1048576, &c->think_soft_ceiling)) return RAD_E_INVAL;
+        }
         else if (S("--hats-route-sampling")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             std::string lo = v;
@@ -2533,6 +2566,43 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
                 return RAD_E_INVAL;
             }
             c->given["--omni-defaults"] = "environment (RADIANCE_OMNI_DEFAULTS)";
+        }
+    }
+    if (!c->given.count("--think-loop-breaker")) {
+        const char* e = getenv("RADIANCE_THINK_LOOP_BREAKER");
+        if (e && *e) {
+            std::string lo = e;
+            for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+            if      (lo == "1" || lo == "on" || lo == "true" || lo == "yes")  c->think_loop_breaker = true;
+            else if (lo == "0" || lo == "off" || lo == "false" || lo == "no") c->think_loop_breaker = false;
+            else {
+                RAD_ERR("RADIANCE_THINK_LOOP_BREAKER takes 0|1|off|on|false|true|no|yes, not '%s'", e);
+                return RAD_E_INVAL;
+            }
+            c->given["--think-loop-breaker"] = "environment (RADIANCE_THINK_LOOP_BREAKER)";
+        }
+    }
+    if (!c->given.count("--think-safety-net")) {
+        const char* e = getenv("RADIANCE_THINK_SAFETY_NET");
+        if (e && *e) {
+            std::string lo = e;
+            for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+            if      (lo == "1" || lo == "on" || lo == "true" || lo == "yes")  c->think_safety_net = true;
+            else if (lo == "0" || lo == "off" || lo == "false" || lo == "no") c->think_safety_net = false;
+            else {
+                RAD_ERR("RADIANCE_THINK_SAFETY_NET takes 0|1|off|on|false|true|no|yes, not '%s'", e);
+                return RAD_E_INVAL;
+            }
+            c->given["--think-safety-net"] = "environment (RADIANCE_THINK_SAFETY_NET)";
+        }
+    }
+    if (!c->given.count("--think-soft-ceiling")) {
+        const char* e = getenv("RADIANCE_THINK_SOFT_CEILING");
+        if (e && *e) {
+            int64_t cv = 0;
+            if (!parse_int("RADIANCE_THINK_SOFT_CEILING", e, 0, 1048576, &cv)) return RAD_E_INVAL;
+            c->think_soft_ceiling = (int32_t)cv;
+            c->given["--think-soft-ceiling"] = "environment (RADIANCE_THINK_SOFT_CEILING)";
         }
     }
 #endif
@@ -3293,6 +3363,11 @@ const ShowRow kShow[] = {
     } },
     { "--hats-effort-think-cap", [](const Config& c) { return onoff(c.hats_effort_think_cap); } },
     { "--hats-think-loop-exit", [](const Config& c) { return onoff(c.hats_think_loop_exit); } },
+    { "--think-loop-breaker",  [](const Config& c) { return onoff(c.think_loop_breaker); } },
+    { "--think-safety-net",    [](const Config& c) { return onoff(c.think_safety_net); } },
+    { "--think-soft-ceiling",  [](const Config& c) {
+        return c.think_soft_ceiling > 0 ? std::to_string(c.think_soft_ceiling) : std::string("0 (off)");
+    } },
     { "--hats-route-sampling", [](const Config& c) { return c.hats_route_sampling; } },
     { "--hats-tools-neutral",  [](const Config& c) { return c.hats_tools_neutral; } },
     { "--omni-tools",          [](const Config& c) { return c.omni_tools_mode; } },

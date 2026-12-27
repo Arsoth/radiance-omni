@@ -120,6 +120,16 @@ public:
     }
     int32_t cast_route() const { return cast_route_.load(std::memory_order_acquire); }
 
+    /* 1-based generated token index where an engine-side guard (e.g. ThinkLoopGuard) forced the
+     * final close-think token, published before `push()` so chatparse bypasses Layer-2 code-fence
+     * lookahead deterministically (-1 = none). */
+    void set_forced_think_close_pos(int64_t pos_1based) {
+        forced_think_close_pos_.store(pos_1based, std::memory_order_release);
+    }
+    int64_t forced_think_close_pos() const {
+        return forced_think_close_pos_.load(std::memory_order_acquire);
+    }
+
     /* ------------------------------------------------------------------ consumer: HTTP */
 
     /* Copies up to `max` tokens out and returns how many; never blocks. With `alts`, token i's
@@ -208,6 +218,7 @@ private:
     std::atomic<int32_t>  prog_total_{0};
     std::atomic<int32_t>  prog_cached_{0};
     std::atomic<int32_t>  cast_route_{-2};
+    std::atomic<int64_t>  forced_think_close_pos_{-1};
     std::vector<SinkAlt>  alts_;                 /* [capacity * alt_w_], parallel to ring_ */
     std::vector<int32_t>  alt_n_;                /* [capacity] */
     int                   alt_w_ = 0;
@@ -254,6 +265,9 @@ inline void sink_embedding(void* s, const float* v, int64_t n) {
 }
 inline void sink_cast_route(void* s, int32_t route) {
     if (s) static_cast<Sink*>(s)->set_cast_route(route);
+}
+inline void sink_forced_think_close_pos(void* s, int64_t pos_1based) {
+    if (s) static_cast<Sink*>(s)->set_forced_think_close_pos(pos_1based);
 }
 
 }  /* namespace server */

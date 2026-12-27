@@ -213,6 +213,14 @@ Engine::LoopBreakerStats Engine::loop_breaker_stats() const {
     s.think_loop_enabled  = effective_think_loop_enabled();
     s.think_loop_triggers = think_loop_triggers_.load(std::memory_order_relaxed);
     s.think_loop_exits    = think_loop_exits_.load(std::memory_order_relaxed);
+#ifdef RAD_OMNI_ONLY
+    s.think_loop_breaker_enabled = think_loop_guard_cfg_.loop_breaker_enabled;
+    s.think_safety_net_enabled   = think_loop_guard_cfg_.safety_net_enabled;
+    s.think_soft_ceiling         = think_loop_guard_cfg_.soft_ceiling;
+    s.think_loop_breaks          = think_loop_breaks_.load(std::memory_order_relaxed);
+    s.think_safety_net_closes    = think_safety_net_closes_.load(std::memory_order_relaxed);
+    s.think_ceiling_closes       = think_ceiling_closes_.load(std::memory_order_relaxed);
+#endif
     return s;
 }
 

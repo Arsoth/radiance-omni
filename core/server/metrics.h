@@ -55,16 +55,23 @@ struct HandoffCounters {
 /* Opt-in Zero-VRAM Pure-CPU Loop-Breaker counters (`--loop-breaker on|c1`) and OMNI-ONLY
  * Thinking-Only Soft Loop Breaker telemetry (`think_loop_triggers_total`, `think_loop_exits_total`). */
 struct LoopBreakerCounters {
-    bool        on                  = false;
-    std::string mode                = "off";
-    bool        c2_exit             = false;
-    int64_t     c1_stage1           = 0;
-    int64_t     c1_stage2           = 0;
-    int64_t     c2_nudge            = 0;
-    int64_t     c2_stage2           = 0;
-    bool        think_loop_on       = false;
-    int64_t     think_loop_triggers = 0;
-    int64_t     think_loop_exits    = 0;
+    bool        on                     = false;
+    std::string mode                   = "off";
+    bool        c2_exit                = false;
+    int64_t     c1_stage1              = 0;
+    int64_t     c1_stage2              = 0;
+    int64_t     c2_nudge               = 0;
+    int64_t     c2_stage2              = 0;
+    bool        think_loop_on          = false;
+    int64_t     think_loop_triggers    = 0;
+    int64_t     think_loop_exits       = 0;
+    /* OMNI-ONLY — DO NOT UPSTREAM: v3.3.0 Arm B2-Net Thinking-Only Loop Guard counters. */
+    bool        think_loop_breaker_on  = false;
+    bool        think_safety_net_on    = false;
+    int32_t     think_soft_ceiling     = 0;
+    int64_t     think_loop_breaks      = 0;
+    int64_t     think_safety_net_closes = 0;
+    int64_t     think_ceiling_closes   = 0;
 };
 
 /* ------------------------------------------------------------------ primitives */

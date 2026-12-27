@@ -6064,6 +6064,112 @@ TEST(v320_option_a_verified_i64r_auto_defaults) {
     }
 }
 
+TEST(v330_think_loop_guard_omni_defaults_and_server_info) {
+    const omni::EnvLookup empty_env = [](const char*) -> const char* { return nullptr; };
+    omni::AutoPolicyContext ctx = make_qwen4_df2_ctx();
+
+    /* 1. Default omni-defaults ON -> think-loop-breaker=on [default-on],
+     *    think-safety-net=on [default-on], think-soft-ceiling=0 [base-default]. */
+    {
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+        CHECK(c.think_loop_breaker);
+        CHECK(c.think_safety_net);
+        CHECK_EQ(c.think_soft_ceiling, 0);
+
+        const auto* e_lb = rd.find("think-loop-breaker");
+        const auto* e_sn = rd.find("think-safety-net");
+        const auto* e_sc = rd.find("think-soft-ceiling");
+        REQUIRE(e_lb != nullptr && e_sn != nullptr && e_sc != nullptr);
+        CHECK_EQ(e_lb->value, std::string("on"));
+        CHECK_EQ(e_lb->source, omni::DefaultSource::DefaultOn);
+        CHECK_EQ(e_sn->value, std::string("on"));
+        CHECK_EQ(e_sn->source, omni::DefaultSource::DefaultOn);
+        CHECK_EQ(e_sc->value, std::string("0"));
+        CHECK_EQ(e_sc->source, omni::DefaultSource::BaseDefault);
+
+        /* Verify /server_info["resolved_defaults"] JSON contains all 3 keys cleanly. */
+        const json rj = json::parse(rd.to_json());
+        REQUIRE(rj.contains("settings") && rj["settings"].is_object());
+        const json& st = rj["settings"];
+        REQUIRE(st.contains("think-loop-breaker"));
+        REQUIRE(st.contains("think-safety-net"));
+        REQUIRE(st.contains("think-soft-ceiling"));
+        CHECK_EQ(st["think-loop-breaker"].value("value", ""),  std::string("on"));
+        CHECK_EQ(st["think-loop-breaker"].value("source", ""), std::string("default-on"));
+        CHECK_EQ(st["think-safety-net"].value("value", ""),    std::string("on"));
+        CHECK_EQ(st["think-safety-net"].value("source", ""),   std::string("default-on"));
+        CHECK_EQ(st["think-soft-ceiling"].value("value", ""),  std::string("0"));
+        CHECK_EQ(st["think-soft-ceiling"].value("source", ""), std::string("base-default"));
+    }
+
+    /* 2. --no-omni-defaults disables both think-loop-breaker and think-safety-net. */
+    {
+        Config c;
+        REQUIRE_EQ(parse_cli({ "--no-omni-defaults" }, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+        CHECK(!c.think_loop_breaker);
+        CHECK(!c.think_safety_net);
+        CHECK(!omni::think_loop_breaker_effective(c));
+        CHECK(!omni::think_safety_net_effective(c));
+        CHECK_EQ(rd.find("think-loop-breaker")->source, omni::DefaultSource::OptOut);
+        CHECK_EQ(rd.find("think-safety-net")->source,   omni::DefaultSource::OptOut);
+    }
+
+    /* 3. --deterministic, --kld-ref, --calib, and RADIANCE_CVEC_CAPTURE_FILE disable defaults. */
+    {
+        Config cd;
+        REQUIRE_EQ(parse_cli({ "--deterministic" }, &cd), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &cd, &rd, empty_env);
+        CHECK(!cd.think_loop_breaker);
+        CHECK(!cd.think_safety_net);
+        CHECK_EQ(rd.find("think-loop-breaker")->source, omni::DefaultSource::BaseDefault);
+        CHECK_EQ(rd.find("think-safety-net")->source,   omni::DefaultSource::BaseDefault);
+
+        Config cc;
+        REQUIRE_EQ(parse_cli({}, &cc), RAD_OK);
+        omni::ResolvedDefaults rcap;
+        const omni::EnvLookup cap_env = [](const char* k) -> const char* {
+            return (std::strcmp(k, "RADIANCE_CVEC_CAPTURE_FILE") == 0) ? "/tmp/cap.bin" : nullptr;
+        };
+        omni::resolve_auto_defaults(ctx, &cc, &rcap, cap_env);
+        CHECK(!cc.think_loop_breaker);
+        CHECK(!cc.think_safety_net);
+        CHECK_EQ(rcap.find("think-loop-breaker")->source, omni::DefaultSource::BaseDefault);
+    }
+
+    /* 4. Explicit CLI overrides win cleanly (including opt-out under omni-defaults AND opt-in
+     *    under --no-omni-defaults + opt-in --think-soft-ceiling 10240). */
+    {
+        Config c_off;
+        REQUIRE_EQ(parse_cli({ "--think-loop-breaker", "off", "--think-safety-net", "off",
+                               "--think-soft-ceiling", "10240" }, &c_off), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c_off, &rd, empty_env);
+        CHECK(!c_off.think_loop_breaker);
+        CHECK(!c_off.think_safety_net);
+        CHECK_EQ(c_off.think_soft_ceiling, 10240);
+        CHECK_EQ(rd.find("think-loop-breaker")->source, omni::DefaultSource::OptOut);
+        CHECK_EQ(rd.find("think-safety-net")->source,   omni::DefaultSource::OptOut);
+        CHECK_EQ(rd.find("think-soft-ceiling")->value,  std::string("10240"));
+        CHECK_EQ(rd.find("think-soft-ceiling")->source, omni::DefaultSource::UserOverride);
+
+        Config c_ov;
+        REQUIRE_EQ(parse_cli({ "--no-omni-defaults", "--think-loop-breaker", "on",
+                               "--think-safety-net", "on" }, &c_ov), RAD_OK);
+        omni::ResolvedDefaults rd2;
+        omni::resolve_auto_defaults(ctx, &c_ov, &rd2, empty_env);
+        CHECK(c_ov.think_loop_breaker);
+        CHECK(c_ov.think_safety_net);
+        CHECK_EQ(rd2.find("think-loop-breaker")->source, omni::DefaultSource::UserOverride);
+        CHECK_EQ(rd2.find("think-safety-net")->source,   omni::DefaultSource::UserOverride);
+    }
+}
+
 #else  /* !RAD_OMNI_ONLY: verify 100% stock upstream build cleanliness */
 
 TEST(stock_build_without_rad_omni_only_keeps_upstream_defaults) {
@@ -6078,19 +6184,26 @@ TEST(stock_build_without_rad_omni_only_keeps_upstream_defaults) {
     CHECK_EQ(c.state_cache_dtype, std::string("f32"));
 
     /* All Omni-only flags & dtypes are absent when compiled with -DRAD_OMNI_ONLY=OFF */
-    Config c2, c3, c4, c5, c6;
+    Config c2, c3, c4, c5, c6, c7, c8, c9;
     CHECK_EQ(parse_cli({ "--no-omni-defaults" }, &c2), RAD_E_INVAL);
     CHECK_EQ(parse_cli({ "--omni-defaults", "false" }, &c3), RAD_E_INVAL);
     CHECK_EQ(parse_cli({ "--no-defer-think-grammar" }, &c4), RAD_E_INVAL);
     CHECK_EQ(parse_cli({ "--defer-think-grammar", "false" }, &c5), RAD_E_INVAL);
     CHECK_EQ(parse_cli({ "--kv-cache-dtype", "i6-4r" }, &c6), RAD_E_INVAL);
+    CHECK_EQ(parse_cli({ "--think-loop-breaker", "off" }, &c7), RAD_E_INVAL);
+    CHECK_EQ(parse_cli({ "--think-safety-net", "off" }, &c8), RAD_E_INVAL);
+    CHECK_EQ(parse_cli({ "--think-soft-ceiling", "10240" }, &c9), RAD_E_INVAL);
 
-    /* /server_info omits resolved_defaults in stock build */
+    /* /server_info omits resolved_defaults and Omni-only loop_breaker keys in stock build */
     StubSched sched;
     StubTok tok;
     server::Deps d;
     d.sched = &sched;
     d.tok   = &tok;
+    d.loop_breaker_stats = []() {
+        server::LoopBreakerCounters lb{};
+        return lb;
+    };
     server::ServerOptions o;
     o.model_id = "stock";
     server::Server srv(d, o);
@@ -6098,6 +6211,13 @@ TEST(stock_build_without_rad_omni_only_keeps_upstream_defaults) {
     REQUIRE_EQ(resp.status, 200);
     const json body = json::parse(resp.body);
     CHECK(!body.contains("resolved_defaults"));
+    REQUIRE(body.contains("loop_breaker") && body["loop_breaker"].is_object());
+    CHECK(!body["loop_breaker"].contains("think_loop_breaker_enabled"));
+    CHECK(!body["loop_breaker"].contains("think_safety_net_enabled"));
+    CHECK(!body["loop_breaker"].contains("think_soft_ceiling"));
+    CHECK(!body["loop_breaker"].contains("think_loop_breaks"));
+    CHECK(!body["loop_breaker"].contains("think_safety_net_closes"));
+    CHECK(!body["loop_breaker"].contains("think_ceiling_closes"));
 
     /* Stock pre-commit deferral behavior matches --no-omni-defaults (base ON) */
     RecordingChat chat;

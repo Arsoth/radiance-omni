@@ -873,6 +873,23 @@ std::string Metrics::render() const {
                       "OMNI-ONLY thinking-only soft loop breaker Stage-2 smooth think_exit activations.",
                       L, (double)lb.think_loop_exits);
         }
+#ifdef RAD_OMNI_ONLY
+        if (lb.think_loop_breaker_on || lb.think_safety_net_on || lb.think_soft_ceiling > 0 ||
+            lb.think_loop_breaks > 0 || lb.think_safety_net_closes > 0 ||
+            lb.think_ceiling_closes > 0) {
+            w.counter("radiance:think_loop_breaks_total",
+                      "OMNI-ONLY v3.3.0 Arm B2-Net pure loop-breaker forced thinking closes.",
+                      L, (double)lb.think_loop_breaks);
+            w.counter("radiance:think_safety_net_closes_total",
+                      "OMNI-ONLY v3.3.0 universal remaining-budget safety-net forced thinking closes.",
+                      L, (double)lb.think_safety_net_closes);
+            if (lb.think_soft_ceiling > 0 || lb.think_ceiling_closes > 0) {
+                w.counter("radiance:think_ceiling_closes_total",
+                          "OMNI-ONLY v3.3.0 opt-in --think-soft-ceiling forced thinking closes.",
+                          L, (double)lb.think_ceiling_closes);
+            }
+        }
+#endif
     }
 
     return w.out;

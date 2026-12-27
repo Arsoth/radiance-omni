@@ -4093,6 +4093,72 @@ int Engine::declare() {
         }
     }
 
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream)):
+     * v3.3.0 Arm B2-Net Thinking-Only Loop Breaker & Universal Remaining-Budget Safety Net.
+     * Universal across all thinking models (independent of .hats/CAST); stays cleanly disabled
+     * (empty default span, 0% overhead) on non-thinking models. */
+    {
+        const char* cap_raw = std::getenv("RADIANCE_CVEC_CAPTURE_FILE");
+        const bool cvec_cap = (cap_raw && cap_raw[0] != '\0');
+        think_loop_guard_cfg_ = ThinkLoopGuardConfig{};
+        think_loop_guard_cfg_.loop_breaker_enabled =
+            rad::omni::think_loop_breaker_effective(cfg_, cvec_cap);
+        think_loop_guard_cfg_.safety_net_enabled =
+            rad::omni::think_safety_net_effective(cfg_, cvec_cap);
+        think_loop_guard_cfg_.soft_ceiling = std::max<int32_t>(0, cfg_.think_soft_ceiling);
+        think_loop_guard_default_span_ = ReasoningSpan{};
+        think_loop_guard_states_.clear();
+        think_loop_guard_pending_.clear();
+        think_loop_guard_tail_buf_.clear();
+        think_loop_guard_any_active_ = false;
+        think_loop_breaks_.store(0, std::memory_order_relaxed);
+        think_safety_net_closes_.store(0, std::memory_order_relaxed);
+        think_ceiling_closes_.store(0, std::memory_order_relaxed);
+
+        if (think_loop_guard_cfg_.any_enabled() && !score_only_ && !embedding_ && !is_muse_chat_fmt_) {
+            if (cvec_.has_think_exit() && cast_cfg_.explicit_reasoning.has_close_seq()) {
+                think_loop_guard_default_span_ = cast_cfg_.explicit_reasoning;
+            } else if (vocab_) {
+                std::string open_tag;
+                std::string close_tag;
+                const RadChatFormat* dfmt = rad_tools_chat_format(plugins_, meta_);
+                if (dfmt) {
+                    if (dfmt->reasoning_open && *dfmt->reasoning_open)
+                        open_tag = dfmt->reasoning_open;
+                    if (dfmt->reasoning_close && *dfmt->reasoning_close)
+                        close_tag = dfmt->reasoning_close;
+                }
+                if ((open_tag.empty() || close_tag.empty()) && !vocab_->chat_template().empty()) {
+                    ChatFormat tf{};
+                    std::string tr, tw;
+                    const std::string bos = vocab_->bos() >= 0 ? vocab_->text(vocab_->bos()) : "";
+                    const std::string eos = vocab_->eos() >= 0 ? vocab_->text(vocab_->eos()) : "";
+                    if (chat_format_from_template(vocab_->chat_template(), bos, eos, &tf, &tr, &tw) == RAD_OK) {
+                        if (open_tag.empty() && !tf.reasoning_open.empty()) open_tag = tf.reasoning_open;
+                        if (close_tag.empty() && !tf.reasoning_close.empty()) close_tag = tf.reasoning_close;
+                    }
+                }
+                if (!close_tag.empty()) {
+                    if (open_tag.empty()) open_tag = "<think>";
+                    cast_resolve_think_sequences(vocab_, open_tag, close_tag,
+                                                 &think_loop_guard_default_span_);
+                } else if (vocab_->find("<think>") >= 0 && vocab_->find("</think>") >= 0 &&
+                           vocab_->type(vocab_->find("<think>")) == RAD_TT_CONTROL &&
+                           vocab_->type(vocab_->find("</think>")) == RAD_TT_CONTROL) {
+                    cast_resolve_think_sequences(vocab_, "<think>", "</think>",
+                                                 &think_loop_guard_default_span_);
+                } else if (vocab_->find("[THINK]") >= 0 && vocab_->find("[/THINK]") >= 0 &&
+                           vocab_->type(vocab_->find("[THINK]")) == RAD_TT_CONTROL &&
+                           vocab_->type(vocab_->find("[/THINK]")) == RAD_TT_CONTROL) {
+                    cast_resolve_think_sequences(vocab_, "[THINK]", "[/THINK]",
+                                                 &think_loop_guard_default_span_);
+                }
+            }
+        }
+    }
+#endif
+
     /* Opt-in Zero-VRAM Pure-CPU Loop-Breaker (`--loop-breaker off|on|c1`, default OFF).
      * Builds the process-wide uint8_t[n_vocab] cue table ONCE at load (~242 KiB CPU RAM,
      * 0 B GPU VRAM). When OFF, skips all allocation and stays 100% bit-identical stock. */

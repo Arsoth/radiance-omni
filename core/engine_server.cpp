@@ -427,9 +427,15 @@ int Engine::run_server() {
         c.c1_stage2           = s.c1_stage2;
         c.c2_nudge            = s.c2_nudge;
         c.c2_stage2           = s.c2_stage2;
-        c.think_loop_on       = s.think_loop_enabled;
-        c.think_loop_triggers = s.think_loop_triggers;
-        c.think_loop_exits    = s.think_loop_exits;
+        c.think_loop_on           = s.think_loop_enabled;
+        c.think_loop_triggers     = s.think_loop_triggers;
+        c.think_loop_exits        = s.think_loop_exits;
+        c.think_loop_breaker_on   = s.think_loop_breaker_enabled;
+        c.think_safety_net_on     = s.think_safety_net_enabled;
+        c.think_soft_ceiling      = s.think_soft_ceiling;
+        c.think_loop_breaks       = s.think_loop_breaks;
+        c.think_safety_net_closes = s.think_safety_net_closes;
+        c.think_ceiling_closes    = s.think_ceiling_closes;
         return c;
     };
     d.save_prefix_cache = [this](const std::string& path,

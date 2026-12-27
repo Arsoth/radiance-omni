@@ -245,6 +245,11 @@ bool evaluate_kv_vram_advisory(const Config& cfg,
 bool hats_route_sampling_effective(const Config& cfg, bool has_cast);
 bool hats_tools_neutral_effective(const Config& cfg);
 
+/* Pure-CPU effective toggle resolvers for v3.3.0 Arm B2-Net Thinking-Only Loop Breaker &
+ * Universal Remaining-Budget Safety Net (shared by Engine, resolve_auto_defaults, and tests). */
+bool think_loop_breaker_effective(const Config& cfg, bool cvec_capture = false);
+bool think_safety_net_effective(const Config& cfg, bool cvec_capture = false);
+
 /* Post-declare reflection refresh: synchronizes opt-in Bucket D entries whose effective runtime
  * activation is finalized during Engine::declare() (after resolve_auto_defaults):
  *   - cognitive-softshield (loaded from CLI or .hats manifest and bound to layer tap)
