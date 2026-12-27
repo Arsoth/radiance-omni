@@ -4108,6 +4108,8 @@ int Engine::declare() {
             rad::omni::think_safety_net_effective(cfg_, cvec_cap);
         think_loop_guard_cfg_.soft_ceiling = std::max<int32_t>(0, cfg_.think_soft_ceiling);
         think_loop_guard_default_span_ = ReasoningSpan{};
+        think_loop_guard_open_tag_.clear();
+        think_loop_guard_close_tag_.clear();
         think_loop_guard_states_.clear();
         think_loop_guard_pending_.clear();
         think_loop_guard_tail_buf_.clear();
@@ -4117,11 +4119,9 @@ int Engine::declare() {
         think_ceiling_closes_.store(0, std::memory_order_relaxed);
 
         if (think_loop_guard_cfg_.any_enabled() && !score_only_ && !embedding_ && !is_muse_chat_fmt_) {
-            if (cvec_.has_think_exit() && cast_cfg_.explicit_reasoning.has_close_seq()) {
-                think_loop_guard_default_span_ = cast_cfg_.explicit_reasoning;
-            } else if (vocab_) {
-                std::string open_tag;
-                std::string close_tag;
+            std::string open_tag;
+            std::string close_tag;
+            if (vocab_) {
                 const RadChatFormat* dfmt = rad_tools_chat_format(plugins_, meta_);
                 if (dfmt) {
                     if (dfmt->reasoning_open && *dfmt->reasoning_open)
@@ -4139,6 +4139,13 @@ int Engine::declare() {
                         if (close_tag.empty() && !tf.reasoning_close.empty()) close_tag = tf.reasoning_close;
                     }
                 }
+            }
+
+            bool used_explicit_span = false;
+            if (cvec_.has_think_exit() && cast_cfg_.explicit_reasoning.has_close_seq()) {
+                think_loop_guard_default_span_ = cast_cfg_.explicit_reasoning;
+                used_explicit_span = true;
+            } else if (vocab_) {
                 if (!close_tag.empty()) {
                     if (open_tag.empty()) open_tag = "<think>";
                     cast_resolve_think_sequences(vocab_, open_tag, close_tag,
@@ -4146,14 +4153,62 @@ int Engine::declare() {
                 } else if (vocab_->find("<think>") >= 0 && vocab_->find("</think>") >= 0 &&
                            vocab_->type(vocab_->find("<think>")) == RAD_TT_CONTROL &&
                            vocab_->type(vocab_->find("</think>")) == RAD_TT_CONTROL) {
-                    cast_resolve_think_sequences(vocab_, "<think>", "</think>",
+                    open_tag  = "<think>";
+                    close_tag = "</think>";
+                    cast_resolve_think_sequences(vocab_, open_tag, close_tag,
                                                  &think_loop_guard_default_span_);
                 } else if (vocab_->find("[THINK]") >= 0 && vocab_->find("[/THINK]") >= 0 &&
                            vocab_->type(vocab_->find("[THINK]")) == RAD_TT_CONTROL &&
                            vocab_->type(vocab_->find("[/THINK]")) == RAD_TT_CONTROL) {
-                    cast_resolve_think_sequences(vocab_, "[THINK]", "[/THINK]",
+                    open_tag  = "[THINK]";
+                    close_tag = "[/THINK]";
+                    cast_resolve_think_sequences(vocab_, open_tag, close_tag,
                                                  &think_loop_guard_default_span_);
                 }
+            }
+
+            if (think_loop_guard_default_span_.has_close_seq()) {
+                auto decode_seq = [&](bool is_open) -> std::string {
+                    if (!vocab_) return {};
+                    const int len = is_open ? think_loop_guard_default_span_.effective_open_len()
+                                            : think_loop_guard_default_span_.effective_close_len();
+                    if (len <= 0) return {};
+                    std::vector<int32_t> ids;
+                    ids.reserve(static_cast<size_t>(len));
+                    for (int k = 0; k < len; ++k) {
+                        const int32_t t = is_open ? think_loop_guard_default_span_.effective_open_tok(k)
+                                                  : think_loop_guard_default_span_.effective_close_tok(k);
+                        if (t < 0) return {};
+                        ids.push_back(t);
+                    }
+                    Tokenizer dec_tok;
+                    if (dec_tok.init(vocab_) != RAD_OK) return {};
+                    return dec_tok.decode(ids, /*render_special=*/true);
+                };
+                /* When the final span came from explicit_reasoning, prefer decoding its actual
+                 * token sequence first (falling back to chat-format tags) so text tags always
+                 * match the selected token span. */
+                if (used_explicit_span) {
+                    std::string dec_open  = decode_seq(/*is_open=*/true);
+                    std::string dec_close = decode_seq(/*is_open=*/false);
+                    if (!dec_open.empty())  open_tag  = std::move(dec_open);
+                    if (!dec_close.empty()) close_tag = std::move(dec_close);
+                } else {
+                    if (open_tag.empty())  open_tag  = decode_seq(/*is_open=*/true);
+                    if (close_tag.empty()) close_tag = decode_seq(/*is_open=*/false);
+                }
+                auto trim_ws = [](std::string& s) {
+                    while (!s.empty() && (s.front() == '\r' || s.front() == '\n' ||
+                                          s.front() == ' '  || s.front() == '\t'))
+                        s.erase(s.begin());
+                    while (!s.empty() && (s.back() == '\r' || s.back() == '\n' ||
+                                          s.back() == ' '  || s.back() == '\t'))
+                        s.pop_back();
+                };
+                trim_ws(open_tag);
+                trim_ws(close_tag);
+                think_loop_guard_open_tag_  = std::move(open_tag);
+                think_loop_guard_close_tag_ = std::move(close_tag);
             }
         }
     }

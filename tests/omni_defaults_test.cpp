@@ -6168,6 +6168,40 @@ TEST(v330_think_loop_guard_omni_defaults_and_server_info) {
         CHECK_EQ(rd2.find("think-loop-breaker")->source, omni::DefaultSource::UserOverride);
         CHECK_EQ(rd2.find("think-safety-net")->source,   omni::DefaultSource::UserOverride);
     }
+
+    /* 5. /server_info["loop_breaker"] exposes open_tokens, close_tokens, starts_open under RAD_OMNI_ONLY. */
+    {
+        StubSched sched;
+        StubTok tok;
+        server::Deps d;
+        d.sched = &sched;
+        d.tok   = &tok;
+        d.loop_breaker_stats = []() {
+            server::LoopBreakerCounters lb{};
+            lb.think_loop_breaker_on    = true;
+            lb.think_safety_net_on      = true;
+            lb.think_guard_open_tokens  = { 248068 };
+            lb.think_guard_close_tokens = { 248069 };
+            lb.think_guard_starts_open  = false;
+            return lb;
+        };
+        server::ServerOptions o;
+        o.model_id = "qwen4";
+        server::Server srv(d, o);
+        const server::HttpResponse resp = srv.router().call("GET", "/server_info");
+        REQUIRE_EQ(resp.status, 200);
+        const json body = json::parse(resp.body);
+        REQUIRE(body.contains("loop_breaker") && body["loop_breaker"].is_object());
+        const json& lbj = body["loop_breaker"];
+        REQUIRE(lbj.contains("open_tokens") && lbj["open_tokens"].is_array());
+        REQUIRE(lbj.contains("close_tokens") && lbj["close_tokens"].is_array());
+        REQUIRE(lbj.contains("starts_open") && lbj["starts_open"].is_boolean());
+        CHECK_EQ(lbj["open_tokens"].size(), 1u);
+        CHECK_EQ(lbj["open_tokens"][0].get<int32_t>(), 248068);
+        CHECK_EQ(lbj["close_tokens"].size(), 1u);
+        CHECK_EQ(lbj["close_tokens"][0].get<int32_t>(), 248069);
+        CHECK(!lbj["starts_open"].get<bool>());
+    }
 }
 
 #else  /* !RAD_OMNI_ONLY: verify 100% stock upstream build cleanliness */
@@ -6218,6 +6252,9 @@ TEST(stock_build_without_rad_omni_only_keeps_upstream_defaults) {
     CHECK(!body["loop_breaker"].contains("think_loop_breaks"));
     CHECK(!body["loop_breaker"].contains("think_safety_net_closes"));
     CHECK(!body["loop_breaker"].contains("think_ceiling_closes"));
+    CHECK(!body["loop_breaker"].contains("open_tokens"));
+    CHECK(!body["loop_breaker"].contains("close_tokens"));
+    CHECK(!body["loop_breaker"].contains("starts_open"));
 
     /* Stock pre-commit deferral behavior matches --no-omni-defaults (base ON) */
     RecordingChat chat;

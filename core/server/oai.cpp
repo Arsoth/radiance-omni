@@ -3559,6 +3559,7 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
             }
             opt.continue_final = cont;
             opt.add_generation_prompt = false;
+            out->is_assistant_prefill = true;
             const json& c = last->contains("content") ? last->at("content") : json();
             if (c.is_string()) out->continued = c.get<std::string>();
             else if (c.is_array())

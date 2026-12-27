@@ -436,6 +436,11 @@ int Engine::run_server() {
         c.think_loop_breaks       = s.think_loop_breaks;
         c.think_safety_net_closes = s.think_safety_net_closes;
         c.think_ceiling_closes    = s.think_ceiling_closes;
+#ifdef RAD_OMNI_ONLY
+        c.think_guard_open_tokens  = s.think_guard_open_tokens;
+        c.think_guard_close_tokens = s.think_guard_close_tokens;
+        c.think_guard_starts_open  = s.think_guard_starts_open;
+#endif
         return c;
     };
     d.save_prefix_cache = [this](const std::string& path,

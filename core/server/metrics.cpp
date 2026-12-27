@@ -883,11 +883,9 @@ std::string Metrics::render() const {
             w.counter("radiance:think_safety_net_closes_total",
                       "OMNI-ONLY v3.3.0 universal remaining-budget safety-net forced thinking closes.",
                       L, (double)lb.think_safety_net_closes);
-            if (lb.think_soft_ceiling > 0 || lb.think_ceiling_closes > 0) {
-                w.counter("radiance:think_ceiling_closes_total",
-                          "OMNI-ONLY v3.3.0 opt-in --think-soft-ceiling forced thinking closes.",
-                          L, (double)lb.think_ceiling_closes);
-            }
+            w.counter("radiance:think_ceiling_closes_total",
+                      "OMNI-ONLY v3.3.0 opt-in --think-soft-ceiling forced thinking closes.",
+                      L, (double)lb.think_ceiling_closes);
         }
 #endif
     }

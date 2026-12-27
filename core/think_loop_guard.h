@@ -14,9 +14,11 @@
  *      BPE sequences) and cooperates seamlessly with HATS `think_exit=1` (zero duplicate close).
  *   3. Strictly O(1) amortized CPU (< 5 us/tok), 0 B VRAM, zero decode-hot-path heap allocs:
  *      - Pure Loop Detector (`--think-loop-breaker`, default ON):
- *          (a) Verbatim span cycle: rolling 64-bit Rabin-Karp hash over trailing W = 4096
- *              thinking tokens detecting any span of length L in {48, 32} repeating >= 3
- *              non-overlapping times, verified by exact token-ID `std::memcmp`.
+ *          (a) Verbatim span cycle (active once think_tokens >= 1536 to prevent false triggers
+ *              on early draft self-checks): rolling 64-bit Rabin-Karp hash over trailing
+ *              W = 4096 thinking tokens detecting either L >= 48 tokens repeating >= 3
+ *              non-overlapping times OR L >= 32 tokens repeating >= 4 non-overlapping times,
+ *              verified by exact token-ID `std::memcmp`.
  *          (b) Sustained low-novelty 4-gram check: exact O(1) incremental 512-token sliding
  *              window of 4-grams (backward-shift open-addressed table, exact 4-token keys):
  *              triggers if unique 4-gram ratio < 0.28 once think_tokens >= 2048, or < 0.25
@@ -89,12 +91,18 @@ struct ThinkLoopGuardConfig {
     bool     safety_net_enabled      = true;
     int32_t  soft_ceiling            = 0;
 
-    /* Locked empirical defaults (V330_B2_SMART_TRIGGER_REPORT.md, Section 5).
-     * Note: verbatim indexing uses compile-time kIndexSpan = 32 (which mathematically subsumes
-     * both L = 48 and L = 32 non-overlapping repeats inside trailing W = 4096 via optimal greedy
-     * interval scheduling, reporting the longest matched suffix up to 256). */
-    uint32_t verbatim_window         = 4096u;
-    uint32_t verbatim_min_repeats    = 3u;
+    /* Locked empirical defaults (V330_B2_SMART_TRIGGER_REPORT.md, Section 5 + live R9700
+     * Gate 4 calibration):
+     *   - Verbatim loop detector requires `total_think >= verbatim_min_think_tok` (1536) so
+     *     normal draft re-quotes during early constraint verification never false-trigger.
+     *   - Inside trailing W = 4096 thinking tokens, triggers on either:
+     *       * L >= 48 tokens repeating >= `verbatim_min_repeats` (3) non-overlapping times, OR
+     *       * L >= 32 tokens repeating >= `verbatim_min_repeats_l32` (4) non-overlapping times,
+     *     both verified by exact token-ID `std::memcmp`. */
+    uint32_t verbatim_window          = 4096u;
+    uint32_t verbatim_min_think_tok   = 1536u;
+    uint32_t verbatim_min_repeats     = 3u;
+    uint32_t verbatim_min_repeats_l32 = 4u;
 
     uint32_t novelty_window          = 512u;
     uint32_t novelty_early_min_tok   = 1024u;
@@ -174,6 +182,7 @@ struct ThinkLoopGuardDetector {
     static constexpr uint32_t kRingCap     = 4096u;
     static constexpr uint32_t kRingMask    = kRingCap - 1u;
     static constexpr uint32_t kIndexSpan   = 32u;
+    static constexpr uint32_t kLongSpan    = 48u;
     static constexpr uint32_t kMaxMatchLen = 256u;
     static constexpr uint32_t kBucketCap   = 8192u;
     static constexpr uint32_t kBucketMask  = kBucketCap - 1u;
@@ -249,8 +258,10 @@ struct ThinkLoopGuardDetector {
     /* Exact `std::memcmp`-backed equality of two length-`len` spans in `ring_`. */
     bool ring_spans_equal(uint32_t a_start, uint32_t b_start, uint32_t len) const;
 
-    /* Detector (a): Verbatim span L in {48, 32} repeating >= 3 non-overlapping times inside
-     * the trailing W = 4096 thinking tokens, verified by exact token-ID `std::memcmp`. */
+    /* Detector (a): Active once `total_think_ >= cfg.verbatim_min_think_tok` (default 1536).
+     * Triggers when either L >= 48 repeats >= 3 non-overlapping times OR L >= 32 repeats >= 4
+     * non-overlapping times inside trailing W = 4096 thinking tokens, verified by exact
+     * token-ID `std::memcmp`. */
     bool check_verbatim(const ThinkLoopGuardConfig& cfg,
                         uint32_t* out_span = nullptr,
                         uint32_t* out_repeats = nullptr) const;
@@ -290,14 +301,22 @@ public:
     /* Initialize for standard `<think>`/`</think>`, `[THINK]`/`[/THINK]`,
      * `<|channel>thought`..`<channel|>`, or multi-token BPE close sequences.
      * - If `!span_in.has_close_seq()` or `effort_off` -> `Disabled` (0 overhead).
+     * - If `continued_text` (assistant prefill) contains an unclosed `open_tag` -> `InThink`;
+     *   if it contains a closed `close_tag` with no subsequent `open_tag` -> `Disabled`.
      * - If prompt already closed thinking (`reasoning_prompt_closed_think`) -> `Disabled`.
-     * - If `span_in.starts_open` (or `probe_prompt_open && reasoning_prompt_starts_open`) -> `InThink`.
+     * - If `span_in.starts_open` (or `probe_prompt_open` finds an unclosed `open_seq` in the
+     *   prompt tail — or trailing 8192 tokens when `deep_prompt_scan` is set for assistant
+     *   prefills / raw completions) -> `InThink`.
      * - Else -> `Idle` (enters `InThink` iff turn starts with `open_seq`). */
     void init_span(const ReasoningSpan& span_in,
                    const std::vector<int32_t>& prompt,
                    bool probe_prompt_open,
                    bool effort_off,
-                   bool loop_breaker_enabled);
+                   bool loop_breaker_enabled,
+                   bool deep_prompt_scan = false,
+                   std::string_view continued_text = {},
+                   std::string_view open_tag = {},
+                   std::string_view close_tag = {});
 
     /* Initialize for Muse Glimmer 1.5 (`to=self<|message|>` -> `<|eom|>`). */
     void init_muse(const CastMuseChannelInfo& info,
@@ -310,8 +329,13 @@ public:
                          const std::vector<int32_t>& prompt,
                          bool probe_prompt_open,
                          bool effort_off,
-                         bool loop_breaker_enabled) {
-        init_span(span_in, prompt, probe_prompt_open, effort_off, loop_breaker_enabled);
+                         bool loop_breaker_enabled,
+                         bool deep_prompt_scan = false,
+                         std::string_view continued_text = {},
+                         std::string_view open_tag = {},
+                         std::string_view close_tag = {}) {
+        init_span(span_in, prompt, probe_prompt_open, effort_off, loop_breaker_enabled,
+                  deep_prompt_scan, continued_text, open_tag, close_tag);
     }
 
     void reset_turn_muse(const CastMuseChannelInfo& info,
@@ -406,6 +430,28 @@ private:
 
 /* Case-insensitive check for `reasoning_effort == "off" || "none"`. */
 bool think_guard_effort_is_off(std::string_view effort);
+
+/* Assistant-prefill (`continue_final_message`) text-level think state. */
+enum class ThinkContinuedState : uint8_t {
+    None   = 0, /* No unquoted open/close delimiter found in continued assistant text */
+    Open   = 1, /* Last unquoted delimiter is `open_tag` -> generation continues inside thinking */
+    Closed = 2, /* Last unquoted delimiter is `close_tag` -> thinking already closed in prefill */
+};
+
+/* Inspect assistant-prefill text for an unclosed or closed think delimiter (ignoring delimiters
+ * inside inline backticks or fenced code blocks). Needed because chat tokenization encodes
+ * assistant-message `input_spans` without special/control tokens. */
+ThinkContinuedState think_guard_continued_text_state(std::string_view continued_text,
+                                                     std::string_view open_tag,
+                                                     std::string_view close_tag);
+
+/* Scan up to trailing `max_scan` tokens of `prompt` for the last occurrence of `span`'s open
+ * sequence vs close sequence; returns true iff an `open_seq` appears with no subsequent
+ * `close_seq` (catches long `continue_final_message: "reasoning_content"` and raw completion
+ * prefills beyond `reasoning_prompt_starts_open`'s 8-token tail window). */
+bool think_guard_prompt_has_unclosed_open(const std::vector<int32_t>& prompt,
+                                          const ReasoningSpan& span,
+                                          size_t max_scan = 8192u);
 
 /* Resolve per-request ReasoningSpan for ThinkLoopGuard, validating every token ID against
  * `n_vocab`. Priority: request span (`req_span`) > engine default span (`default_span`).

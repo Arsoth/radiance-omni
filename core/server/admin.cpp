@@ -695,6 +695,9 @@ HttpResponse Server::handle_server_info(const HttpRequest& req) {
         lbj["think_loop_breaks"]          = lb.think_loop_breaks;
         lbj["think_safety_net_closes"]    = lb.think_safety_net_closes;
         lbj["think_ceiling_closes"]       = lb.think_ceiling_closes;
+        lbj["open_tokens"]                = lb.think_guard_open_tokens;
+        lbj["close_tokens"]               = lb.think_guard_close_tokens;
+        lbj["starts_open"]                = lb.think_guard_starts_open;
 #endif
         if (o.contains("engine") && o["engine"].is_object()) {
             o["engine"]["loop_breaker"] = lbj;

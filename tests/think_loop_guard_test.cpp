@@ -124,25 +124,32 @@ std::vector<int32_t> make_controlled_novelty_stream(int n, int pool_blocks, int3
 
 #ifdef RAD_OMNI_ONLY
 
-/* 1. Verbatim span L=32 & L=48 x 3 non-overlapping triggers + negative tests (2 repeats,
- *    overlapping repeats, distant repeats > W=4096 apart, wrap-around, and hash collision). */
+/* 1. Verbatim span L=48 x 3 & L=32 x 4 non-overlapping triggers (at >= 1536 think tokens) +
+ *    negative tests (early < 1536 floor / hif_mc_01 regression, 3x non-contiguous 35-tok re-quotes
+ *    at ~2000 tokens, overlapping repeats, distant repeats > W=4096 apart, wrap-around, dual
+ *    L=48/L=32 non-shadowing, and hash collision). */
 TEST(think_loop_guard_verbatim_positive_and_negative_cases) {
     ThinkLoopGuardConfig cfg{};
+    CHECK_EQ(cfg.verbatim_min_think_tok, 1536u);
+    CHECK_EQ(cfg.verbatim_min_repeats, 3u);
+    CHECK_EQ(cfg.verbatim_min_repeats_l32, 4u);
 
-    /* 1a. L = 32 repeating 3 non-overlapping times triggers; 2 repeats do NOT trigger. */
+    /* 1a. L = 32 repeating 4 non-overlapping times (once >= 1536 think tokens) triggers;
+     *     3 repeats of L = 32 MUST NOT trigger! */
     {
         ThinkLoopGuardDetector det;
+        for (int i = 0; i < 1536; ++i) det.push(50000 + i);
         std::vector<int32_t> pat(32);
         for (int i = 0; i < 32; ++i) pat[i] = 1000 + i;
 
-        /* 2 repeats -> must NOT trigger */
-        for (int rep = 0; rep < 2; ++rep) {
+        /* 3 repeats -> must NOT trigger (requires 4 for L = 32) */
+        for (int rep = 0; rep < 3; ++rep) {
             for (int32_t t : pat) {
                 det.push(t);
                 CHECK(!det.check_verbatim(cfg));
             }
         }
-        /* 3rd repeat -> triggers on exact last token of 3rd copy */
+        /* 4th repeat -> triggers on exact last token of 4th copy */
         uint32_t span = 0, reps = 0;
         for (int i = 0; i < 31; ++i) {
             det.push(pat[i]);
@@ -151,14 +158,14 @@ TEST(think_loop_guard_verbatim_positive_and_negative_cases) {
         det.push(pat[31]);
         CHECK(det.check_verbatim(cfg, &span, &reps));
         CHECK_EQ(span, 32u);
-        CHECK_EQ(reps, 3u);
+        CHECK_EQ(reps, 4u);
     }
 
-    /* 1b. L = 48 repeating 3 non-overlapping times:
-     *     The first 32 tokens of copy 3 complete an L=32 repeat at i=31, and by i=47 the
-     *     longest common non-overlapping suffix extends to L >= 48! */
+    /* 1b. L = 48 repeating 3 non-overlapping times (once >= 1536 think tokens) triggers on exact
+     *     last token of 3rd copy (i = 47), NOT prematurely at i = 31! */
     {
         ThinkLoopGuardDetector det;
+        for (int i = 0; i < 1536; ++i) det.push(60000 + i);
         std::vector<int32_t> pat48(48);
         for (int i = 0; i < 48; ++i) pat48[i] = 2000 + i;
 
@@ -168,83 +175,154 @@ TEST(think_loop_guard_verbatim_positive_and_negative_cases) {
                 CHECK(!det.check_verbatim(cfg));
             }
         }
-        for (int i = 0; i < 31; ++i) {
+        for (int i = 0; i < 47; ++i) {
             det.push(pat48[i]);
             CHECK(!det.check_verbatim(cfg));
         }
-        det.push(pat48[31]);
+        det.push(pat48[47]);
         uint32_t span = 0, reps = 0;
-        CHECK(det.check_verbatim(cfg, &span, &reps));
-        CHECK_EQ(span, 32u);
-        CHECK_EQ(reps, 3u);
-        for (int i = 32; i < 48; ++i) det.push(pat48[i]);
         CHECK(det.check_verbatim(cfg, &span, &reps));
         CHECK(span >= 48u);
         CHECK_EQ(reps, 3u);
     }
 
     /* 1c. Overlapping repeats must NOT falsely double-count:
-     *     95 identical tokens have only 2 non-overlapping 32-tok spans ([0..31], [32..63]);
-     *     96 identical tokens form 3 non-overlapping 32-tok spans ([0..31], [32..63], [64..95]). */
+     *     With floor satisfied, 127 identical tokens have 3 non-overlapping 32-tok spans and
+     *     2 non-overlapping 48-tok spans -> MUST NOT trigger; 128th token forms 4 non-overlapping
+     *     32-tok spans -> triggers! */
     {
         ThinkLoopGuardDetector det;
-        for (int i = 0; i < 95; ++i) {
+        for (int i = 0; i < 1536; ++i) det.push(70000 + i);
+        for (int i = 0; i < 127; ++i) {
             det.push(777);
             CHECK(!det.check_verbatim(cfg));
         }
         det.push(777);
         uint32_t span = 0, reps = 0;
         CHECK(det.check_verbatim(cfg, &span, &reps));
-        CHECK_EQ(reps, 3u);
+        CHECK_EQ(reps, 4u);
     }
 
     /* 1d. Distant repeats > W = 4096 tokens apart (cf_1096_E multi-draft regression guard):
-     *     Occurrence 1 at [0..31], followed by 4100 unique tokens, then Occurrence 2 and 3 ->
-     *     Occurrence 1 has left the trailing 4096-token window -> MUST NOT trigger! */
+     *     Occurrence 1 of an L = 48 block at [0..47], followed by 4100 unique tokens, then
+     *     Occurrence 2 and 3 -> Occurrence 1 has left the trailing 4096-token window -> MUST NOT
+     *     trigger! A 3rd occurrence INSIDE the 4096 window DOES trigger (exercises wrap-around). */
     {
         ThinkLoopGuardDetector det;
-        std::vector<int32_t> pat(32);
-        for (int i = 0; i < 32; ++i) pat[i] = 3000 + i;
+        std::vector<int32_t> pat48(48);
+        for (int i = 0; i < 48; ++i) pat48[i] = 3000 + i;
 
-        for (int32_t t : pat) det.push(t);
+        for (int32_t t : pat48) det.push(t);
         for (int i = 0; i < 4100; ++i) {
             det.push(50000 + i);
             CHECK(!det.check_verbatim(cfg));
         }
         for (int rep = 0; rep < 2; ++rep) {
-            for (int32_t t : pat) {
+            for (int32_t t : pat48) {
                 det.push(t);
                 CHECK(!det.check_verbatim(cfg));
             }
         }
-        /* Now a 3rd occurrence INSIDE the 4096 window DOES trigger (also exercises ring wrap-around!). */
-        for (int i = 0; i < 31; ++i) {
-            det.push(pat[i]);
+        for (int i = 0; i < 47; ++i) {
+            det.push(pat48[i]);
             CHECK(!det.check_verbatim(cfg));
         }
-        det.push(pat[31]);
+        det.push(pat48[47]);
         uint32_t span = 0, reps = 0;
         CHECK(det.check_verbatim(cfg, &span, &reps));
-        CHECK_EQ(span, 32u);
+        CHECK(span >= 48u);
         CHECK_EQ(reps, 3u);
     }
 
-    /* 1e. Hash-collision negative test: force identical 64-bit span_hash_ and bucket linkage across
-     *     3 non-overlapping slots holding DIFFERENT token IDs -> exact memcmp MUST reject! */
+    /* 1e. Hash-collision negative test (above 1536 floor): force identical 64-bit span_hash_ and
+     *     bucket linkage across 4 non-overlapping slots holding DIFFERENT token IDs -> exact
+     *     memcmp MUST reject! */
     {
         ThinkLoopGuardDetector det;
-        for (int i = 0; i < 160; ++i) det.push(80000 + i);
-        const uint16_t s_new = static_cast<uint16_t>((det.ring_pos_ - 1u) & ThinkLoopGuardDetector::kRingMask);
-        const uint16_t s_mid = static_cast<uint16_t>((s_new - 40u) & ThinkLoopGuardDetector::kRingMask);
-        const uint16_t s_old = static_cast<uint16_t>((s_new - 80u) & ThinkLoopGuardDetector::kRingMask);
-        const uint64_t h_new = det.span_hash_[s_new];
-        /* Inject synthetic hash collision on s_mid and s_old, directly chaining them after s_new. */
-        det.span_hash_[s_mid] = h_new;
-        det.span_hash_[s_old] = h_new;
-        det.next_[s_new]      = s_mid;
-        det.next_[s_mid]      = s_old;
-        det.next_[s_old]      = ThinkLoopGuardDetector::kEmpty;
+        for (int i = 0; i < 1700; ++i) det.push(80000 + i);
+        const uint16_t s0 = static_cast<uint16_t>((det.ring_pos_ - 1u) & ThinkLoopGuardDetector::kRingMask);
+        const uint16_t s1 = static_cast<uint16_t>((s0 - 60u) & ThinkLoopGuardDetector::kRingMask);
+        const uint16_t s2 = static_cast<uint16_t>((s0 - 120u) & ThinkLoopGuardDetector::kRingMask);
+        const uint16_t s3 = static_cast<uint16_t>((s0 - 180u) & ThinkLoopGuardDetector::kRingMask);
+        const uint64_t h0 = det.span_hash_[s0];
+        det.span_hash_[s1] = h0;
+        det.span_hash_[s2] = h0;
+        det.span_hash_[s3] = h0;
+        det.next_[s0]      = s1;
+        det.next_[s1]      = s2;
+        det.next_[s2]      = s3;
+        det.next_[s3]      = ThinkLoopGuardDetector::kEmpty;
         CHECK(!det.check_verbatim(cfg));
+    }
+
+    /* 1f. Live R9700 Gate 4 regression (`hif_mc_01`):
+     *     - 3x re-quote of a 35-token draft paragraph at ~500 think tokens -> MUST NOT trigger!
+     *     - Even 3x 48-token or 4x 32-token repeats at ~500 think tokens (< 1536 floor) -> MUST NOT trigger!
+     *     - 3x non-contiguous 35-token re-quotes at ~2000 think tokens -> MUST NOT trigger!
+     *     - Dual-tracker independence: an intervening 32-tok suffix match at gap 32 must NOT
+     *       shadow an L = 48 match at gap 48. */
+    {
+        /* (i) hif_mc_01: 3x re-quote of 35-token draft at ~500 think tokens */
+        ThinkLoopGuardDetector det;
+        std::vector<int32_t> draft35(35);
+        for (int i = 0; i < 35; ++i) draft35[i] = 4100 + i;
+        for (int i = 0; i < 200; ++i) det.push(90000 + i);
+        for (int rep = 0; rep < 3; ++rep) {
+            for (int32_t t : draft35) {
+                det.push(t);
+                CHECK(!det.check_verbatim(cfg));
+            }
+            for (int i = 0; i < 80; ++i) {
+                det.push(91000 + rep * 100 + i);
+                CHECK(!det.check_verbatim(cfg));
+            }
+        }
+        CHECK(det.total_think() > 500u && det.total_think() < 1536u);
+
+        /* (ii) Early < 1536 floor protects even 3x 48-token or 4x 32-token blocks */
+        ThinkLoopGuardDetector det_early;
+        for (int i = 0; i < 400; ++i) det_early.push(95000 + i);
+        for (int rep = 0; rep < 4; ++rep) {
+            for (int i = 0; i < 48; ++i) {
+                det_early.push(4200 + i);
+                CHECK(!det_early.check_verbatim(cfg));
+            }
+        }
+
+        /* (iii) 3x non-contiguous 35-token re-quotes at ~2000 think tokens -> MUST NOT trigger! */
+        ThinkLoopGuardDetector det_2k;
+        for (int i = 0; i < 1600; ++i) det_2k.push(100000 + i);
+        for (int rep = 0; rep < 3; ++rep) {
+            for (int32_t t : draft35) {
+                det_2k.push(t);
+                CHECK(!det_2k.check_verbatim(cfg));
+            }
+            for (int i = 0; i < 150; ++i) {
+                det_2k.push(110000 + rep * 200 + i);
+                CHECK(!det_2k.check_verbatim(cfg));
+            }
+        }
+        CHECK(det_2k.total_think() > 2000u);
+
+        /* (iv) Non-shadowing: copy 1 of pat48, copy 2 of pat48, a 32-tok suffix only,
+         *      then copy 3 of pat48 -> L=48 tracker still finds all 3 copies of pat48! */
+        ThinkLoopGuardDetector det_ns;
+        for (int i = 0; i < 1536; ++i) det_ns.push(120000 + i);
+        std::vector<int32_t> pat48(48);
+        for (int i = 0; i < 48; ++i) pat48[i] = 4300 + i;
+        for (int32_t t : pat48) det_ns.push(t);
+        for (int i = 0; i < 20; ++i) det_ns.push(125000 + i);
+        for (int32_t t : pat48) det_ns.push(t);
+        /* Intervening 32-tok suffix only (differs in preceding 16 tokens) */
+        for (int i = 0; i < 16; ++i) det_ns.push(126000 + i);
+        for (int i = 16; i < 48; ++i) det_ns.push(pat48[i]);
+        /* Now 3rd full copy of pat48: gap from copy 2 is >= 96, gap from suffix is 48 */
+        for (int i = 0; i < 47; ++i) det_ns.push(pat48[i]);
+        det_ns.push(pat48[47]);
+        uint32_t sp = 0, rp = 0;
+        CHECK(det_ns.check_verbatim(cfg, &sp, &rp));
+        CHECK(sp >= 48u);
+        CHECK_EQ(rp, 3u);
     }
 }
 
@@ -608,14 +686,18 @@ TEST(think_loop_guard_speculative_dflash2_mtp_and_tree_safety) {
     ThinkLoopGuardConfig cfg{};
     const ReasoningSpan qspan = make_qwen_span(/*starts_open=*/true);
 
-    /* Build a sequence that has committed 2 copies of a 32-tok pattern + 30 tokens of the 3rd copy. */
-    std::vector<int32_t> pat(32);
-    for (int i = 0; i < 32; ++i) pat[i] = 6000 + i;
+    /* Build a sequence past the 1536-token verbatim floor that has committed 2 copies of a 48-tok
+     * pattern + 46 tokens of the 3rd copy (1536 unique + 142 = 1678 tokens committed). */
+    std::vector<int32_t> pat(48);
+    for (int i = 0; i < 48; ++i) pat[i] = 6000 + i;
 
     std::vector<int32_t> prefix;
+    prefix.reserve(1536 + 142);
+    for (int i = 0; i < 1536; ++i) prefix.push_back(70000 + i);
     for (int rep = 0; rep < 2; ++rep)
         prefix.insert(prefix.end(), pat.begin(), pat.end());
-    prefix.insert(prefix.end(), pat.begin(), pat.begin() + 30); /* 94 tokens committed */
+    prefix.insert(prefix.end(), pat.begin(), pat.begin() + 46); /* 1678 tokens committed */
+    const int64_t base_len = static_cast<int64_t>(prefix.size());
 
     ThinkLoopGuardSeq seq;
     seq.init_span(qspan, { 1, 248068 }, false, false, true);
@@ -623,22 +705,22 @@ TEST(think_loop_guard_speculative_dflash2_mtp_and_tree_safety) {
     CHECK_EQ(seq.phase(), ThinkGuardPhase::InThink);
     CHECK_EQ(seq.latched_trigger(), ThinkGuardTrigger::None);
 
-    /* 6a. DFlash2 proposes 7 drafts: d0=pat[30], d1=pat[31] (completes 3rd copy!), d2..d6 = junk.
+    /* 6a. DFlash2 proposes 7 drafts: d0=pat[46], d1=pat[47] (completes 3rd copy of L=48!), d2..d6 = junk.
      *     Row 0 (0 drafts) -> unforced.
      *     Row 1 (after d0) -> unforced.
      *     Row 2 (after d0, d1) -> VerbatimLoop triggers -> forces </think> (248069) on row 2!
      *     Rows 3..7 -> dead branch (d2 != 248069) -> NOT forced (verification rejects d2..d6!). */
-    const int32_t dflash_drafts[7] = { pat[30], pat[31], 9100, 9101, 9102, 9103, 9104 };
+    const int32_t dflash_drafts[7] = { pat[46], pat[47], 9100, 9101, 9102, 9103, 9104 };
     std::vector<ThinkGuardRowAction> acts;
     ThinkGuardStepPlan sp{};
-    CHECK(seq.plan_step(cfg, nullptr, 94, 16384, 5, 8, dflash_drafts, 7, nullptr, false, true, &acts, &sp));
+    CHECK(seq.plan_step(cfg, nullptr, base_len, 16384, 5, 8, dflash_drafts, 7, nullptr, false, true, &acts, &sp));
     REQUIRE_EQ(acts.size(), 1u);
     CHECK_EQ(acts[0].row, 5 + 2);
     CHECK_EQ(acts[0].tok, 248069);
     CHECK_EQ(acts[0].reason, ThinkGuardTrigger::VerbatimLoop);
 
     /* Verify committed detector was NOT mutated by plan_step! */
-    CHECK_EQ(seq.detector()->total_think(), 94u);
+    CHECK_EQ(seq.detector()->total_think(), static_cast<uint32_t>(base_len));
 
     /* 6b. Case A: Early draft d0 was REJECTED by target model (model emitted unrelated token 7777
      *     at row 0). Committed state stays clean and ZERO loop break counter fires! */
@@ -656,12 +738,12 @@ TEST(think_loop_guard_speculative_dflash2_mtp_and_tree_safety) {
     }
 
     /* 6c. Case B: d0, d1 accepted; d2 rejected because row 2 forced </think> (248069) ->
-     *     committed tokens are [pat[30], pat[31], 248069]; d2..d6 discarded cleanly! */
+     *     committed tokens are [pat[46], pat[47], 248069]; d2..d6 discarded cleanly! */
     {
         ThinkLoopGuardSeq seq_acc;
         seq_acc.init_span(qspan, { 1, 248068 }, false, false, true);
         seq_acc.sync_committed(prefix, cfg, nullptr);
-        const int32_t tok_acc[3] = { pat[30], pat[31], 248069 };
+        const int32_t tok_acc[3] = { pat[46], pat[47], 248069 };
         const int32_t row_acc[3] = { 0, 1, 2 };
         const ThinkGuardCommitEvent ev = seq_acc.commit_tokens(tok_acc, 3, row_acc, &sp, cfg, nullptr);
         CHECK(ev.exited_think);
@@ -669,24 +751,24 @@ TEST(think_loop_guard_speculative_dflash2_mtp_and_tree_safety) {
         CHECK_EQ(seq_acc.phase(), ThinkGuardPhase::ExitedThink);
         /* Next step has ZERO forced rows -> immediate visible answer, zero duplicate </think>! */
         acts.clear();
-        CHECK(!seq_acc.plan_step(cfg, nullptr, 97, 16384, 0, 8, dflash_drafts, 7, nullptr, false, true, &acts, nullptr));
+        CHECK(!seq_acc.plan_step(cfg, nullptr, base_len + 3, 16384, 0, 8, dflash_drafts, 7, nullptr, false, true, &acts, nullptr));
         CHECK(acts.empty());
     }
 
     /* 6d. Case C: Drafter ITSELF happened to propose d2 == </think> (248069), followed by visible
      *     answer tokens d3..d6! Row 2 forces 248069, rows 3..7 see ExitedThink -> UNFORCED! */
     {
-        const int32_t dflash_close[7] = { pat[30], pat[31], 248069, 4200, 4201, 4202, 4203 };
+        const int32_t dflash_close[7] = { pat[46], pat[47], 248069, 4200, 4201, 4202, 4203 };
         acts.clear();
         ThinkGuardStepPlan sp_c{};
-        CHECK(seq.plan_step(cfg, nullptr, 94, 16384, 0, 8, dflash_close, 7, nullptr, false, true, &acts, &sp_c));
+        CHECK(seq.plan_step(cfg, nullptr, base_len, 16384, 0, 8, dflash_close, 7, nullptr, false, true, &acts, &sp_c));
         REQUIRE_EQ(acts.size(), 1u);
         CHECK_EQ(acts[0].row, 2);
         CHECK_EQ(acts[0].tok, 248069);
         CHECK(!sp_c.row_forced[3]);
         CHECK(!sp_c.row_forced[4]);
 
-        const int32_t tok_c[5] = { pat[30], pat[31], 248069, 4200, 4201 };
+        const int32_t tok_c[5] = { pat[46], pat[47], 248069, 4200, 4201 };
         const int32_t row_c[5] = { 0, 1, 2, 3, 4 };
         const ThinkGuardCommitEvent ev = seq.commit_tokens(tok_c, 5, row_c, &sp_c, cfg, nullptr);
         CHECK(ev.exited_think);
@@ -694,7 +776,7 @@ TEST(think_loop_guard_speculative_dflash2_mtp_and_tree_safety) {
         CHECK_EQ(seq.phase(), ThinkGuardPhase::ExitedThink);
     }
 
-    /* 6e. Tree verify: root 0 -> child 1 (pat[30]) -> child 2 (pat[31], loops!)
+    /* 6e. Tree verify: root 0 -> child 1 (pat[46]) -> child 2 (pat[47], loops!)
      *                         -> sibling child 3 (8888, productive -> MUST NOT force!). */
     {
         ThinkLoopGuardSeq seq_tree;
@@ -702,18 +784,50 @@ TEST(think_loop_guard_speculative_dflash2_mtp_and_tree_safety) {
         seq_tree.sync_committed(prefix, cfg, nullptr);
 
         /* Tree nodes:
-         *   k=1: draft[0] = pat[30], parent = 0
-         *   k=2: draft[1] = pat[31], parent = 1  (completes 3rd copy -> row 2 forces 248069!)
+         *   k=1: draft[0] = pat[46], parent = 0
+         *   k=2: draft[1] = pat[47], parent = 1  (completes 3rd copy of L=48 -> row 2 forces 248069!)
          *   k=3: draft[2] = 8888,    parent = 0  (diverges -> row 3 unforced!)
          *   k=4: draft[3] = 8889,    parent = 3  (productive -> row 4 unforced!) */
-        const int32_t t_draft[4]  = { pat[30], pat[31], 8888, 8889 };
+        const int32_t t_draft[4]  = { pat[46], pat[47], 8888, 8889 };
         const int32_t t_parent[4] = { 0, 1, 0, 3 };
         acts.clear();
         ThinkGuardStepPlan sp_t{};
-        CHECK(seq_tree.plan_step(cfg, nullptr, 94, 16384, 0, 5, t_draft, 4, t_parent, true, true, &acts, &sp_t));
+        CHECK(seq_tree.plan_step(cfg, nullptr, base_len, 16384, 0, 5, t_draft, 4, t_parent, true, true, &acts, &sp_t));
         REQUIRE_EQ(acts.size(), 1u);
         CHECK_EQ(acts[0].row, 2);
         CHECK_EQ(acts[0].tok, 248069);
+    }
+
+    /* 6f. Speculative probe_draft_chain respects verbatim_min_think_tok=1536 and L=32 x 4:
+     *     - At 500 think tokens, 3x 48-tok draft completion MUST NOT trigger!
+     *     - At >= 1536 think tokens, 3x 35-tok draft completion MUST NOT trigger; 4th copy DOES! */
+    {
+        ThinkLoopGuardDetector det_early;
+        for (int i = 0; i < 400; ++i) det_early.push(80000 + i);
+        for (int rep = 0; rep < 2; ++rep)
+            for (int32_t t : pat) det_early.push(t);
+        for (int i = 0; i < 46; ++i) det_early.push(pat[i]);
+        const int32_t tail2[2] = { pat[46], pat[47] };
+        CHECK_EQ(det_early.probe_draft_chain(tail2, 2, cfg), ThinkGuardTrigger::None);
+
+        ThinkLoopGuardDetector det_32;
+        for (int i = 0; i < 1536; ++i) det_32.push(85000 + i);
+        std::vector<int32_t> pat35(35);
+        for (int i = 0; i < 35; ++i) pat35[i] = 6500 + i;
+        for (int rep = 0; rep < 2; ++rep)
+            for (int32_t t : pat35) det_32.push(t);
+        for (int i = 0; i < 33; ++i) det_32.push(pat35[i]);
+        const int32_t tail35[2] = { pat35[33], pat35[34] };
+        /* 3rd copy of L=35 -> MUST NOT trigger */
+        CHECK_EQ(det_32.probe_draft_chain(tail35, 2, cfg), ThinkGuardTrigger::None);
+        det_32.push(pat35[33]);
+        det_32.push(pat35[34]);
+        for (int i = 0; i < 33; ++i) det_32.push(pat35[i]);
+        /* 4th copy of L=35 -> triggers VerbatimLoop (L >= 32 x 4) */
+        uint32_t sp35 = 0, rp35 = 0;
+        CHECK_EQ(det_32.probe_draft_chain(tail35, 2, cfg, &sp35, &rp35), ThinkGuardTrigger::VerbatimLoop);
+        CHECK_EQ(rp35, 4u);
+        CHECK(sp35 >= 35u);
     }
 }
 
@@ -811,21 +925,21 @@ TEST(think_loop_guard_cli_yaml_env_and_metrics) {
         CHECK_EQ(ce.given["--think-soft-ceiling"], std::string("environment (RADIANCE_THINK_SOFT_CEILING)"));
     }
 
-    /* 8d. Prometheus metrics exposition */
+    /* 8d. Prometheus metrics exposition (including ceiling_closes_total == 0 when soft_ceiling == 0) */
     {
         server::Metrics m("test-qwen4", 32768);
         server::LoopBreakerCounters lb{};
         lb.think_loop_breaker_on   = true;
         lb.think_safety_net_on     = true;
-        lb.think_soft_ceiling      = 10240;
+        lb.think_soft_ceiling      = 0;
         lb.think_loop_breaks       = 5;
         lb.think_safety_net_closes = 3;
-        lb.think_ceiling_closes    = 2;
+        lb.think_ceiling_closes    = 0;
         m.sample_loop_breaker(lb);
         const std::string out = m.render();
         CHECK(out.find("radiance:think_loop_breaks_total{model_name=\"test-qwen4\",engine=\"0\"} 5") != std::string::npos);
         CHECK(out.find("radiance:think_safety_net_closes_total{model_name=\"test-qwen4\",engine=\"0\"} 3") != std::string::npos);
-        CHECK(out.find("radiance:think_ceiling_closes_total{model_name=\"test-qwen4\",engine=\"0\"} 2") != std::string::npos);
+        CHECK(out.find("radiance:think_ceiling_closes_total{model_name=\"test-qwen4\",engine=\"0\"} 0") != std::string::npos);
     }
 }
 
@@ -916,6 +1030,131 @@ TEST(think_loop_guard_row64_boundary_and_dk_clamp_regressions) {
         uint32_t u4 = 0;
         CHECK_EQ(det.probe_draft_chain(big_anc, 96, lcfg, nullptr, nullptr, &u4), ThinkGuardTrigger::None);
         CHECK_EQ(u4, 509u);
+    }
+}
+
+/* 11. Live R9700 Gate 3a Bug 2 regressions: assistant `<think>\n...` prefill detection (both
+ *     text-level `continued_text` when chat tokenization encodes `<think>` inside `input_spans`
+ *     AND deep prompt-token scan for `continue_final_message: "reasoning_content"` / raw
+ *     completions), plus closed `<think>...</think>` multi-turn & prefill safety! */
+TEST(think_loop_guard_assistant_prefill_and_closed_multiturn_regressions) {
+    ThinkLoopGuardConfig cfg{};
+    const ReasoningSpan qspan_closed_flag = make_qwen_span(/*starts_open=*/false);
+
+    /* 11a. Text-level continued_text state helper edge cases (incl. CommonMark fence/backtick hardening) */
+    CHECK_EQ(think_guard_continued_text_state("<think>\nStep 1: checking state A -> B", "<think>", "</think>"),
+             ThinkContinuedState::Open);
+    CHECK_EQ(think_guard_continued_text_state("<think>\nWe match `<think>.*?</think>` cleanly. Still thinking",
+                                              "<think>", "</think>"),
+             ThinkContinuedState::Open);
+    CHECK_EQ(think_guard_continued_text_state("<think>\nStep 1\n</think>\nVisible answer start",
+                                              "<think>", "</think>"),
+             ThinkContinuedState::Closed);
+    CHECK_EQ(think_guard_continued_text_state("<think>\nRemember to wrap code in ``` blocks.\n</think>\nVisible",
+                                              "<think>", "</think>"),
+             ThinkContinuedState::Closed);
+    CHECK_EQ(think_guard_continued_text_state("Use ``<think>`` to open a reasoning block.", "<think>", "</think>"),
+             ThinkContinuedState::None);
+    CHECK_EQ(think_guard_continued_text_state("````md\n```xml\n<think>\n```\n````\nVisible", "<think>", "</think>"),
+             ThinkContinuedState::None);
+    CHECK_EQ(think_guard_continued_text_state("~~~\n<think>\n~~~\nVisible", "<think>", "</think>"),
+             ThinkContinuedState::None);
+    CHECK_EQ(think_guard_continued_text_state("```xml\n<think>\n```\nVisible prose", "<think>", "</think>"),
+             ThinkContinuedState::None);
+    CHECK_EQ(think_guard_continued_text_state("Plain visible assistant prefill", "<think>", "</think>"),
+             ThinkContinuedState::None);
+
+    /* 11a2. Review P1 regressions:
+     *       - Even when `span_in.starts_open == true`, a CLOSED `continued_text` or CLOSED prompt
+     *         tail (`<think>\n\n</think>\n\n`) MUST disable the guard (never inject spurious `</think>`).
+     *       - `think_guard_prompt_has_unclosed_open` does NOT blindly return true on `starts_open`
+     *         when the prompt itself closed thinking. */
+    {
+        const ReasoningSpan qspan_open_flag = make_qwen_span(/*starts_open=*/true);
+        const std::vector<int32_t> closed_tail = { 10, 248068, 198, 248069, 198 };
+        CHECK(!think_guard_prompt_has_unclosed_open(closed_tail, qspan_open_flag));
+
+        ThinkLoopGuardSeq seq_closed_cont;
+        seq_closed_cont.init_span(qspan_open_flag, { 1, 2, 3 }, true, false, true, true,
+                                  "<think>\nDone.\n</think>\nVisible answer: ", "<think>", "</think>");
+        CHECK_EQ(seq_closed_cont.phase(), ThinkGuardPhase::Disabled);
+
+        ThinkLoopGuardSeq seq_closed_prompt;
+        seq_closed_prompt.init_span(qspan_open_flag, closed_tail, true, false, true, false);
+        CHECK_EQ(seq_closed_prompt.phase(), ThinkGuardPhase::Disabled);
+    }
+
+    /* 11b. Live Gate 3a scenario: assistant prefill `messages=[user, assistant: "<think>\nStep 1..."]`
+     *      where `r->sp.reasoning.has_close_seq() == true && starts_open == false`, and prompt tokens
+     *      contain NO control token `248068` (because `<think>` was in `input_spans`).
+     *      Guard MUST enter `InThink` and trigger SafetyNet cleanly! */
+    {
+        const std::vector<int32_t> plain_bpe_prompt = { 10, 20, 27, 26865, 29, 198, 100, 101, 102 };
+        ThinkLoopGuardSeq seq;
+        seq.init_span(qspan_closed_flag, plain_bpe_prompt,
+                      /*probe_prompt_open=*/true, /*effort_off=*/false,
+                      /*loop_breaker_enabled=*/true, /*deep_prompt_scan=*/true,
+                      "<think>\nStep 1: re-checking state A -> state B -> still stuck.",
+                      "<think>", "</think>");
+        CHECK_EQ(seq.phase(), ThinkGuardPhase::InThink);
+        std::vector<ThinkGuardRowAction> acts;
+        ThinkGuardStepPlan sp{};
+        /* max_tokens=4096 -> reserve=614 -> triggers at output_size = 3482 */
+        CHECK(seq.plan_step(cfg, nullptr, 3482, 4096, 0, 1, nullptr, 0, nullptr, false, false, &acts, &sp));
+        REQUIRE_EQ(acts.size(), 1u);
+        CHECK_EQ(acts[0].tok, 248069);
+        CHECK_EQ(acts[0].reason, ThinkGuardTrigger::SafetyNet);
+    }
+
+    /* 11c. Closed assistant prefill `"<think>\nDone.\n</think>\nVisible"` -> MUST stay Disabled! */
+    {
+        const std::vector<int32_t> prompt = { 10, 20, 30, 40 };
+        ThinkLoopGuardSeq seq;
+        seq.init_span(qspan_closed_flag, prompt,
+                      /*probe_prompt_open=*/true, /*effort_off=*/false,
+                      /*loop_breaker_enabled=*/true, /*deep_prompt_scan=*/true,
+                      "<think>\nDone reasoning.\n</think>\nHere is the answer: ",
+                      "<think>", "</think>");
+        CHECK_EQ(seq.phase(), ThinkGuardPhase::Disabled);
+        std::vector<ThinkGuardRowAction> acts;
+        CHECK(!seq.plan_step(cfg, nullptr, 3900, 4096, 0, 1, nullptr, 0, nullptr, false, false, &acts, nullptr));
+    }
+
+    /* 11d. Deep prompt-token scan: `continue_final_message: "reasoning_content"` (or raw completion)
+     *      with control token `<think>` (248068) 200 tokens before prompt end and NO `</think>`. */
+    {
+        std::vector<int32_t> long_prefill_prompt = { 1, 2, 248068 };
+        for (int i = 0; i < 200; ++i) long_prefill_prompt.push_back(500 + i);
+        CHECK(think_guard_prompt_has_unclosed_open(long_prefill_prompt, qspan_closed_flag));
+
+        ThinkLoopGuardSeq seq;
+        seq.init_span(qspan_closed_flag, long_prefill_prompt,
+                      /*probe_prompt_open=*/true, /*effort_off=*/false,
+                      /*loop_breaker_enabled=*/true, /*deep_prompt_scan=*/true);
+        CHECK_EQ(seq.phase(), ThinkGuardPhase::InThink);
+    }
+
+    /* 11e. Multi-turn history with CLOSED `<think>...</think>` followed by visible answer + user2
+     *      -> MUST NOT falsely enter `InThink` under either shallow OR deep prompt scan! */
+    {
+        std::vector<int32_t> mt_closed = { 1, 2, 248068, 100, 101, 248069 };
+        for (int i = 0; i < 120; ++i) mt_closed.push_back(800 + i);
+        CHECK(!think_guard_prompt_has_unclosed_open(mt_closed, qspan_closed_flag));
+
+        ThinkLoopGuardSeq seq_shallow, seq_deep;
+        seq_shallow.init_span(qspan_closed_flag, mt_closed, true, false, true, false);
+        seq_deep.init_span(qspan_closed_flag, mt_closed, true, false, true, true);
+        CHECK_EQ(seq_shallow.phase(), ThinkGuardPhase::Idle);
+        CHECK_EQ(seq_deep.phase(), ThinkGuardPhase::Idle);
+    }
+
+    /* 11f. Short prompt ending directly with `<think>\n` (`starts_open == false, probe_prompt_open=true`)
+     *      enters `InThink` cleanly even without `deep_prompt_scan`! */
+    {
+        const std::vector<int32_t> prompt_open_tail = { 1, 2, 3, 248068, 198 };
+        ThinkLoopGuardSeq seq;
+        seq.init_span(qspan_closed_flag, prompt_open_tail, true, false, true, false);
+        CHECK_EQ(seq.phase(), ThinkGuardPhase::InThink);
     }
 }
 

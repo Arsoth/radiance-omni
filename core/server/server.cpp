@@ -916,6 +916,7 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.cast_last_role_is_user = r.cast_last_role_is_user;
             rq.mguard_prompt_flags = r.mguard_prompt_flags;
             if (!r.continued.empty()) rq.cast_continued_text = r.continued;
+            rq.is_assistant_prefill = r.is_assistant_prefill;
             rq.cvec_offset = cvec.offset;
             uint64_t combined_salt = cvec.salt;
             if (cvec2.hold) combined_salt = control_vector_combine_salt(combined_salt, cvec2.salt);

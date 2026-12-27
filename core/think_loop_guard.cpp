@@ -23,6 +23,106 @@ bool think_guard_effort_is_off(std::string_view effort) {
     return lo == "off" || lo == "none";
 }
 
+namespace {
+inline std::string_view trim_tag_ws(std::string_view s) {
+    while (!s.empty() && (s.front() == '\r' || s.front() == '\n' || s.front() == ' ' || s.front() == '\t'))
+        s.remove_prefix(1);
+    while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ' || s.back() == '\t'))
+        s.remove_suffix(1);
+    return s;
+}
+} /* namespace */
+
+ThinkContinuedState think_guard_continued_text_state(std::string_view continued_text,
+                                                     std::string_view open_tag,
+                                                     std::string_view close_tag) {
+    const std::string_view ot = trim_tag_ws(open_tag);
+    const std::string_view ct = trim_tag_ws(close_tag);
+    if (continued_text.empty() || ct.empty()) return ThinkContinuedState::None;
+
+    ThinkContinuedState st = ThinkContinuedState::None;
+    char   fence_char    = '\0'; /* '`' or '~' when inside a fenced code block */
+    size_t fence_len     = 0u;
+    size_t inline_bt_len = 0u;   /* >0 when inside an inline backtick code span */
+    bool   at_line_start = true;
+    const size_t n       = continued_text.size();
+
+    auto rest_of_line_ws = [&](size_t pos) -> bool {
+        while (pos < n && continued_text[pos] != '\n') {
+            const char c = continued_text[pos];
+            if (c != ' ' && c != '\t' && c != '\r') return false;
+            ++pos;
+        }
+        return true;
+    };
+
+    for (size_t i = 0; i < n;) {
+        const char ch = continued_text[i];
+        if (ch == '\n') {
+            inline_bt_len = 0u;
+            at_line_start = true;
+            ++i;
+            continue;
+        }
+        if (ch == '`' || ch == '~') {
+            size_t run = 1u;
+            while (i + run < n && continued_text[i + run] == ch) ++run;
+            if (inline_bt_len == 0u && at_line_start && run >= 3u) {
+                if (fence_char == '\0') {
+                    fence_char = ch;
+                    fence_len  = run;
+                } else if (fence_char == ch && run >= fence_len && rest_of_line_ws(i + run)) {
+                    fence_char = '\0';
+                    fence_len  = 0u;
+                }
+            } else if (ch == '`' && fence_char == '\0') {
+                if (inline_bt_len == 0u) {
+                    inline_bt_len = run;
+                } else if (inline_bt_len == run) {
+                    inline_bt_len = 0u;
+                }
+            }
+            at_line_start = false;
+            i += run;
+            continue;
+        }
+        if (fence_char == '\0' && inline_bt_len == 0u) {
+            if (!ot.empty() && i + ot.size() <= n &&
+                continued_text.substr(i, ot.size()) == ot) {
+                st = ThinkContinuedState::Open;
+                at_line_start = false;
+                i += ot.size();
+                continue;
+            }
+            if (i + ct.size() <= n &&
+                continued_text.substr(i, ct.size()) == ct) {
+                st = ThinkContinuedState::Closed;
+                at_line_start = false;
+                i += ct.size();
+                continue;
+            }
+        }
+        if (ch != ' ' && ch != '\t' && ch != '\r') at_line_start = false;
+        ++i;
+    }
+    return st;
+}
+
+bool think_guard_prompt_has_unclosed_open(const std::vector<int32_t>& prompt,
+                                          const ReasoningSpan& span,
+                                          size_t max_scan) {
+    if (!span.has_close_seq()) return false;
+    const int olen = span.effective_open_len();
+    if (olen <= 0 || prompt.size() < static_cast<size_t>(olen)) return false;
+    const size_t n = prompt.size();
+    const size_t scan_start = (max_scan > 0u && n > max_scan) ? (n - max_scan) : 0u;
+    const int64_t opos = reasoning_find_last_open(prompt, scan_start, span);
+    if (opos < 0) return false;
+    const int64_t cpos = reasoning_find_last_close(
+        prompt, static_cast<size_t>(opos) + static_cast<size_t>(olen), span);
+    return cpos < 0;
+}
+
 ReasoningSpan think_guard_resolve_span(const ReasoningSpan& req_span,
                                        const ReasoningSpan& default_span,
                                        int64_t n_vocab) {
@@ -256,62 +356,89 @@ bool ThinkLoopGuardDetector::check_verbatim(const ThinkLoopGuardConfig& cfg,
     if (out_span) *out_span = 0u;
     if (out_repeats) *out_repeats = 0u;
 
-    const uint32_t S = kIndexSpan;
-    const uint32_t R = std::clamp<uint32_t>(cfg.verbatim_min_repeats, 2u, 8u);
-    const uint32_t W = std::clamp<uint32_t>(cfg.verbatim_window, S * R, kRingCap);
-    if (win_count_ < S * R) return false;
+    if (total_think_ < cfg.verbatim_min_think_tok) return false;
 
-    const uint32_t avail   = std::min<uint32_t>(win_count_, W);
-    const uint32_t max_age = avail - S;
-    const uint16_t s       = static_cast<uint16_t>((ring_pos_ - 1u) & kRingMask);
-    const uint64_t h       = span_hash_[s];
-    const uint32_t s_start = (static_cast<uint32_t>(s) - (S - 1u)) & kRingMask;
+    const uint32_t S   = kIndexSpan;
+    const uint32_t L48 = kLongSpan;
+    const uint32_t R48 = std::clamp<uint32_t>(cfg.verbatim_min_repeats, 2u, 8u);
+    const uint32_t R32 = std::clamp<uint32_t>(cfg.verbatim_min_repeats_l32, 2u, 8u);
+    const uint32_t min_need = std::min<uint32_t>(S * R32, L48 * R48);
+    const uint32_t W   = std::clamp<uint32_t>(cfg.verbatim_window, min_need, kRingCap);
+    if (win_count_ < min_need) return false;
 
-    uint32_t match_ages[8];
-    match_ages[0] = 0u;
-    uint32_t matches        = 1u;
-    uint32_t last_match_age = 0u;
+    const uint32_t avail     = std::min<uint32_t>(win_count_, W);
+    const uint32_t max_age32 = (avail >= S)   ? (avail - S)   : 0u;
+    const uint32_t max_age48 = (avail >= L48) ? (avail - L48) : 0u;
+    const bool     can_32    = (avail >= S * R32);
+    const bool     can_48    = (avail >= L48 * R48);
+    const uint16_t s         = static_cast<uint16_t>((ring_pos_ - 1u) & kRingMask);
+    const uint64_t h         = span_hash_[s];
+    const uint32_t s_start32 = (static_cast<uint32_t>(s) - (S - 1u)) & kRingMask;
+    const uint32_t s_pfx16   = (static_cast<uint32_t>(s) - (L48 - 1u)) & kRingMask;
 
-    /* Bucket chains are strictly newest-first (increasing age); break as soon as age > max_age. */
+    uint32_t ages32[8];
+    ages32[0] = 0u;
+    uint32_t matches32        = 1u;
+    uint32_t last_match_age32 = 0u;
+
+    uint32_t ages48[8];
+    ages48[0] = 0u;
+    uint32_t matches48        = 1u;
+    uint32_t last_match_age48 = 0u;
+
+    auto finish_hit = [&](const uint32_t* ages, uint32_t count, uint32_t base_span) -> bool {
+        uint32_t max_l = kMaxMatchLen;
+        for (uint32_t m = 1u; m < count; ++m) {
+            const uint32_t gap = ages[m] - ages[m - 1u];
+            if (gap < max_l) max_l = gap;
+        }
+        const uint32_t oldest_avail = avail - ages[count - 1u];
+        if (oldest_avail < max_l) max_l = oldest_avail;
+
+        uint32_t matched_l = base_span;
+        while (matched_l < max_l) {
+            const int32_t ref_tok = ring_[(static_cast<uint32_t>(s) - matched_l) & kRingMask];
+            bool all_eq = true;
+            for (uint32_t m = 1u; m < count; ++m) {
+                const uint32_t um = (static_cast<uint32_t>(s) - ages[m]) & kRingMask;
+                if (ring_[(um - matched_l) & kRingMask] != ref_tok) {
+                    all_eq = false;
+                    break;
+                }
+            }
+            if (!all_eq) break;
+            ++matched_l;
+        }
+        if (out_span) *out_span = matched_l;
+        if (out_repeats) *out_repeats = count;
+        return true;
+    };
+
+    /* Bucket chains are strictly newest-first (increasing age); break as soon as age > max_age32. */
     uint16_t u = next_[s];
     for (uint32_t guard = 0u; u != kEmpty && guard < kRingCap; ++guard, u = next_[u]) {
         const uint32_t age = (static_cast<uint32_t>(s) - static_cast<uint32_t>(u)) & kRingMask;
-        if (age == 0u || age > max_age) break;
-        if (age - last_match_age < S) continue;
+        if (age == 0u || age > max_age32) break;
+        const bool want32 = can_32 && (age - last_match_age32 >= S);
+        const bool want48 = can_48 && (age <= max_age48) && (age - last_match_age48 >= L48);
+        if (!want32 && !want48) continue;
         if (span_hash_[u] != h) continue;
 
-        const uint32_t u_start = (static_cast<uint32_t>(u) - (S - 1u)) & kRingMask;
-        if (!ring_spans_equal(s_start, u_start, S)) continue;
+        const uint32_t u_start32 = (static_cast<uint32_t>(u) - (S - 1u)) & kRingMask;
+        if (!ring_spans_equal(s_start32, u_start32, S)) continue;
 
-        match_ages[matches++] = age;
-        last_match_age = age;
-        if (matches >= R) {
-            /* Extend backwards to compute longest non-overlapping verbatim suffix (e.g. L = 48+). */
-            uint32_t max_l = kMaxMatchLen;
-            for (uint32_t m = 1u; m < R; ++m) {
-                const uint32_t gap = match_ages[m] - match_ages[m - 1u];
-                if (gap < max_l) max_l = gap;
+        if (want48) {
+            const uint32_t u_pfx16 = (static_cast<uint32_t>(u) - (L48 - 1u)) & kRingMask;
+            if (ring_spans_equal(s_pfx16, u_pfx16, L48 - S)) {
+                ages48[matches48++] = age;
+                last_match_age48 = age;
+                if (matches48 >= R48) return finish_hit(ages48, matches48, L48);
             }
-            const uint32_t oldest_avail = avail - match_ages[R - 1u];
-            if (oldest_avail < max_l) max_l = oldest_avail;
-
-            uint32_t matched_l = S;
-            while (matched_l < max_l) {
-                const int32_t ref_tok = ring_[(static_cast<uint32_t>(s) - matched_l) & kRingMask];
-                bool all_eq = true;
-                for (uint32_t m = 1u; m < R; ++m) {
-                    const uint32_t um = (static_cast<uint32_t>(s) - match_ages[m]) & kRingMask;
-                    if (ring_[(um - matched_l) & kRingMask] != ref_tok) {
-                        all_eq = false;
-                        break;
-                    }
-                }
-                if (!all_eq) break;
-                ++matched_l;
-            }
-            if (out_span) *out_span = matched_l;
-            if (out_repeats) *out_repeats = matches;
-            return true;
+        }
+        if (want32) {
+            ages32[matches32++] = age;
+            last_match_age32 = age;
+            if (matches32 >= R32) return finish_hit(ages32, matches32, S);
         }
     }
     return false;
@@ -350,12 +477,15 @@ ThinkGuardTrigger ThinkLoopGuardDetector::probe_draft_chain(const int32_t* anc, 
     if (!cfg.loop_breaker_enabled || !anc || dk <= 0) return ThinkGuardTrigger::None;
     if (dk > kThinkGuardMaxPos - 1) dk = kThinkGuardMaxPos - 1;
 
-    const uint32_t udk         = static_cast<uint32_t>(dk);
-    const uint32_t virt_win    = win_count_ + udk;
-    const uint32_t virt_total  = total_think_ + udk;
-    const uint32_t S           = kIndexSpan;
-    const uint32_t R           = std::clamp<uint32_t>(cfg.verbatim_min_repeats, 2u, 8u);
-    const uint32_t W           = std::clamp<uint32_t>(cfg.verbatim_window, S * R, kRingCap);
+    const uint32_t udk        = static_cast<uint32_t>(dk);
+    const uint32_t virt_win   = win_count_ + udk;
+    const uint32_t virt_total = total_think_ + udk;
+    const uint32_t S          = kIndexSpan;
+    const uint32_t L48        = kLongSpan;
+    const uint32_t R48        = std::clamp<uint32_t>(cfg.verbatim_min_repeats, 2u, 8u);
+    const uint32_t R32        = std::clamp<uint32_t>(cfg.verbatim_min_repeats_l32, 2u, 8u);
+    const uint32_t min_need   = std::min<uint32_t>(S * R32, L48 * R48);
+    const uint32_t W          = std::clamp<uint32_t>(cfg.verbatim_window, min_need, kRingCap);
 
     /* Virtual token accessor: age = 0 is anc[dk - 1], age = dk - 1 is anc[0],
      * age = dk is ring_[(ring_pos_ - 1) & kRingMask], etc. */
@@ -366,9 +496,12 @@ ThinkGuardTrigger ThinkLoopGuardDetector::probe_draft_chain(const int32_t* anc, 
     };
 
     /* 1. Verbatim cycle probe over virtual stream `ring_ + anc[0..dk-1]`. */
-    if (virt_win >= S * R) {
-        const uint32_t avail   = std::min<uint32_t>(virt_win, W);
-        const uint32_t max_age = avail - S;
+    if (virt_total >= cfg.verbatim_min_think_tok && virt_win >= min_need) {
+        const uint32_t avail     = std::min<uint32_t>(virt_win, W);
+        const uint32_t max_age32 = (avail >= S)   ? (avail - S)   : 0u;
+        const uint32_t max_age48 = (avail >= L48) ? (avail - L48) : 0u;
+        const bool     can_32    = (avail >= S * R32);
+        const bool     can_48    = (avail >= L48 * R48);
 
         /* Compute 64-bit Rabin-Karp hash of the trailing S tokens (ages S-1 down to 0). */
         uint64_t h_cand = 0ull;
@@ -376,31 +509,71 @@ ThinkGuardTrigger ThinkLoopGuardDetector::probe_draft_chain(const int32_t* anc, 
             h_cand = h_cand * kHashBase + mix_tok(tok_at_age(i));
         }
 
-        auto virt_spans_eq = [&](uint32_t age_b) -> bool {
-            /* Fast path: when age_b >= udk, the older span lies strictly in ring_; compare against
-             * trailing span (which may straddle ring_ and anc). */
-            for (uint32_t k = 0u; k < S; ++k) {
+        auto virt_spans_eq_range = [&](uint32_t age_b, uint32_t k0, uint32_t k1) -> bool {
+            for (uint32_t k = k0; k < k1; ++k) {
                 if (tok_at_age(k) != tok_at_age(age_b + k)) return false;
             }
             return true;
         };
 
-        uint32_t match_ages[8];
-        match_ages[0] = 0u;
-        uint32_t matches        = 1u;
-        uint32_t last_match_age = 0u;
+        uint32_t ages32[8];
+        ages32[0] = 0u;
+        uint32_t matches32        = 1u;
+        uint32_t last_match_age32 = 0u;
+
+        uint32_t ages48[8];
+        ages48[0] = 0u;
+        uint32_t matches48        = 1u;
+        uint32_t last_match_age48 = 0u;
+
+        auto finish_probe_hit = [&](const uint32_t* ages, uint32_t count,
+                                    uint32_t base_span) -> ThinkGuardTrigger {
+            uint32_t max_l = kMaxMatchLen;
+            for (uint32_t m = 1u; m < count; ++m) {
+                const uint32_t gap = ages[m] - ages[m - 1u];
+                if (gap < max_l) max_l = gap;
+            }
+            const uint32_t oldest_avail = avail - ages[count - 1u];
+            if (oldest_avail < max_l) max_l = oldest_avail;
+
+            uint32_t matched_l = base_span;
+            while (matched_l < max_l) {
+                const int32_t ref_tok = tok_at_age(matched_l);
+                bool all_eq = true;
+                for (uint32_t m = 1u; m < count; ++m) {
+                    if (tok_at_age(ages[m] + matched_l) != ref_tok) {
+                        all_eq = false;
+                        break;
+                    }
+                }
+                if (!all_eq) break;
+                ++matched_l;
+            }
+            if (out_span) *out_span = matched_l;
+            if (out_repeats) *out_repeats = count;
+            return ThinkGuardTrigger::VerbatimLoop;
+        };
 
         /* Check earlier spans ending inside `anc` itself if `dk >= S + 1` (rare, e.g. big trees). */
-        for (uint32_t age = S; age < udk && age <= max_age && matches < R; ++age) {
-            if (age - last_match_age < S) continue;
-            if (virt_spans_eq(age)) {
-                match_ages[matches++] = age;
-                last_match_age = age;
+        for (uint32_t age = S; age < udk && age <= max_age32; ++age) {
+            const bool want32 = can_32 && (age - last_match_age32 >= S);
+            const bool want48 = can_48 && (age <= max_age48) && (age - last_match_age48 >= L48);
+            if (!want32 && !want48) continue;
+            if (!virt_spans_eq_range(age, 0u, S)) continue;
+            if (want48 && virt_spans_eq_range(age, S, L48)) {
+                ages48[matches48++] = age;
+                last_match_age48 = age;
+                if (matches48 >= R48) return finish_probe_hit(ages48, matches48, L48);
+            }
+            if (want32) {
+                ages32[matches32++] = age;
+                last_match_age32 = age;
+                if (matches32 >= R32) return finish_probe_hit(ages32, matches32, S);
             }
         }
 
         /* Probe committed Rabin-Karp bucket for matches ending inside `ring_`. */
-        if (matches < R && win_count_ >= S) {
+        if (win_count_ >= S) {
             const uint16_t b = static_cast<uint16_t>((h_cand ^ (h_cand >> 32)) & kBucketMask);
             const uint16_t s_newest = static_cast<uint16_t>((ring_pos_ - 1u) & kRingMask);
             const uint32_t ring_avail = std::min<uint32_t>(win_count_, kRingCap);
@@ -411,42 +584,24 @@ ThinkGuardTrigger ThinkLoopGuardDetector::probe_draft_chain(const int32_t* anc, 
                 const uint32_t r_age = (static_cast<uint32_t>(s_newest) - static_cast<uint32_t>(u)) & kRingMask;
                 if (r_age > ring_max_r_age) break;
                 const uint32_t age = udk + r_age;
-                if (age > max_age) break;
-                if (age - last_match_age < S) continue;
+                if (age > max_age32) break;
+                const bool want32 = can_32 && (age - last_match_age32 >= S);
+                const bool want48 = can_48 && (age <= max_age48) && (age - last_match_age48 >= L48);
+                if (!want32 && !want48) continue;
                 if (span_hash_[u] != h_cand) continue;
-                if (!virt_spans_eq(age)) continue;
+                if (!virt_spans_eq_range(age, 0u, S)) continue;
 
-                match_ages[matches++] = age;
-                last_match_age = age;
-                if (matches >= R) break;
-            }
-        }
-
-        if (matches >= R) {
-            uint32_t max_l = kMaxMatchLen;
-            for (uint32_t m = 1u; m < R; ++m) {
-                const uint32_t gap = match_ages[m] - match_ages[m - 1u];
-                if (gap < max_l) max_l = gap;
-            }
-            const uint32_t oldest_avail = avail - match_ages[R - 1u];
-            if (oldest_avail < max_l) max_l = oldest_avail;
-
-            uint32_t matched_l = S;
-            while (matched_l < max_l) {
-                const int32_t ref_tok = tok_at_age(matched_l);
-                bool all_eq = true;
-                for (uint32_t m = 1u; m < R; ++m) {
-                    if (tok_at_age(match_ages[m] + matched_l) != ref_tok) {
-                        all_eq = false;
-                        break;
-                    }
+                if (want48 && virt_spans_eq_range(age, S, L48)) {
+                    ages48[matches48++] = age;
+                    last_match_age48 = age;
+                    if (matches48 >= R48) return finish_probe_hit(ages48, matches48, L48);
                 }
-                if (!all_eq) break;
-                ++matched_l;
+                if (want32) {
+                    ages32[matches32++] = age;
+                    last_match_age32 = age;
+                    if (matches32 >= R32) return finish_probe_hit(ages32, matches32, S);
+                }
             }
-            if (out_span) *out_span = matched_l;
-            if (out_repeats) *out_repeats = matches;
-            return ThinkGuardTrigger::VerbatimLoop;
         }
     }
 
@@ -559,7 +714,11 @@ void ThinkLoopGuardSeq::init_span(const ReasoningSpan& span_in,
                                   const std::vector<int32_t>& prompt,
                                   bool probe_prompt_open,
                                   bool effort_off,
-                                  bool loop_breaker_enabled) {
+                                  bool loop_breaker_enabled,
+                                  bool deep_prompt_scan,
+                                  std::string_view continued_text,
+                                  std::string_view open_tag,
+                                  std::string_view close_tag) {
     reset();
     initialized_  = true;
     is_muse_      = false;
@@ -571,13 +730,40 @@ void ThinkLoopGuardSeq::init_span(const ReasoningSpan& span_in,
     }
 
     span_ = span_in;
-    if (!span_.starts_open) {
-        if (reasoning_prompt_closed_think(prompt, span_)) {
+
+    /* 1. Assistant prefill text (`continue_final_message`): evaluate BEFORE `starts_open` so a
+     *    closed prefill (`<think>...</think>\nVisible`) always disables the guard even if the
+     *    model's default span has `starts_open == true`, and an open prefill (`<think>\n...`)
+     *    always enters `InThink` even when chat tokenization encoded `<think>` inside
+     *    `input_spans` without special control tokens. */
+    ThinkContinuedState cs = ThinkContinuedState::None;
+    if (!continued_text.empty() && !close_tag.empty()) {
+        cs = think_guard_continued_text_state(continued_text, open_tag, close_tag);
+        if (cs == ThinkContinuedState::Closed) {
             phase_ = ThinkGuardPhase::Disabled;
             return;
         }
-        if (probe_prompt_open && reasoning_prompt_starts_open(prompt, span_)) {
+        if (cs == ThinkContinuedState::Open) {
             span_.starts_open = true;
+        }
+    }
+
+    /* 2. Prompt-token check when continued_text did not explicitly open thinking:
+     *    check closed tail even when `span_.starts_open` was inherited so `<think>\n\n</think>\n\n`
+     *    (`enable_thinking: false`) never falsely enters `InThink`. */
+    if (cs != ThinkContinuedState::Open) {
+        ReasoningSpan closed_probe = span_;
+        closed_probe.starts_open = false;
+        if (reasoning_prompt_closed_think(prompt, closed_probe)) {
+            phase_ = ThinkGuardPhase::Disabled;
+            return;
+        }
+        if (!span_.starts_open && probe_prompt_open) {
+            const bool prompt_open =
+                deep_prompt_scan
+                    ? think_guard_prompt_has_unclosed_open(prompt, span_)
+                    : reasoning_prompt_starts_open(prompt, span_);
+            if (prompt_open) span_.starts_open = true;
         }
     }
 

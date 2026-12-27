@@ -220,6 +220,27 @@ Engine::LoopBreakerStats Engine::loop_breaker_stats() const {
     s.think_loop_breaks          = think_loop_breaks_.load(std::memory_order_relaxed);
     s.think_safety_net_closes    = think_safety_net_closes_.load(std::memory_order_relaxed);
     s.think_ceiling_closes       = think_ceiling_closes_.load(std::memory_order_relaxed);
+    if (think_loop_guard_cfg_.any_enabled()) {
+        if (is_muse_chat_fmt_ || muse_think_channel_.valid()) {
+            if (muse_think_channel_.msg_tok >= 0)
+                s.think_guard_open_tokens.push_back(muse_think_channel_.msg_tok);
+            if (muse_think_channel_.eom_tok >= 0)
+                s.think_guard_close_tokens.push_back(muse_think_channel_.eom_tok);
+            s.think_guard_starts_open = false;
+        } else if (think_loop_guard_default_span_.has_close_seq()) {
+            const int olen = think_loop_guard_default_span_.effective_open_len();
+            for (int k = 0; k < olen; ++k) {
+                const int32_t t = think_loop_guard_default_span_.effective_open_tok(k);
+                if (t >= 0) s.think_guard_open_tokens.push_back(t);
+            }
+            const int clen = think_loop_guard_default_span_.effective_close_len();
+            for (int k = 0; k < clen; ++k) {
+                const int32_t t = think_loop_guard_default_span_.effective_close_tok(k);
+                if (t >= 0) s.think_guard_close_tokens.push_back(t);
+            }
+            s.think_guard_starts_open = think_loop_guard_default_span_.starts_open;
+        }
+    }
 #endif
     return s;
 }

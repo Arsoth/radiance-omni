@@ -66,12 +66,17 @@ struct LoopBreakerCounters {
     int64_t     think_loop_triggers    = 0;
     int64_t     think_loop_exits       = 0;
     /* OMNI-ONLY — DO NOT UPSTREAM: v3.3.0 Arm B2-Net Thinking-Only Loop Guard counters. */
-    bool        think_loop_breaker_on  = false;
-    bool        think_safety_net_on    = false;
-    int32_t     think_soft_ceiling     = 0;
-    int64_t     think_loop_breaks      = 0;
-    int64_t     think_safety_net_closes = 0;
-    int64_t     think_ceiling_closes   = 0;
+    bool                 think_loop_breaker_on   = false;
+    bool                 think_safety_net_on     = false;
+    int32_t              think_soft_ceiling      = 0;
+    int64_t              think_loop_breaks       = 0;
+    int64_t              think_safety_net_closes = 0;
+    int64_t              think_ceiling_closes    = 0;
+#ifdef RAD_OMNI_ONLY
+    std::vector<int32_t> think_guard_open_tokens;
+    std::vector<int32_t> think_guard_close_tokens;
+    bool                 think_guard_starts_open = false;
+#endif
 };
 
 /* ------------------------------------------------------------------ primitives */

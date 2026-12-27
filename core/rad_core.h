@@ -1319,6 +1319,9 @@ struct Request {
     /* Optional assistant-prefill text (`continue_final_message`) so Guard 2 initializes its
      * markdown code-fence / <tool_call> state to match any open fence in the prefilled prefix. */
     std::string          cast_continued_text;
+    /* True whenever assistant prefill (`continue_final_message` or trailing assistant message)
+     * was active (covers both `content` and `reasoning_content` prefills). */
+    bool                 is_assistant_prefill = false;
     /* Effective reasoning effort (e.g. "low", "medium", "high", "xhigh") for per-effort
      * Stage-2 zero-KV </think> exit resolution (empty => base think_exit). */
     std::string          reasoning_effort;

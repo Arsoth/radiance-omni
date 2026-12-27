@@ -349,12 +349,17 @@ public:
         int64_t     think_loop_triggers        = 0;
         int64_t     think_loop_exits           = 0;
         /* OMNI-ONLY — DO NOT UPSTREAM: v3.3.0 Arm B2-Net Thinking-Only Loop Guard telemetry. */
-        bool        think_loop_breaker_enabled = false;
-        bool        think_safety_net_enabled   = false;
-        int32_t     think_soft_ceiling         = 0;
-        int64_t     think_loop_breaks          = 0;
-        int64_t     think_safety_net_closes    = 0;
-        int64_t     think_ceiling_closes       = 0;
+        bool                 think_loop_breaker_enabled = false;
+        bool                 think_safety_net_enabled   = false;
+        int32_t              think_soft_ceiling         = 0;
+        int64_t              think_loop_breaks          = 0;
+        int64_t              think_safety_net_closes    = 0;
+        int64_t              think_ceiling_closes       = 0;
+#ifdef RAD_OMNI_ONLY
+        std::vector<int32_t> think_guard_open_tokens;
+        std::vector<int32_t> think_guard_close_tokens;
+        bool                 think_guard_starts_open    = false;
+#endif
     };
     LoopBreakerStats loop_breaker_stats() const;
 
@@ -1500,6 +1505,8 @@ private:
     };
     ThinkLoopGuardConfig                                 think_loop_guard_cfg_{};
     ReasoningSpan                                        think_loop_guard_default_span_{};
+    std::string                                          think_loop_guard_open_tag_;
+    std::string                                          think_loop_guard_close_tag_;
     std::unordered_map<uint64_t, ThinkLoopGuardSeq>      think_loop_guard_states_;
     std::vector<ThinkLoopGuardPending>                   think_loop_guard_pending_;
     std::vector<int32_t>                                 think_loop_guard_tail_buf_;

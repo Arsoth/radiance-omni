@@ -3951,11 +3951,26 @@ void Engine::stage_think_loop_guard_rows(const StepPlan& plan, const StepOut& so
                 guard.init_muse(muse_think_channel_, r->prompt, effort_off,
                                 think_loop_guard_cfg_.loop_breaker_enabled);
             } else {
-                const ReasoningSpan span = think_guard_resolve_span(
+                ReasoningSpan span = think_guard_resolve_span(
                     r->sp.reasoning, think_loop_guard_default_span_, meta_.n_vocab);
-                const bool probe_prompt_open = !r->sp.reasoning.has_close_seq();
+                /* Always allow prompt-open probing (not gated on `!has_close_seq()`) so both
+                 * normal chat templates and assistant `<think>\n...` prefills enter `InThink`
+                 * cleanly while closed `<think>...</think>` prompts stay `Disabled`.
+                 * For assistant prefills (`add_generation_prompt == false`), do not inherit a
+                 * fallback `default_span_.starts_open = true` when an explicit opener exists; let
+                 * `continued_text` + prompt scan decide authoritatively. */
+                const bool is_prefill = r->is_assistant_prefill || !r->cast_continued_text.empty();
+                if (is_prefill && !r->sp.reasoning.starts_open && span.effective_open_len() > 0) {
+                    span.starts_open = false;
+                }
+                const bool probe_prompt_open = true;
+                const bool deep_prompt_scan  = !r->sp.reasoning.has_close_seq() || is_prefill;
                 guard.init_span(span, r->prompt, probe_prompt_open, effort_off,
-                                think_loop_guard_cfg_.loop_breaker_enabled);
+                                think_loop_guard_cfg_.loop_breaker_enabled,
+                                deep_prompt_scan,
+                                r->cast_continued_text,
+                                think_loop_guard_open_tag_,
+                                think_loop_guard_close_tag_);
             }
         }
         guard.set_last_max_tokens((int64_t)r->max_tokens);
@@ -8266,6 +8281,12 @@ std::string Engine::engine_info() const {
         lb["think_loop_breaks"]          = think_loop_breaks_.load(std::memory_order_relaxed);
         lb["think_safety_net_closes"]    = think_safety_net_closes_.load(std::memory_order_relaxed);
         lb["think_ceiling_closes"]       = think_ceiling_closes_.load(std::memory_order_relaxed);
+        {
+            const LoopBreakerStats lbs = loop_breaker_stats();
+            lb["open_tokens"]  = lbs.think_guard_open_tokens;
+            lb["close_tokens"] = lbs.think_guard_close_tokens;
+            lb["starts_open"]  = lbs.think_guard_starts_open;
+        }
 #endif
         e["loop_breaker"] = std::move(lb);
     }
