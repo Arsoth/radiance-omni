@@ -243,6 +243,8 @@ set(R4D_UNITS
 if(RAD_OMNI_ONLY)
   # OMNI-ONLY: Gemma-4 global-layer lossless <bos> sink + PRO-KV (arXiv:2612.19709).
   list(APPEND R4D_UNITS "r4d_prokv|")
+  # OMNI-ONLY: one-shot post-prefill LPTune-style recurrent-state edit (GDN/GDP).
+  list(APPEND R4D_UNITS "r4d_state_edit|")
 endif()
 
 set(R4D_SRC "")
