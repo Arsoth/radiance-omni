@@ -322,8 +322,8 @@ class TestManifestAndSemver(unittest.TestCase):
     def test_manifest_has_all_six_models_and_nine_verified_omni_files(self) -> None:
         disk_manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
         self.assertEqual(disk_manifest["schema_version"], 1)
-        self.assertEqual(disk_manifest["latest_engine_semver"], "3.2.0")
-        self.assertEqual(disk_manifest["latest_engine_tag"], "v3.2.0")
+        self.assertEqual(disk_manifest["latest_engine_semver"], "3.3.0")
+        self.assertEqual(disk_manifest["latest_engine_tag"], "v3.3.0")
         self.assertEqual(disk_manifest["container_abi"], 1)
 
         ids = [m["id"] for m in disk_manifest["models"]]
@@ -902,7 +902,7 @@ class TestListAndDryRun(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("variant: 16gb", out)
         self.assertIn("qwen3.8-27b-exl3-3.50bpw-16gb-v2.omni", out)
-        self.assertIn("ghcr.io/rkcth/radiance-omni:cuda-v3.2.0", out)
+        self.assertIn("ghcr.io/rkcth/radiance-omni:cuda-v3.3.0", out)
         self.assertNotIn(":blackwell-latest", out)
         self.assertIn("--host 127.0.0.1", out)
         self.assertIn("--gpus all", out)
@@ -1413,7 +1413,7 @@ class TestInstallScript(unittest.TestCase):
 
             ver = subprocess.run([str(installed), "--version"], env=env_on_path, capture_output=True, text=True, check=False)
             self.assertEqual(ver.returncode, 0, msg=ver.stderr)
-            self.assertIn("radiance-omni 3.2.0", ver.stdout)
+            self.assertIn("radiance-omni 3.3.0", ver.stdout)
 
             un = subprocess.run(
                 ["sh", str(INSTALL_SH), "--bin-dir", str(bin_dir), "--uninstall"],
@@ -3051,26 +3051,26 @@ class TestNonBlockingAutoUpdateAndEngineGate(unittest.TestCase):
             mdir = Path(td)
             probe = TestDoctorProbes()._ubuntu_2x_r9700_probe(vram_gib=32, gpu_count=1)
             future_m = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
-            future_m["latest_engine_semver"] = "3.3.0"
-            future_m["latest_engine_tag"] = "v3.3.0"
-            future_m["images"]["amd"] = "ghcr.io/rkcth/radiance-omni:v3.3.0"
-            future_m["models"][0]["variants"]["32gb"]["min_engine_version"] = "3.3.0"
-            future_m["models"][0]["variants"]["32gb"]["min_engine_semver"] = "3.3.0"
+            future_m["latest_engine_semver"] = "3.4.0"
+            future_m["latest_engine_tag"] = "v3.4.0"
+            future_m["images"]["amd"] = "ghcr.io/rkcth/radiance-omni:v3.4.0"
+            future_m["models"][0]["variants"]["32gb"]["min_engine_version"] = "3.4.0"
+            future_m["models"][0]["variants"]["32gb"]["min_engine_semver"] = "3.4.0"
 
             with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": cache_td, "RADIANCE_OMNI_OFFLINE": "1"}, clear=False):
                 with mock.patch.object(cli, "load_local_manifest", return_value=future_m):
-                    # 4a. Default run & --dry-run (NO --engine-version!) must gate when v3.3.0 is NOT locally pulled
-                    probe._cmds[("docker", "image", "inspect", "ghcr.io/rkcth/radiance-omni:v3.3.0")] = cli.CmdResult(1, "", "No such image")
+                    # 4a. Default run & --dry-run (NO --engine-version!) must gate when v3.4.0 is NOT locally pulled
+                    probe._cmds[("docker", "image", "inspect", "ghcr.io/rkcth/radiance-omni:v3.4.0")] = cli.CmdResult(1, "", "No such image")
                     rc_g, _, err_g = _run_cli(["run", "muse", "--models-dir", str(mdir)], probe)
                     self.assertEqual(rc_g, 2)
-                    self.assertIn("requires engine >= v3.3.0 (installed: v3.2.0)", err_g)
+                    self.assertIn("requires engine >= v3.4.0 (installed: v3.3.0)", err_g)
 
                     rc_dr, out_dr, _ = _run_cli(["run", "muse", "--dry-run", "--models-dir", str(mdir)], probe)
                     self.assertEqual(rc_dr, 0)
                     self.assertIn("[ENGINE UPGRADE REQUIRED]", out_dr)
 
-                    # 4b. Once user pulls v3.3.0 locally (docker image inspect -> 0), gate unlocks!
-                    probe._cmds[("docker", "image", "inspect", "ghcr.io/rkcth/radiance-omni:v3.3.0")] = cli.CmdResult(0, "sha256:abc", "")
+                    # 4b. Once user pulls v3.4.0 locally (docker image inspect -> 0), gate unlocks!
+                    probe._cmds[("docker", "image", "inspect", "ghcr.io/rkcth/radiance-omni:v3.4.0")] = cli.CmdResult(0, "sha256:abc", "")
                     rc_ok, out_ok, _ = _run_cli(["run", "muse", "--dry-run", "--models-dir", str(mdir)], probe)
                     self.assertEqual(rc_ok, 0)
                     self.assertNotIn("[ENGINE UPGRADE REQUIRED]", out_ok)
@@ -3129,8 +3129,8 @@ class TestNonBlockingAutoUpdateAndEngineGate(unittest.TestCase):
 
                 # 5b. self-update --runtime docker ignores native install and enforces container_abi gate
                 abi_m = json.loads(json.dumps(cli.EMBEDDED_MANIFEST))
-                abi_m["latest_engine_semver"] = "3.3.0"
-                abi_m["latest_engine_tag"] = "v3.3.0"
+                abi_m["latest_engine_semver"] = "3.4.0"
+                abi_m["latest_engine_tag"] = "v3.4.0"
                 abi_m["container_abi"] = 2
                 with _ManifestHTTPServer(abi_m) as srv:
                     os.environ.pop("RADIANCE_OMNI_OFFLINE", None)

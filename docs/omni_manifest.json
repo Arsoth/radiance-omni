@@ -1,15 +1,15 @@
 {
   "schema_version": 1,
   "manifest_schema_version": 2,
-  "updated_at": "2026-12-26",
-  "latest_engine_semver": "3.2.0",
-  "latest_engine_tag": "v3.2.0",
+  "updated_at": "2026-12-27",
+  "latest_engine_semver": "3.3.0",
+  "latest_engine_tag": "v3.3.0",
   "container_abi": 1,
   "images": {
-    "amd": "ghcr.io/rkcth/radiance-omni:v3.2.0",
-    "nvidia": "ghcr.io/rkcth/radiance-omni:cuda-v3.2.0",
-    "nvidia_blackwell": "ghcr.io/rkcth/radiance-omni:blackwell-v3.2.0",
-    "cpu": "ghcr.io/rkcth/radiance-omni:v3.2.0"
+    "amd": "ghcr.io/rkcth/radiance-omni:v3.3.0",
+    "nvidia": "ghcr.io/rkcth/radiance-omni:cuda-v3.3.0",
+    "nvidia_blackwell": "ghcr.io/rkcth/radiance-omni:blackwell-v3.3.0",
+    "cpu": "ghcr.io/rkcth/radiance-omni:v3.3.0"
   },
   "profiles": {
     "balanced": {
@@ -351,7 +351,7 @@
         "mistral-5-nano"
       ],
       "name": "NemoChonk-Nano-95B-A7B",
-      "highlights": "77.79% QualityBench avg (96.67% AIME, 93.72% IFEval, 79.43% LCB6); v3.2.0 tlwu DFlash2 d=3 (-1.01 GiB, +29.2% KV cap, 231.9 tok/s c=1 / 674.7 tok/s c=8 TP=2; 48.8 tok/s 16 GB tiered), 4 profiles",
+      "highlights": "78.51% Macro-5 / 83.16% Micro-5 v3.3.0 Sealed-Vault (98.33% AIME, 82.86% LCB6, 92.05% IFEval, 0 vis_empty, 720.4 tok/s w/ EWMA DFlash2 + B2-Net; 48.8 tok/s 16 GB tiered), 4 profiles",
       "recommended_for": "Ultra-fast reasoning MoE on 2x 32 GB / 96 GB, or max intelligence on 16 GB + 64 GB RAM",
       "default_variant": "iq8r",
       "has_vision": true,
