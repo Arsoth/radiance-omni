@@ -584,12 +584,14 @@ TEST(state_edit_rejects_hostile_adapters) {
 /* 4. Private-slot / no-double-edit prefix-cache, speculative rollback, preemption & CAST route-gating. */
 TEST(state_edit_tracker_prefix_preempt_and_cast_route_gate) {
     const std::vector<std::string> route_names = {
-        "coding_math_reason", "prose_writing", "neutral_qa", "tool_agent"
+        "coding_math_reason", "prose_writing", "neutral_qa", "tool_agent", "reason", "agentic"
     };
 
-    /* (A) Route-gated mode (`--state-edit-route-gate on`): ONLY coding_math_reason fires! */
+    /* (A) Route-gated mode (`--state-edit-route-gate on`) with default routes:
+     * matches shipped `.omni` CAST names (`reason`, `agentic`) as well as `coding_math_reason`,
+     * leaving prose/neutral/tool_agent/abstained/unsteered bit-identical (`0.00 ms`). */
     StateEditSeqTracker tr;
-    tr.configure(/*route_gated=*/true, /*skip_nothink=*/true, "coding_math_reason");
+    tr.configure(/*route_gated=*/true, /*skip_nothink=*/true, Config{}.state_edit_routes);
 
     /* Seq 101: chunked prefill on coding_math_reason -> fires ONCE at final prefill chunk. */
     tr.on_prefill_chunk(101, /*ctx_len=*/0, /*restored_ckpt=*/false);
@@ -642,6 +644,24 @@ TEST(state_edit_tracker_prefix_preempt_and_cast_route_gate) {
     tr.on_cast_route(107, 0);
     CHECK(!tr.should_apply(107, true, true, /*is_running=*/false, false, route_names));
 
+    /* Seq 108 & 109: shipped `.omni` CAST route names (`reason` & `agentic`) match default routes! */
+    tr.on_prefill_chunk(108, 0, false);
+    tr.on_cast_route(108, 4);  /* reason */
+    CHECK(tr.should_apply(108, true, true, true, false, route_names));
+    tr.mark_applied(108);
+    CHECK(!tr.should_apply(108, false, true, true, false, route_names));
+
+    tr.on_prefill_chunk(109, 0, false);
+    tr.on_cast_route(109, 5);  /* agentic */
+    CHECK(tr.should_apply(109, true, true, true, false, route_names));
+    tr.mark_applied(109);
+    CHECK(!tr.should_apply(109, false, true, true, false, route_names));
+
+    /* Seq 110: unrelated route `tool_agent` -> SKIPPED! */
+    tr.on_prefill_chunk(110, 0, false);
+    tr.on_cast_route(110, 3);  /* tool_agent */
+    CHECK(!tr.should_apply(110, true, true, true, false, route_names));
+
     /* (B) LPTune As-Is mode (`--state-edit-route-gate off`): fires on every live sequence once. */
     StateEditSeqTracker tr_asis;
     tr_asis.configure(/*route_gated=*/false, /*skip_nothink=*/false, "");
@@ -666,7 +686,7 @@ TEST(state_edit_cli_flags_and_defaults) {
     CHECK(c.state_edit_path.empty());
     CHECK(std::fabs(c.state_edit_scale - 1.0f) < 1e-6f);
     CHECK(!c.state_edit_route_gate);
-    CHECK_EQ(c.state_edit_routes, std::string("coding_math_reason"));
+    CHECK_EQ(c.state_edit_routes, std::string("reason,agentic,coding_math_reason"));
     CHECK(!c.state_edit_skip_nothink);
 
     const char* argv_ok[] = {

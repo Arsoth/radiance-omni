@@ -2376,7 +2376,7 @@ struct Config {
     std::string state_edit_path;
     float       state_edit_scale        = 1.0f;
     bool        state_edit_route_gate   = false;
-    std::string state_edit_routes       = "coding_math_reason";
+    std::string state_edit_routes       = "reason,agentic,coding_math_reason";
     bool        state_edit_skip_nothink = false;
 
     /* OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream)):

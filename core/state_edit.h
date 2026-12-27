@@ -15,8 +15,8 @@
  *   4. Speculative verify & rollback steps NEVER re-trigger the edit; preemption resets the
  *      per-sequence latch so re-prefill cleanly applies once again.
  *   5. Under `--state-edit-route-gate on`, edits fire ONLY on sequences whose latched CAST prefill
- *      route matches `state_edit_routes` (default `coding_math_reason`), leaving all other routes
- *      and unsteered requests 100% bit-identical (`0.00 ms`).
+ *      route matches `state_edit_routes` (default `reason,agentic,coding_math_reason`), leaving all
+ *      other routes and unsteered requests 100% bit-identical (`0.00 ms`).
  */
 #pragma once
 

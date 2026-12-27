@@ -871,7 +871,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--state-edit", { "/tmp/lptune" } },
         { "--state-edit-scale", { "0.5" } },
         { "--state-edit-route-gate", { "on" } },
-        { "--state-edit-routes", { "coding_math_reason" } },
+        { "--state-edit-routes", { "reason,agentic,coding_math_reason" } },
         { "--state-edit-skip-nothink", { "on" } },
 #endif
         { "--lpm-sibling-window", { "16" } },

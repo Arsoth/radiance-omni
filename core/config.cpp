@@ -860,7 +860,7 @@ static const Flag g_flags[] = {
     { "--state-edit-route-gate","MODE","off (default: LPTune As-Is) | on (CAST route-gated) -- gate --state-edit\n"
     "                                    by latched CAST prefill route (OMNI-ONLY)" },
     { "--state-edit-routes",   "LIST", "comma-separated CAST route names for --state-edit-route-gate on\n"
-    "                                    (OMNI-ONLY; default coding_math_reason)" },
+    "                                    (OMNI-ONLY; default reason,agentic,coding_math_reason)" },
     { "--state-edit-skip-nothink","BOOL","off (default) | on -- skip --state-edit when reasoning_effort=off /\n"
     "                                    enable_thinking=false (OMNI-ONLY)" },
 #endif
