@@ -2917,6 +2917,246 @@ TEST(encoder_passes_interleave_with_running_decode_sequences) {
     CHECK(!f.sch.encodes_pending());
 }
 
+/* Fix 3 (v3.3.0): Encoder yield invariants while text agents are actively decoding:
+ *   1. Cache-hit passes (patches == 0) never trigger spurious decode-interleave stalls.
+ *   2. Fast GPU encoder passes (pass_s < ema_decode_s_) under auto interleave still yield >= 1
+ *      decode step instead of truncating interleave_steps_for() to 0.
+ *   3. Even with --prefill-interleave 0 (non-deterministic), consecutive GPU encoder passes yield
+ *      at least 1 decode step while sequences are actively decoding; --deterministic preserves 0. */
+TEST(v330_encoder_yield_floor_and_cache_hit_passthrough) {
+    /* 1 & 2: auto prefill_interleave with slow decode EMA (0.20s) and fast ViT pass (0.04s). */
+    {
+        Fixture f;
+        f.build();
+        f.cfg.prefill_interleave = -1;
+        f.cfg.prefill_interleave_share = 0.25;
+        CHECK_OK(f.start());
+        f.submit(4, /*max_tokens=*/16);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(10);
+        f.sch.note_step_cost(/*chunk=*/false, 0.20);
+
+        std::shared_ptr<mm::Item> ia, ib;
+        f.submit_unencoded(160, 8, &ia);
+        f.submit_unencoded(160, 8, &ib);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(11);
+
+        /* Pure cache hit (patches == 0) MUST NOT stall subsequent encodes. */
+        std::vector<std::shared_ptr<mm::Item>> items;
+        f.sch.take_encodes(&items);
+        REQUIRE_EQ(items.size(), 2u);
+        std::vector<std::shared_ptr<mm::Item>> rest = items;
+        f.sch.requeue_encodes(&rest);
+        f.sch.encodes_done(/*items=*/0, /*patches=*/0, 0.001);
+        CHECK(f.sch.encode_due());
+
+        /* Fast GPU pass (0.04s vs 0.20s decode EMA -> share*0.04/0.20 = 0.05 -> floor 1 step!). */
+        f.sch.take_encodes(&items);
+        REQUIRE_EQ(items.size(), 2u);
+        ia->encoded = true;
+        rest = { items[1] };
+        f.sch.requeue_encodes(&rest);
+        f.sch.encodes_done(/*items=*/1, /*patches=*/256, 0.04);
+        CHECK(!f.sch.encode_due());
+
+        /* One decode step drains the yield and allows ib to encode. */
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(12);
+        CHECK(f.sch.encode_due());
+    }
+
+    /* 3: prefill_interleave == 0 yields 1 decode step when non-deterministic, 0 when deterministic. */
+    for (bool det : { false, true }) {
+        Fixture f;
+        f.build();
+        f.cfg.prefill_interleave = 0;
+        f.cfg.deterministic = det;
+        CHECK_OK(f.start());
+        f.submit(4, /*max_tokens=*/16);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(20);
+
+        std::shared_ptr<mm::Item> ia, ib;
+        f.submit_unencoded(160, 8, &ia);
+        f.submit_unencoded(160, 8, &ib);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(21);
+
+        std::vector<std::shared_ptr<mm::Item>> items;
+        f.sch.take_encodes(&items);
+        REQUIRE_EQ(items.size(), 2u);
+        ia->encoded = true;
+        std::vector<std::shared_ptr<mm::Item>> rest{ items[1] };
+        f.sch.requeue_encodes(&rest);
+        f.sch.encodes_done(/*items=*/1, /*patches=*/256, 0.10);
+        if (det) {
+            CHECK(f.sch.encode_due());
+        } else {
+            CHECK(!f.sch.encode_due());
+            REQUIRE(f.sch.step() != nullptr);
+            f.commit_plain(22);
+            CHECK(f.sch.encode_due());
+        }
+    }
+
+    /* 4 (P0-2): prefill_interleave == 0 && mixed_step_target_ms == 0 preserves enc_yield_left_
+     * across steps with no decode rows while a decoding sequence is still live, decrements on
+     * an actual decode step (n_seq_decode > 0), and clears immediately if all decoders exit! */
+    {
+        Fixture f;
+        f.build(4096, 64, /*max_tok=*/64, 4096, /*windowed=*/false, /*linear=*/false);
+        f.cfg.prefill_interleave = 0;
+        f.cfg.mixed_step_target_ms = 0;
+        CHECK_OK(f.start());
+        const uint64_t dec_id = f.submit(2, /*max_tokens=*/16);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(30); /* dec_id is now decoding! */
+
+        std::shared_ptr<mm::Item> ia, ib;
+        f.submit_unencoded(160, 8, &ia);
+        f.submit_unencoded(160, 8, &ib);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(31);
+
+        std::vector<std::shared_ptr<mm::Item>> items;
+        f.sch.take_encodes(&items);
+        REQUIRE_EQ(items.size(), 2u);
+        ia->encoded = true;
+        std::vector<std::shared_ptr<mm::Item>> rest{ items[1] };
+        f.sch.requeue_encodes(&rest);
+        f.sch.encodes_done(/*items=*/1, /*patches=*/256, 0.10);
+        CHECK(!f.sch.encode_due());
+
+        /* Real decode step drains enc_yield_left_ via plan_.n_seq_decode > 0 even when
+         * prefill_interleave == 0 && mixed_step_target_ms == 0! */
+        const RadBatch* b_dec = f.sch.step();
+        REQUIRE(b_dec != nullptr);
+        CHECK(b_dec->n_seq_decode > 0);
+        f.commit_plain(32);
+        CHECK(f.sch.encode_due());
+
+        /* If all decoding sequences are cancelled while enc_yield_left_ is armed, the next step
+         * sees !has_decoding_locked() and releases the yield cleanly. */
+        f.sch.take_encodes(&items);
+        REQUIRE_EQ(items.size(), 1u);
+        rest = items;
+        f.sch.requeue_encodes(&rest);
+        f.sch.encodes_done(/*items=*/0, /*patches=*/128, 0.10);
+        CHECK(!f.sch.encode_due());
+        CHECK_OK(f.sch.cancel(dec_id));
+        const RadBatch* b_after = f.sch.step();
+        if (b_after) f.commit_plain(33);
+        CHECK(f.sch.encode_due());
+    }
+
+    /* 5 (P1-2 / Fix 2): BatchBuilder::device_bytes omits encoder pixel/coord/cu staging for peer
+     * ranks when enc_rank0_only_peer is true. */
+    {
+        Fixture f;
+        f.build();
+        f.prog.encoder.modalities = RAD_MM_IMAGE;
+        f.prog.encoder.max_patches = 4096;
+        f.prog.encoder.patch_dim = 768;
+        f.prog.encoder.merge = 4;
+        f.prog.encoder.n_embd = 2048;
+        const int64_t r0_bytes = BatchBuilder::device_bytes(f.prog, f.cfg, f.kv.geom, false);
+        const int64_t r1_bytes = BatchBuilder::device_bytes(f.prog, f.cfg, f.kv.geom, true);
+        CHECK(r0_bytes > r1_bytes);
+        CHECK(r1_bytes > 0);
+    }
+}
+
+/* Fix 4 / Ergo P1 #4 / Neon R2 P1-1: Bounded sliding-window admission guard prevents
+ * oversubscribing a scaled hybrid SWA+Global kv_sliding pool even with default
+ * prefill_room_gate == false, reserves active multi-chunk prefill headroom (step_blocks), and
+ * caps idle burst admission via took_ without ever blocking a lone long prompt on an idle engine. */
+TEST(v330_hybrid_swa_admission_guard_prevents_oversubscription) {
+    /* 1. Default prefill_room_gate == false with short concurrent prompts:
+     *    Group 1: RAD_KV_WINDOW (window=64, bs=16 -> win_blocks=5, win_cap=6 blocks/seq).
+     *    13 total blocks holds 2 concurrent windows (12 <= 13), 3rd needs 18 > 13 and waits! */
+    {
+        Fixture f;
+        f.build(/*blocks=*/256, /*states=*/16, /*max_tok=*/128, /*max_ctx=*/512,
+                /*windowed=*/true, /*linear=*/false);
+        f.cfg.prefill_interleave = 0;
+        f.cfg.prefill_room_gate  = false; /* default off! */
+        f.cfg.prefix_cache       = false;
+        REQUIRE_EQ(f.kv.geom.g.size(), 2u);
+        REQUIRE_EQ(f.kv.geom.g[1].kind, RAD_KV_WINDOW);
+        f.kv.total[1] = 13;
+        f.kv.refcnt[1].assign(13, 0);
+        f.kv.freelist[1].clear();
+        for (int64_t b = 12; b >= 0; --b) f.kv.freelist[1].push_back((int32_t)b);
+        CHECK_OK(f.start());
+
+        f.submit(64, /*max_tokens=*/4);
+        f.submit(64, /*max_tokens=*/4);
+        f.submit(64, /*max_tokens=*/4);
+        f.submit(64, /*max_tokens=*/4);
+        const RadBatch* b = f.sch.step();
+        REQUIRE(b != nullptr);
+        const SchedMetrics m = f.sch.metrics();
+        CHECK(m.running <= 2);
+        CHECK(m.queue_depth >= 2);
+        CHECK_EQ(m.preemptions, 0);
+        f.commit_plain(40);
+    }
+
+    /* 2. Multi-chunk long prompts (> window) with prefill_room_gate == false reserve step_blocks
+     *    chunk slack so concurrent long prefills do not trigger preemption storms! */
+    {
+        Fixture f;
+        f.build(/*blocks=*/256, /*states=*/16, /*max_tok=*/128, /*max_ctx=*/512,
+                /*windowed=*/true, /*linear=*/false);
+        f.cfg.prefill_interleave = 0;
+        f.cfg.prefill_room_gate  = false;
+        f.cfg.prefix_cache       = false;
+        /* win_cap=6/seq, step_blocks=128/16=8 -> 1 long seq needs 6+8=14, 2 long seqs need 20.
+         * With 16 blocks, 1st long prompt admits cleanly (idle), 2nd waits instead of preempting! */
+        f.kv.total[1] = 16;
+        f.kv.refcnt[1].assign(16, 0);
+        f.kv.freelist[1].clear();
+        for (int64_t b = 15; b >= 0; --b) f.kv.freelist[1].push_back((int32_t)b);
+        CHECK_OK(f.start());
+
+        f.submit(192, /*max_tokens=*/4);
+        f.submit(192, /*max_tokens=*/4);
+        const RadBatch* b = f.sch.step();
+        REQUIRE(b != nullptr);
+        const SchedMetrics m = f.sch.metrics();
+        CHECK_EQ(m.running, 1);
+        CHECK_EQ(m.queue_depth, 1);
+        CHECK_EQ(m.preemptions, 0);
+        f.commit_plain(41);
+    }
+
+    /* 3. Short prompts (16 tok) with large max_tokens (256 > window) reserve full steady-state
+     *    win_cap = 6 blocks/seq so concurrent admissions cannot over-admit and preempt mid-decode! */
+    {
+        Fixture f;
+        f.build(/*blocks=*/256, /*states=*/16, /*max_tok=*/128, /*max_ctx=*/512,
+                /*windowed=*/true, /*linear=*/false);
+        f.cfg.prefill_interleave = 0;
+        f.cfg.prefill_room_gate  = false;
+        f.cfg.prefix_cache       = false;
+        f.kv.total[1] = 13;
+        f.kv.refcnt[1].assign(13, 0);
+        f.kv.freelist[1].clear();
+        for (int64_t b = 12; b >= 0; --b) f.kv.freelist[1].push_back((int32_t)b);
+        CHECK_OK(f.start());
+
+        for (int i = 0; i < 5; ++i) f.submit(16, /*max_tokens=*/256);
+        const RadBatch* b = f.sch.step();
+        REQUIRE(b != nullptr);
+        const SchedMetrics m = f.sch.metrics();
+        CHECK(m.running <= 2);
+        CHECK(m.queue_depth >= 3);
+        CHECK_EQ(m.preemptions, 0);
+        f.commit_plain(42);
+    }
+}
+
 TEST(cancelled_multimodal_request_prunes_queued_and_requeued_encodes) {
     Fixture f;
     f.build();

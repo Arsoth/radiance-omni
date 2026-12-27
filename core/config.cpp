@@ -194,10 +194,12 @@ static const Flag g_flags[] = {
     "                                    pins it in host memory beside --host-pool-mib, read over the\n"
     "                                    link in place; by default a model whose output head reads the\n"
     "                                    table, or a host without the memory, keeps it on the card" },
-    { "--vision-tower-placement", "WHERE", "vram (default) | ram: where the encoder towers live (the\n"
-    "                                    vision tower; the audio encoder too). ram pins them in host\n"
-    "                                    memory beside --host-pool-mib, read over the link once an\n"
-    "                                    image, and gives their VRAM to the KV cache" },
+    { "--vision-tower-placement", "WHERE", "auto | vram (default) | ram: where the encoder towers live\n"
+    "                                    (the vision tower; the audio encoder too). auto places\n"
+    "                                    them in vram when live post-static headroom fits the safe\n"
+    "                                    KV floor + 1.5 GiB margin with zero expert eviction, and\n"
+    "                                    ram otherwise. ram pins them in host memory beside\n"
+    "                                    --host-pool-mib, read over the link once an image" },
     { "--ngram-placement",    "WHERE",  "auto (default) | vram | ram | disk: where an n-gram\n"
     "                                    embedding table lives (Qwen3.8-Flash-Next: 47.7 GiB).\n"
     "                                    vram puts all of it on every card; ram copies it into\n"
@@ -1370,9 +1372,10 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
         else if (S("--vision-tower-placement")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             TablePlacement p;
-            /* Two tiers, as for the embedding: an encoder writes device activations. */
-            if (!parse_table_placement(v, &p) || (p != TablePlacement::Ram && p != TablePlacement::Vram)) {
-                RAD_ERR("--vision-tower-placement takes vram or ram, not '%s'", v);
+            /* auto (VRAM-headroom-gated in Omni, vram in stock), vram, or ram. */
+            if (!parse_table_placement(v, &p) ||
+                (p != TablePlacement::Auto && p != TablePlacement::Ram && p != TablePlacement::Vram)) {
+                RAD_ERR("--vision-tower-placement takes auto, vram or ram, not '%s'", v);
                 return RAD_E_INVAL;
             }
             c->tower_placement = p;

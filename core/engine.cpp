@@ -1919,13 +1919,19 @@ void Engine::rank_loop(int index) {
         const RadBatch* b = step_batch_.load(std::memory_order_acquire);
         if (b) {
             const int what = issue_what_.load(std::memory_order_acquire);
+            if (what == kIssueModelRank0 && index != 0) {
+                /* Rank-0-only replicated encoder pass: peer TP ranks skip encoder execution. */
+                barrier_->arrive_and_wait();
+                continue;
+            }
+            const bool model_only = (what == kIssueModel || what == kIssueModelRank0);
             /* This rank's view of the step, pointing at this card's staging. Its upload was issued
              * on this rank's stream, so no cross-rank fence is needed. */
             const RadBatch* mine = gen_ ? gen_->batch_for(index) : sched_.batch_for(index);
             if (!mine) {
                 RAD_ERR("rank %d: the builder has no batch for this rank", index);
                 step_status_.store(RAD_E_STATE, std::memory_order_release);
-                if (b->draft_pass == 0 && b->n_out > 0 && what != kIssueModel &&
+                if (b->draft_pass == 0 && b->n_out > 0 && !model_only &&
                     mguard_.loaded() && !score_only_ && !embedding_)
                     abort_multilingual_guard_tp(RAD_E_STATE);
                 barrier_->arrive_and_wait();
@@ -1944,10 +1950,10 @@ void Engine::rank_loop(int index) {
             if (s < 0) {
                 RAD_ERR("rank %d step %d: %s", index, b->step, r.ctx.step_error());
                 step_status_.store(s, std::memory_order_release);
-                if (b->draft_pass == 0 && b->n_out > 0 && what != kIssueModel &&
+                if (b->draft_pass == 0 && b->n_out > 0 && !model_only &&
                     mguard_.loaded() && !score_only_ && !embedding_)
                     abort_multilingual_guard_tp(s);
-            } else if (b->n_out > 0 && what != kIssueModel) {
+            } else if (b->n_out > 0 && !model_only) {
                 /* Wait for the scheduler's sampler staging, which runs while the device executes
                  * the forward pass enqueued above, so the wait is hidden behind device work. */
                 int bst = RAD_OK;
@@ -1981,7 +1987,7 @@ void Engine::rank_loop(int index) {
                 }
             }
             /* Behind the pass, once a step: see tiering_dispatch. */
-            if (s >= 0 && b->draft_pass == 0 && what != kIssueModel) tiering_dispatch(r, b->step);
+            if (s >= 0 && b->draft_pass == 0 && !model_only) tiering_dispatch(r, b->step);
 
         }
         barrier_->arrive_and_wait();                    /* joined; the scheduler may read */
@@ -1989,10 +1995,14 @@ void Engine::rank_loop(int index) {
 }
 
 /* ------------------------------------------------------------------ the scheduler thread */
-int Engine::prepare_release(const RadBatch* b) {
+int Engine::prepare_release(const RadBatch* b, bool rank0_only) {
     /* The arena level, recalling lent arena memory if this step needs it. Every rank thread is
      * parked, so the level can change and a recall can drain both streams. */
-    if (const int as = arena_step(b); as < 0) return as;
+    if (const int as = arena_step(b, rank0_only); as < 0) return as;
+    /* A rank-0-only encoder pass touches no KV cache and no peer cards (and only holds rank 0's
+     * TpStepLock), so follower KV sync and kvstream range binding are skipped until the next
+     * token step. */
+    if (rank0_only && b && b->enc != 0) return RAD_OK;
     /* Grow the followers' pools to match rank 0's before the step's block table is used:
      * admission grew rank 0's cache and the new ids are already in the table. Done here, not on
      * the 100 ms arbiter tick, because the step is about to run; safe because every rank thread is
@@ -6012,7 +6022,7 @@ void Engine::loan_tick(bool idle) {
  * in those slots revert to their host copies (an address change, not a copy) and both streams
  * that can read a slot are drained. A prefill pays this on its first chunk only, since the loan
  * does not regrow until steps have been small for a while (arena_tick). */
-int Engine::arena_step(const RadBatch* b) {
+int Engine::arena_step(const RadBatch* b, bool rank0_only) {
     if (arena_rows_.size() <= 1 || !b) return RAD_OK;
     /* An encoder pass needs the full plan: its activations are sized by the pass, and a plugin
      * declares them small under shape_probe. */
@@ -6027,7 +6037,9 @@ int Engine::arena_step(const RadBatch* b) {
      * step's end. Never for a step issued ahead (a decode step whose plan the scheduler does not
      * hold). */
     const bool more = b->phase != RAD_PHASE_DECODE && sched_.prefill_continues();
-    for (auto& r : ranks_) {
+    const size_t n_ranks = rank0_only ? std::min<size_t>(1, ranks_.size()) : ranks_.size();
+    for (size_t ri = 0; ri < n_ranks; ++ri) {
+        auto& r = ranks_[ri];
         const int64_t allow = r->arena_lent[(size_t)level];
         if (r->mover.loan(Mover::kLendArena) > allow ||
             r->mover.loan_held(Mover::kLendArena) > allow) {
@@ -7471,6 +7483,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     } else {
         Config sched_cfg = cfg_;
         sched_cfg.max_seqs = cfg_.effective_slot_seqs();
+        sched_.set_enc_rank0_only(enc_rank0_only_);
         RAD_TRY(sched_.init(ranks_[0]->program, sched_cfg, kv_iface_.get(), pc_iface_.get(), rio, &geo_));
         const size_t enc_cache_bytes = cfg_.mm_encoder_cache_mib > 0
                                            ? (size_t)cfg_.mm_encoder_cache_mib << 20

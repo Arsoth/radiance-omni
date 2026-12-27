@@ -374,6 +374,7 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
                  (long long)cfg.mixed_step_target_ms);
     }
     interleave_left_ = 0;
+    enc_yield_left_ = 0;
     ema_chunk_s_ = 0.0;
     ema_decode_s_ = 0.0;
     held_prefill_ = 0;
@@ -3552,9 +3553,11 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
     if (budget < std::max<int64_t>(geo_.quantum, 1) && budget < s.seq_len() - r.n_computed)
         return RAD_E_FULL;
 
-    if (cfg_.prefill_room_gate && r.state != ReqState::Preempted &&
+    if (r.state != ReqState::Preempted &&
         (int64_t)r.n_computed < (int64_t)r.prompt.size() &&
-        !(running_.empty() && took_.empty()) && !fresh_prefill_could_fit(s)) {
+        !(running_.empty() && took_.empty()) &&
+        ((cfg_.prefill_room_gate && !fresh_prefill_could_fit(s)) ||
+         !window_room(s, /*count_cache=*/true))) {
         room_wait_ = true;
         return kAdmitWait;
     }
@@ -3844,6 +3847,24 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         return kAdmitWait;
     }
 
+    /* Bounded sliding-window concurrency guard (runs even when --prefill-room-gate is off):
+     * hybrid SWA+Global pools scaled below max_seqs * window_pool_cap must not oversubscribe
+     * kv_sliding during concurrent fresh admissions. */
+    if (!cfg_.prefill_room_gate && r.state != ReqState::Preempted &&
+        (int64_t)r.n_computed < (int64_t)r.prompt.size() &&
+        !(running_.empty() && took_.empty())) {
+        int rounds = 0;
+        while (!window_room(s, /*count_cache=*/false) && rounds < kEvictRounds &&
+               cfg_.prefix_cache && pc_ && pc_->evict(kEvictBlocks) > 0)
+            ++rounds;
+        if (!window_room(s, /*count_cache=*/false)) {
+            if (r.n_computed > 0 || s.ckpt_src >= 0 || s.attn_cached > 0) undo_hit(s);
+            if (cfg_.prefix_cache && pc_) pc_->hold(r);
+            room_wait_ = true;
+            return kAdmitWait;
+        }
+    }
+
     /* A fresh prefill is admitted only when its WHOLE prompt plus one decode position fits
      * beside the whole prompt of every runner and their next-token headroom. The generic
      * admission below only reserves this chunk; without this gate a long prompt can reach 100%
@@ -4058,13 +4079,13 @@ bool Scheduler::preempted_can_prefill(const SchedReq& s) const {
      * of prefix the recompute adopts without new blocks. The recompute's blocks cover its whole
      * prompt and its first decode position. */
     auto enough = [&](int64_t hit) {
+        if (!window_room(s, /*count_cache=*/false)) return false;
         for (size_t g = 0; g < kvgeom_.g.size(); ++g) {
             const KVGeom::G& gg = kvgeom_.g[g];
             /* FULL groups grow with the prompt. WINDOW and RING groups recycle past their window,
              * so counting ceil(prompt / block) against them keeps every long sparse-attention
-             * prompt (DeepSeek-V4.1's QSA) out for good. A group the manager gives no blocks (the
-             * sentinel at index 0) asks nothing: counting it would want the whole prompt from a
-             * pool of none and keep a preempted request out for good. */
+             * prompt (DeepSeek-V4.1's QSA) out for good. Fixed WINDOW concurrency is enforced
+             * above via window_room(). */
             if (gg.kind != RAD_KV_FULL || !gg.paged || kv_->total_blocks((int32_t)g) <= 0) continue;
             int64_t need = (target + 1 + gg.block_size - 1) / gg.block_size -
                            (int64_t)kv_->block_table(r.id, (int32_t)g).size() - hit / gg.block_size;
@@ -4184,7 +4205,78 @@ bool Scheduler::preempted_can_prefill(const SchedReq& s) const {
  * preempt_back() then hands back the whole prefill's KV, so the request starts again at zero.
  * WINDOW/RING groups recycle; counting the whole prompt against them livelocks a long chat in
  * Waiting. */
+bool Scheduler::window_room(const SchedReq& s, bool count_cache) const {
+    if (running_.empty() && took_.empty()) return true;
+    const Request& r = *s.req;
+    const int64_t target = s.seq_len() + 1;
+
+    for (size_t g = 0; g < kvgeom_.g.size(); ++g) {
+        const KVGeom::G& gg = kvgeom_.g[g];
+        if (!gg.paged || gg.kind != RAD_KV_WINDOW || gg.window <= 0) continue;
+        const int64_t total = kv_->total_blocks((int32_t)g);
+        if (total <= 0 || kv_->runtime_window_tokens((int32_t)g) != 0) continue;
+        /* Match KVGroupPlan::window_blocks = ceil_div(window, block_size) + 1 and
+         * KVManager::window_pool_cap = max_seqs * (window_blocks + 1) + step_blocks. */
+        const int64_t win_blocks = (gg.window + gg.block_size - 1) / gg.block_size + 1;
+        const int64_t win_cap = win_blocks + 1;
+        const int64_t step_blocks =
+            cfg_.max_tok > 0 ? (cfg_.max_tok + gg.block_size - 1) / gg.block_size : 0;
+        /* Only gate scaled hybrid SWA pools (matching KVManager::window_blocks_for_tokens:
+         * max_seqs > 8, pool >= one full window, and carved below max_seqs * win_cap + step_blocks). */
+        if (total < win_cap || cfg_.max_seqs <= 8 ||
+            total >= cfg_.max_seqs * win_cap + step_blocks)
+            continue;
+
+        int64_t long_pf_rem_tok = 0;
+        auto add_seq = [&](const Request& rq, int64_t goal) -> int64_t {
+            /* Reserve each active/admitted sequence's full steady-state SWA window (bounded by
+             * prompt + max_tokens when max_tokens > 0, or full win_cap when unbounded) so a burst
+             * of short prompts cannot over-admit and trigger preemptions as they decode toward
+             * `window`. */
+            const int64_t cap_bound = win_cap * gg.block_size;
+            int64_t steady_tok = std::min<int64_t>(goal, cap_bound);
+            if (rq.max_tokens > 0) {
+                const int64_t p_sz = (int64_t)rq.prompt.size();
+                if (p_sz >= cap_bound || rq.max_tokens >= cap_bound - p_sz)
+                    steady_tok = cap_bound;
+                else
+                    steady_tok = std::max<int64_t>(steady_tok, p_sz + rq.max_tokens);
+            } else {
+                steady_tok = cap_bound;
+            }
+            const int64_t want = std::min<int64_t>(
+                (steady_tok + gg.block_size - 1) / gg.block_size, win_cap);
+            const int64_t held = (int64_t)kv_->block_table(rq.id, (int32_t)g).size();
+            const int64_t rem_pf = std::max<int64_t>(0, (int64_t)rq.prompt.size() - rq.n_computed);
+            if (rem_pf > 0 && (int64_t)rq.prompt.size() > gg.window) long_pf_rem_tok += rem_pf;
+            return std::max<int64_t>(0, want - held);
+        };
+        int64_t need = add_seq(r, target);
+        auto beside = [&](int32_t slot) {
+            const SchedReq& rs = *reqs_[(size_t)slot];
+            if (!rs.req || &rs == &s) return;
+            int64_t goal = rs.req->n_computed + 1;
+            if (rs.req->n_computed < (int64_t)rs.req->prompt.size())
+                goal = std::max(goal, (int64_t)rs.req->prompt.size());
+            need += add_seq(*rs.req, goal);
+        };
+        for (int32_t slot : running_) beside(slot);
+        for (size_t i : took_) beside(waiting_[i]);
+        /* Multi-chunk prefills longer than `window` transiently allocate up to one step's chunk
+         * before commit() calls recycle_window(); reserve that active chunk headroom. */
+        if (long_pf_rem_tok > 0 && cfg_.max_tok > 0) {
+            const int64_t chunk_tok = std::min<int64_t>(long_pf_rem_tok, cfg_.max_tok);
+            need += (chunk_tok + gg.block_size - 1) / gg.block_size;
+        }
+        int64_t room = kv_->available_blocks((int32_t)g);
+        if (count_cache) room += kv_->cache_only_blocks((int32_t)g);
+        if (need > room) return false;
+    }
+    return true;
+}
+
 bool Scheduler::prefill_room(const SchedReq& s, bool count_cache) const {
+    if (!window_room(s, count_cache)) return false;
     const Request& r = *s.req;
     const int64_t target = s.seq_len() + 1;             /* prompt + one decode token */
 
@@ -5233,7 +5325,7 @@ const RadBatch* Scheduler::step(int* status) {
         if (e.n_tokens < capped_full) ++m_.prefill_chunks_capped;
     }
 
-    if (plan_.e.empty()) { interleave_left_ = 0; held_prefill_ = 0; return nullptr; }
+    if (plan_.e.empty()) { interleave_left_ = 0; enc_yield_left_ = 0; held_prefill_ = 0; return nullptr; }
 
     /* Decode rows first, so each half is contiguous. The running loop walks `running_` in
      * priority order, interleaving the two kinds; sorted, a block can issue the recurrent path
@@ -5386,6 +5478,10 @@ const RadBatch* Scheduler::step(int* status) {
         if (any_pf) interleave_left_ = any_decoding && (continues || !enc_want_.empty()) ? interleave_steps() : 0;
         else if (interleave_left_ > 0) --interleave_left_;
         if (held_prefill_ > 0) ++m_.steps_held;
+    }
+    if (enc_yield_left_ > 0) {
+        if (plan_.n_seq_decode > 0) --enc_yield_left_;
+        else if (!has_decoding_locked()) enc_yield_left_ = 0;
     }
     for (const StepEntry& e : plan_.e)
         if (!e.is_prefill && e.n_spec == 0) ++m_.decode_rows_unspeculated;
@@ -5555,7 +5651,10 @@ bool Scheduler::encodes_pending() const {
 bool Scheduler::encode_due() const {
     std::lock_guard<std::mutex> lk(mu_);
     if (enc_want_.empty()) return false;
-    if (cfg_.prefill_interleave != 0 && interleave_left_ > 0 && has_decoding_locked()) return false;
+    if (has_decoding_locked()) {
+        if (enc_yield_left_ > 0) return false;
+        if (cfg_.prefill_interleave != 0 && interleave_left_ > 0) return false;
+    }
     return true;
 }
 
@@ -5638,9 +5737,17 @@ void Scheduler::encodes_done(int64_t items, int64_t patches, double wall_s) {
         m_.encode_ns += elapsed_ns;
         enc_started_ns_ = 0;
         enc_active_ = 0;
-        if (cfg_.prefill_interleave != 0 && has_decoding_locked()) {
-            const double pass_s = wall_s >= 0.0 ? wall_s : (double)elapsed_ns * 1e-9;
-            interleave_left_ = std::max(interleave_left_, interleave_steps_for(pass_s));
+        if (patches > 0 && has_decoding_locked()) {
+            /* Yield at least one decode step between consecutive GPU encoder passes while text
+             * agents are actively decoding (skipped for pure cache hits where patches == 0, and
+             * in --deterministic mode when prefill_interleave == 0 to preserve exact step order). */
+            if (cfg_.prefill_interleave != 0) {
+                const double pass_s = wall_s >= 0.0 ? wall_s : (double)elapsed_ns * 1e-9;
+                const int64_t want = std::max<int64_t>(1, interleave_steps_for(pass_s));
+                interleave_left_ = std::max(interleave_left_, want);
+            } else if (!cfg_.deterministic) {
+                enc_yield_left_ = std::max<int64_t>(enc_yield_left_, 1);
+            }
         }
     }
     publish_held();
@@ -5937,6 +6044,7 @@ void Scheduler::promote_next() {
         --interleave_left_;
         if (held_prefill_ > 0) ++m_.steps_held;
     }
+    if (enc_yield_left_ > 0) --enc_yield_left_;
     ++m_.steps_ahead;
     for (const StepEntry& e : plan_.e)
         if (e.n_spec == 0) ++m_.decode_rows_unspeculated;

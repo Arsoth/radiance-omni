@@ -52,7 +52,12 @@ constexpr int64_t kLiveLayerOffloadReserveMiB = 1536;      /* 1.5 GiB live reser
 constexpr int64_t kMaxTok16GbCap            = 512;         /* shrinks activation arena ~7.5x (~4.35 GiB -> ~536 MiB) on 16 GB cards */
 constexpr int64_t kMaxTok16GbTightStaticCap = 256;         /* tight-static 16 GB (>= 10 GiB static): halves logits+GDN arena (~0.85 -> ~0.42 GiB) */
 constexpr int64_t kBaseMmMaxPatches         = 16384;       /* stock default --mm-max-patches when a vision tower is present */
-constexpr int64_t kMmMaxPatches16GbTightCap = 2048;        /* tight-static 16 GB (>= 10 GiB static): cuts ViT activation+staging (~1.40 -> ~0.18 GiB) */
+constexpr int64_t kMmMaxPatches16GbTightCap = 2048;        /* tight-static (< 4.5 GiB headroom): cuts ViT activation+staging (~1.40 -> ~0.18 GiB) */
+constexpr int64_t kMmMaxPatchesMultiAgentCap = 4096;       /* multi-agent (max_num_seqs >= 4, roomy cards): caps 4K-token image stalls while keeping 100% IDE OCR */
+constexpr int64_t kMmMaxPatchesMultiAgentMinSeqs = 4;      /* concurrency threshold for multi-agent mm-max-patches guardrail */
+constexpr int64_t kVisionKvFloorMinTokens   = 32768;       /* minimum safe KV token floor preserved before placing vision tower in VRAM */
+constexpr int64_t kVisionKvFloorPerSeqTokens = 8192;       /* per-sequence safe KV token floor preserved before placing vision tower in VRAM */
+constexpr int64_t kVisionVramSafetyMarginBytes = 3ll << 29; /* 1.5 GiB extra headroom above KV floor + runtime overhead required for VRAM vision placement */
 
 constexpr int64_t kBaseMaxNumSeqs           = 256;         /* stock base --max-num-seqs */
 constexpr int64_t kMaxSeqs16Gb              = 2;           /* <= 18 GiB/card */
@@ -147,6 +152,7 @@ struct AutoPolicyContext {
     int64_t      static_weight_bytes_per_card = -1; /* estimated resident non-expert GPU weight bytes per card (< 0 => unknown; excludes vision tower when tower_placement == Ram) */
     int64_t      expert_weight_bytes_per_card = 0;  /* estimated routed MoE expert bytes per card (0 => dense) */
     int64_t      vision_tower_bytes_per_card  = 0;  /* active unsharded encoder tower bytes per card whenever media is enabled (0 => no tower / media off) */
+    int64_t      vision_tower_sharded_bytes_per_card = 0; /* subset of vision_tower_bytes_per_card that is TP-sharded (each rank pins its own shard; 0 on all currently shipped RAD_SHARD_NONE arch encoders, with resolve_table_placement() / broker pin_for() enforcing post-declare WeightFootprint::tower_sharded) */
     int          vision_tower_present         = -1; /* -1 => infer from vision_tower_bytes_per_card > 0; 0 => no active vision encoder (text-only/audio-only/no decoder); 1 => active vision encoder */
     bool         static_weights_include_vision = true; /* true when static_weight_bytes_per_card includes vision_tower_bytes_per_card */
     int64_t      embed_bytes_per_card         = 0;  /* estimated RAM-placed token embedding bytes per card (0 => VRAM / tied / none) */

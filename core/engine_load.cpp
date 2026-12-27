@@ -1783,9 +1783,15 @@ int Engine::load_weights() {
         };
 
         std::vector<uint8_t> shared_tower_w(r->program.weights.size(), 0);
+        std::vector<uint8_t> omitted_tower_w(r->program.weights.size(), 0);
         if (r->index > 0) {
             for (size_t ui = 0; ui < r->plan.units.size(); ++ui) {
                 const MoveUnit& mu = r->plan.units[ui];
+                if (mu.omitted_tower) {
+                    for (rad_weight wi : mu.weights)
+                        if (wi > 0 && (size_t)wi < omitted_tower_w.size()) omitted_tower_w[(size_t)wi] = 1;
+                    continue;
+                }
                 if (!mu.shared_tower || !r->mover.unit_is_shared((int32_t)ui)) continue;
                 for (rad_weight wi : mu.weights)
                     if (wi > 0 && (size_t)wi < shared_tower_w.size()) shared_tower_w[(size_t)wi] = 1;
@@ -1838,6 +1844,13 @@ int Engine::load_weights() {
             w.tier        = r->plan.weight[i].tier;
             w.site        = r->plan.weight[i].site;
             w.slab_slot   = r->plan.weight[i].slab_slot;
+            /* Rank-0-only encoder execution: peer TP ranks never run the encoder pass and omit
+             * replicated encoder-tower weights from VRAM (0 B allocated, 0 B loaded). */
+            if (omitted_tower_w[i]) {
+                w.ptr = nullptr;
+                w.host_ptr = nullptr;
+                continue;
+            }
             for (int k = 0; k < RAD_ENC_MAX_PLANES; ++k) w.file_plane_offset[k] = 0;
             if (e) {
                 for (int k = 0; k < w.n_sel && k < RAD_ENC_MAX_PLANES; ++k)

@@ -20,6 +20,7 @@
 #include "build/rad_build.h"
 #include "format/encoding.h"
 #include "format/recipe.h"
+#include "place/planner.h"
 #include "plugin/registry.h"
 #include "ktqi_encoding.h"
 #include "rad_kv_i4r.h"
@@ -1206,6 +1207,7 @@ TEST(declare_matrix_museglimmer) {
                 if (op.op == "hc_cast_add")   saw_ca = true;
             }
             if (vision) { CHECK(saw_pm); CHECK(saw_wo); }
+            if (vision && tp > 1) CHECK(encoder_supports_rank0_only(b2.program(), tp, false));
             if (std::strstr(recipe_file, "i8vision")) CHECK(saw_ta);
             if (cvec)   { CHECK(saw_cr); CHECK(saw_ca); }
         };

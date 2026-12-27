@@ -375,7 +375,8 @@ int BatchBuilder::init(Program& prog, const Config& cfg, const ChunkGeometry& ge
  * the builder. An uncharged reservation would eat --gpu-headroom-mib, where running out faults
  * inside the HIP runtime; the block tables grow with --max-num-seqs and the media staging with
  * --max-num-batched-tokens. Uses the same layout() and carve as init(). */
-int64_t BatchBuilder::device_bytes(Program& prog, const Config& cfg, const KVGeom& kvg) {
+int64_t BatchBuilder::device_bytes(Program& prog, const Config& cfg, const KVGeom& kvg,
+                                   bool enc_rank0_only_peer) {
     BatchBuilder b;
     b.prog_ = &prog;
     b.cfg_ = cfg;
@@ -384,7 +385,7 @@ int64_t BatchBuilder::device_bytes(Program& prog, const Config& cfg, const KVGeo
     b.size_set(b.set_, prog.kv_groups);
     const MediaBytes m = b.mm_on_ ? b.media_bytes() : MediaBytes{};
     if (m.mm < 0) return -1;
-    return b.set_.dev_bytes + m.mm + m.pix + m.crd + m.cu;
+    return b.set_.dev_bytes + m.mm + (enc_rank0_only_peer ? 0 : (m.pix + m.crd + m.cu));
 }
 
 int BatchBuilder::layout(Program& prog, const Config& cfg) {
@@ -550,12 +551,17 @@ int BatchBuilder::alloc_media() {
     for (size_t r = 0; r < ranks_.size(); ++r) {
         RAD_TRY(rad_dev_set(ranks_[r].device));
         mm_dev_[r]        = rad_dev_alloc(mm_bytes, RAD_MEM_DEVICE);
-        enc_pix_dev_[r]   = rad_dev_alloc(pix_bytes, RAD_MEM_DEVICE);
-        enc_coord_dev_[r] = rad_dev_alloc(crd_bytes, RAD_MEM_DEVICE);
-        enc_cu_dev_[r]    = rad_dev_alloc(cu_bytes, RAD_MEM_DEVICE);
-        if (!mm_dev_[r] || !enc_pix_dev_[r] || !enc_coord_dev_[r] || !enc_cu_dev_[r]) {
+        if (!enc_rank0_only_ || r == 0) {
+            enc_pix_dev_[r]   = rad_dev_alloc(pix_bytes, RAD_MEM_DEVICE);
+            enc_coord_dev_[r] = rad_dev_alloc(crd_bytes, RAD_MEM_DEVICE);
+            enc_cu_dev_[r]    = rad_dev_alloc(cu_bytes, RAD_MEM_DEVICE);
+        }
+        if (!mm_dev_[r] ||
+            ((!enc_rank0_only_ || r == 0) &&
+             (!enc_pix_dev_[r] || !enc_coord_dev_[r] || !enc_cu_dev_[r]))) {
             RAD_ERR("media staging: could not reserve %s on rank %zu's card",
-                    humanb(mm_bytes + pix_bytes + crd_bytes + cu_bytes).c_str(), r);
+                    humanb(mm_bytes + ((!enc_rank0_only_ || r == 0)
+                                           ? (pix_bytes + crd_bytes + cu_bytes) : 0)).c_str(), r);
             return RAD_E_NOMEM;
         }
     }
@@ -577,8 +583,9 @@ int BatchBuilder::alloc_media() {
     }
     RAD_TRY(rad_dev_set(ranks_[0].device));
     RAD_INFO("media staging: %s a rank for a step's encoder rows and %s for an encoder pass of "
-             "up to %lld patches", humanb(mm_bytes).c_str(),
-             humanb(pix_bytes + crd_bytes + cu_bytes).c_str(), (long long)enc_patches_);
+             "up to %lld patches%s", humanb(mm_bytes).c_str(),
+             humanb(pix_bytes + crd_bytes + cu_bytes).c_str(), (long long)enc_patches_,
+             enc_rank0_only_ ? " (rank 0 only)" : "");
     return RAD_OK;
 }
 
@@ -1774,8 +1781,9 @@ AdvanceArgs BatchBuilder::advance_args(int rank) const {
 
 /* ------------------------------------------------------------------ the encoder pass */
 const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& parts, int step,
-                                            const RadEncoderDecl& enc) {
+                                            const RadEncoderDecl& enc, bool rank0_only) {
     if (!mm_on_ || parts.empty() || enc.modalities == 0) return nullptr;
+    const bool upload_r0_only = rank0_only || enc_rank0_only_;
     const int64_t enc_dim = enc.patch_dim;
     const int64_t max_segs = enc.max_patches / (enc.merge > 0 ? enc.merge : 1) + 1;
     int64_t n_patch = 0, n_seg = 0, max_seg = 0;
@@ -1825,7 +1833,12 @@ const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& part
             at += np;
         }
     }
-    for (size_t r = 0; r < ranks_.size(); ++r) {
+    const size_t n_upload = upload_r0_only ? std::min<size_t>(1, ranks_.size()) : ranks_.size();
+    for (size_t r = 0; r < n_upload; ++r) {
+        if (!enc_pix_dev_[r] || !enc_coord_dev_[r] || !enc_cu_dev_[r]) {
+            RAD_ERR("encoder pass: rank %zu has no encoder staging buffers", r);
+            return nullptr;
+        }
         RadStream st = ranks_[r].stream;
         if (rad_memcpy_async(enc_pix_dev_[r], enc_pix_host_,
                              n_patch * enc_dim * (int64_t)sizeof(uint16_t), st) < 0 ||
@@ -1849,15 +1862,17 @@ const RadBatch* BatchBuilder::build_encoder(const std::vector<EncoderPart>& part
         B.step = step;
         B.n_kv_groups = (int)o.kv[r].size();
         B.kv = o.kv[r].data();
-        B.enc = (int32_t)enc.modalities;
-        B.enc_n_patch = n_patch;
-        B.enc_pixels = enc_pix_dev_[r];
-        B.enc_coord = static_cast<const int32_t*>(enc_coord_dev_[r]);
-        B.enc_n_seg = n_seg;
-        B.enc_cu = static_cast<const int32_t*>(enc_cu_dev_[r]);
-        B.enc_max_seg = (int32_t)max_seg;
-        B.enc_seg_h = enc_seg_h_host_.data();
-        B.enc_seg_w = enc_seg_w_host_.data();
+        if (r < n_upload) {
+            B.enc = (int32_t)enc.modalities;
+            B.enc_n_patch = n_patch;
+            B.enc_pixels = enc_pix_dev_[r];
+            B.enc_coord = static_cast<const int32_t*>(enc_coord_dev_[r]);
+            B.enc_n_seg = n_seg;
+            B.enc_cu = static_cast<const int32_t*>(enc_cu_dev_[r]);
+            B.enc_max_seg = (int32_t)max_seg;
+            B.enc_seg_h = enc_seg_h_host_.data();
+            B.enc_seg_w = enc_seg_w_host_.data();
+        }
     }
     out_last_ = out_next_;
     out_next_ = (out_next_ + 1) % kOut;

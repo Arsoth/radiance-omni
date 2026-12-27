@@ -340,6 +340,7 @@ public:
      * at most max_tok tokens in total, so the pool needs max_seqs windows plus one step. */
     int64_t window_seq_cap(const KVGroupPlan& p) const;
     int64_t window_pool_cap(const KVGroupPlan& p) const;
+    int64_t window_blocks_for_tokens(const KVGroupPlan& p, int64_t tokens, bool has_full) const;
     /* ceil(max_tok / block): the blocks one step's tokens can fill. */
     int64_t step_blocks(const KVGroupPlan& p) const;
 
@@ -752,6 +753,7 @@ private:
     /* A zero group's share of `tokens`: the block count of the shared table, capped at the window
      * for a windowed group. 0 for kUnboundedTokens, which is not a count. */
     int64_t zero_blocks(const KVGroupPlan& p, int64_t tokens) const;
+    bool    has_unstreamed_full_group() const;
     void forget();
     /* Turns a WINDOW group into a runtime-window one (declare_runtime_window). Returns false for a
      * group that is not windowed. */
