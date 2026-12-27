@@ -20,6 +20,8 @@
 #include "build/rad_build.h"
 #include "format/encoding.h"
 #include "format/recipe.h"
+#include "lora/declare.h"
+#include "lora/lora.h"
 #include "place/planner.h"
 #include "plugin/registry.h"
 #include "ktqi_encoding.h"
@@ -2527,6 +2529,438 @@ TEST(declare_matrix_qwen38_flash_next_dflash2_hc_mean) {
         }
     }
     if (tested == 0) SKIP("no libr4d, libbw, or bw_schema_probe kernel library found in %s", kdir.c_str());
+}
+
+/* PR D — Quantization-Universal Runtime LoRA declare matrix:
+ * Verifies real Builder + arch_declare + lora_declare + b.finish() with zero device-band holes
+ * across all Tier-1 flagship quantization families at TP=1 and TP=2 on BOTH libr4d (+ ktqi.so)
+ * and libbw (real libbw.so or bw_schema_probe.so on CPU-only hosts):
+ *   1. museglimmer_ktq (m500 EXL3/KTQ + ktqi_nt_prep + ktqi_actq auto-declined + HATS/CAST)
+ *   2. qwen35_ktq      (Qwen3.8-27B EXL3 16GB legacy exl3i & canonical ktq)
+ *   3. gemma4_bf16     (Gemma-4-31B-it W4A8 step-order INT8 with fused junctions preserved)
+ *   4. museglimmer     (16GB SuperQuant IQR-v4 i8a8h group=128 & IQ8R group=256)
+ *   5. mistrallarge5   (NemoChonk-Nano-95B IQ8R dense SDSA/GDP/latent-MoE linears)
+ *   6. qwen4exp_fp8    (Qwen4-35B-A3B IQ5R/IQR-v4 dense attn/GDN/shared-expert linears) */
+TEST(declare_matrix_universal_runtime_lora) {
+    std::string kdir;
+    const auto libs = discover_gpu_libs(&kdir);
+    if (libs.empty()) SKIP("no GPU kernel library found in %s", kdir.c_str());
+
+    auto run_lora_case = [&](BackendEnv& env, const char* label, const char* arch_stem,
+                             MetaKV mk, int tp, uint32_t kv_dt, int max_spec,
+                             const lora::TargetSet& targets,
+                             const std::function<int(const std::string&, const Program&, WeightSource*)>& src_fn,
+                             const RadControlVector* cvec,
+                             int* n_sites_out, int* n_fwht_out, int* n_step_out, int* n_ktq_out,
+                             int* n_ktq_actq_declined_out) {
+        const Plugin* ap = env.arch_plugin(arch_stem);
+        REQUIRE(ap != nullptr && ap->arch_declare != nullptr);
+        const RadModelMeta* meta = mk.meta();
+        RadBuildCtx c2{};
+        c2.rank = 0; c2.world_size = tp;
+        c2.max_tok = 512; c2.max_seqs = 4; c2.max_ctx = 8192;
+        c2.max_spec = max_spec;
+        c2.kv_dtype = kv_dt;
+        c2.cvec = cvec;
+
+        Builder b2(env.reg, *meta, c2);
+        b2.set_instances(false);
+        b2.set_allow_unsized_sources(true);
+        b2.set_sources(src_fn);
+        b2.set_lora_targets(&targets);
+
+        const int rc = ap->arch_declare(&b2, meta, &c2);
+        b2.set_lora_targets(nullptr);
+
+        LoraConfig lcfg{};
+        lcfg.max_loras = 2;
+        lcfg.max_rank = 16;
+        lcfg.targets.assign(targets.begin(), targets.end());
+        std::vector<lora::Site> sites;
+        LoraDeclare ld{};
+        ld.cfg = &lcfg;
+        ld.targets = targets;
+        ld.sites_out = &sites;
+
+        const int lrc = (rc == RAD_OK) ? lora_declare(b2, ld) : rc;
+        const int frc = (lrc == RAD_OK) ? b2.finish() : lrc;
+        const auto misses = b2.program().device_holes(/*host_backend=*/false);
+        if (rc != RAD_OK || lrc != RAD_OK || frc != RAD_OK || !b2.errors().empty() || !misses.empty()) {
+            std::ostringstream os;
+            os << "[" << env.lib_stem << "] " << label << " (arch=" << arch_stem
+               << " tp=" << tp << "): rc=" << rad_strerror(rc)
+               << " lora=" << rad_strerror(lrc) << " finish=" << rad_strerror(frc)
+               << " errs=" << b2.errors().size() << " misses=" << misses.size();
+            if (!b2.errors().empty()) os << " err='" << b2.errors().front() << "'";
+            for (size_t i = 0; i < std::min<size_t>(misses.size(), 8); ++i)
+                os << "\n    " << misses[i]->line();
+            ::radtest::fail(__FILE__, __LINE__, os.str());
+            return;
+        }
+        int n_fwht = 0, n_step = 0, n_ktq = 0, n_actq_declined = 0;
+        for (const lora::Site& s : sites) {
+            if (s.fwht128_input) ++n_fwht;
+            if (s.i8_step_input) ++n_step;
+            if (s.op == "ktqi_dense" || s.op == "exl3i_dense") ++n_ktq;
+        }
+        for (const OpInfo& oi : b2.program().ops) {
+            if ((oi.op == "ktqi_actq" || oi.op == "exl3i_actq") && oi.lora_declined)
+                ++n_actq_declined;
+        }
+        /* No site may land in a drafter layer (>= meta->n_layers). */
+        for (const lora::Site& s : sites) {
+            CHECK(s.weight.rfind("draft.", 0) != 0);
+            CHECK(s.weight.rfind("dflash.", 0) != 0);
+            CHECK(s.weight.rfind("mtp.", 0) != 0);
+        }
+        if (n_sites_out) *n_sites_out = (int)sites.size();
+        if (n_fwht_out)  *n_fwht_out  = n_fwht;
+        if (n_step_out)  *n_step_out  = n_step;
+        if (n_ktq_out)   *n_ktq_out   = n_ktq;
+        if (n_ktq_actq_declined_out) *n_ktq_actq_declined_out = n_actq_declined;
+    };
+
+    const lora::TargetSet kAttnMlp = {
+        "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"
+    };
+    const lora::TargetSet kQwenGdn = {
+        "q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv", "in_proj_z", "out_proj",
+        "gate_proj", "up_proj", "down_proj"
+    };
+    const lora::TargetSet kNemoDense = {
+        "wq", "wk", "wv", "wo", "wo_gate", "routed_expert_down_proj", "routed_expert_up_proj"
+    };
+
+    int tested = 0;
+    for (const std::string& lib : libs) {
+        if (lib != "libr4d" && lib != "libbw") continue;
+        ++tested;
+        BackendEnv env;
+        REQUIRE(env.init(kdir, lib));
+        const bool have_ktqi = (lib == "libbw") || fs::exists(fs::path(kdir) / "ktqi.so");
+
+        /* 1. museglimmer_ktq (m500 KTQ, TP=1 & TP=2, + HATS/CAST) */
+        if (have_ktqi) {
+            const int64_t E = 6656, n_layers = 8, n_routes = 2, n_experts = 2, max_slots = 256;
+            std::vector<float>   cast_dir((size_t)(n_layers * n_experts * E), 0.1f);
+            std::vector<float>   cast_router((size_t)((1 + n_routes) * E + 2 * n_routes), 0.1f);
+            std::vector<int32_t> cast_rmap((size_t)(n_routes * 3), 0);
+            std::vector<int32_t> cast_seq((size_t)(max_slots + 4096), 0);
+            RadControlVector cv{};
+            cv.n_layers = n_layers; cv.n_embd = E;
+            cv.cast_dir = cast_dir.data(); cv.cast_router = cast_router.data();
+            cv.cast_rmap = cast_rmap.data(); cv.cast_seq_route = cast_seq.data();
+            cv.cast_router_layer = 2; cv.cast_n_routes = n_routes; cv.cast_n_experts = n_experts;
+            cv.cast_max_slots = max_slots; cv.cast_first = 2; cv.cast_last = 5;
+            cv.cast_min_margin = 0.05f; cv.cast_flags = 1u;
+
+            for (int tp : { 1, 2 }) {
+                MetaKV mk = muse15_30b_meta("ktq", false, false);
+                mk.set("ktq.act.*", "a8g128");
+                const RadModelMeta* mm = mk.meta();
+                int ns = 0, nf = 0, nst = 0, nk = 0, nad = 0;
+                run_lora_case(env, "lora-museglimmer-ktq", "museglimmer_ktq", mk, tp, RAD_I8, 0,
+                              kAttnMlp,
+                              [mm](const std::string& name, const Program&, WeightSource* out) -> int {
+                                  if (name.rfind("output.k", 0) == 0) return RAD_E_NOTFOUND;
+                                  if (name == "token_embd.weight" || name == "output.weight" ||
+                                      name.find("norm") != std::string::npos) {
+                                      out->enc = rad_enc_plain(RAD_BF16); out->rank = 0; return RAD_OK;
+                                  }
+                                  int64_t rows = mm->n_embd, cols = mm->n_embd;
+                                  int stacked = 0;
+                                  if (name.find("ffn_gate_up.") != std::string::npos) { rows = 2 * mm->n_ff; stacked = 1; }
+                                  else if (name.find("ffn_down.") != std::string::npos) { cols = mm->n_ff; }
+                                  else if (name.find("attn_q.") != std::string::npos || name.find("attn_gate.") != std::string::npos) { rows = mm->n_head * mm->head_dim; }
+                                  else if (name.find("attn_k.") != std::string::npos || name.find("attn_v.") != std::string::npos) { rows = mm->n_head_kv * mm->head_dim; }
+                                  else if (name.find("attn_output.") != std::string::npos) { cols = mm->n_head * mm->head_dim; }
+                                  else { out->enc = rad_enc_plain(RAD_BF16); out->rank = 0; return RAD_OK; }
+                                  if (ktqi_encoding_make(64, KTQI_CB_MAD, stacked, rows, cols, &out->enc) != RAD_OK)
+                                      return RAD_E_INVAL;
+                                  out->rank = 2; out->shape[0] = rows; out->shape[1] = cols;
+                                  return RAD_OK;
+                              },
+                              tp == 1 ? &cv : nullptr, &ns, &nf, &nst, &nk, &nad);
+                CHECK(ns > 0);
+                CHECK_EQ(nk, ns);
+                CHECK(nad > 0);   /* ktqi_actq was declined for targeted weights */
+            }
+            /* Mixed-target shared-ktqi_actq guard: targeting only q_proj while k_proj/v_proj
+             * share the same ktqi_actq declines the shared actq cleanly so all consumers run over
+             * plain activations with zero errors and zero misses. */
+            {
+                MetaKV mk = muse15_30b_meta("ktq", false, false);
+                mk.set("ktq.act.*", "a8g128");
+                const RadModelMeta* mm = mk.meta();
+                int ns = 0, nf = 0, nst = 0, nk = 0, nad = 0;
+                run_lora_case(env, "lora-museglimmer-ktq-mixed-q-only", "museglimmer_ktq", mk, 1,
+                              RAD_I8, 0, lora::TargetSet{ "q_proj" },
+                              [mm](const std::string& name, const Program&, WeightSource* out) -> int {
+                                  if (name.rfind("output.k", 0) == 0) return RAD_E_NOTFOUND;
+                                  if (name == "token_embd.weight" || name == "output.weight" ||
+                                      name.find("norm") != std::string::npos) {
+                                      out->enc = rad_enc_plain(RAD_BF16); out->rank = 0; return RAD_OK;
+                                  }
+                                  int64_t rows = mm->n_embd, cols = mm->n_embd;
+                                  int stacked = 0;
+                                  if (name.find("ffn_gate_up.") != std::string::npos) { rows = 2 * mm->n_ff; stacked = 1; }
+                                  else if (name.find("ffn_down.") != std::string::npos) { cols = mm->n_ff; }
+                                  else if (name.find("attn_q.") != std::string::npos || name.find("attn_gate.") != std::string::npos) { rows = mm->n_head * mm->head_dim; }
+                                  else if (name.find("attn_k.") != std::string::npos || name.find("attn_v.") != std::string::npos) { rows = mm->n_head_kv * mm->head_dim; }
+                                  else if (name.find("attn_output.") != std::string::npos) { cols = mm->n_head * mm->head_dim; }
+                                  else { out->enc = rad_enc_plain(RAD_BF16); out->rank = 0; return RAD_OK; }
+                                  if (ktqi_encoding_make(64, KTQI_CB_MAD, stacked, rows, cols, &out->enc) != RAD_OK)
+                                      return RAD_E_INVAL;
+                                  out->rank = 2; out->shape[0] = rows; out->shape[1] = cols;
+                                  return RAD_OK;
+                              },
+                              nullptr, &ns, &nf, &nst, &nk, &nad);
+                CHECK(ns > 0);
+                CHECK_EQ(nk, ns);
+                CHECK(nad > 0);
+            }
+            /* Non-targeted guard: when no weight is targeted, zero ktqi_actq ops are declined. */
+            {
+                MetaKV mk = muse15_30b_meta("ktq", false, false);
+                mk.set("ktq.act.*", "a8g128");
+                const RadModelMeta* mm = mk.meta();
+                int ns = 0, nf = 0, nst = 0, nk = 0, nad = 0;
+                run_lora_case(env, "lora-museglimmer-ktq-nontarget", "museglimmer_ktq", mk, 1,
+                              RAD_I8, 0, lora::TargetSet{ "nonexistent_proj" },
+                              [mm](const std::string& name, const Program&, WeightSource* out) -> int {
+                                  if (name.rfind("output.k", 0) == 0) return RAD_E_NOTFOUND;
+                                  if (name == "token_embd.weight" || name == "output.weight" ||
+                                      name.find("norm") != std::string::npos) {
+                                      out->enc = rad_enc_plain(RAD_BF16); out->rank = 0; return RAD_OK;
+                                  }
+                                  int64_t rows = mm->n_embd, cols = mm->n_embd;
+                                  int stacked = 0;
+                                  if (name.find("ffn_gate_up.") != std::string::npos) { rows = 2 * mm->n_ff; stacked = 1; }
+                                  else if (name.find("ffn_down.") != std::string::npos) { cols = mm->n_ff; }
+                                  else if (name.find("attn_q.") != std::string::npos || name.find("attn_gate.") != std::string::npos) { rows = mm->n_head * mm->head_dim; }
+                                  else if (name.find("attn_k.") != std::string::npos || name.find("attn_v.") != std::string::npos) { rows = mm->n_head_kv * mm->head_dim; }
+                                  else if (name.find("attn_output.") != std::string::npos) { cols = mm->n_head * mm->head_dim; }
+                                  else { out->enc = rad_enc_plain(RAD_BF16); out->rank = 0; return RAD_OK; }
+                                  if (ktqi_encoding_make(64, KTQI_CB_MAD, stacked, rows, cols, &out->enc) != RAD_OK)
+                                      return RAD_E_INVAL;
+                                  out->rank = 2; out->shape[0] = rows; out->shape[1] = cols;
+                                  return RAD_OK;
+                              },
+                              nullptr, &ns, &nf, &nst, &nk, &nad);
+                CHECK_EQ(ns, 0);
+                CHECK_EQ(nad, 0);
+            }
+        }
+
+        /* 2. qwen35_ktq (Qwen3.8-27B EXL3 16GB legacy exl3i & canonical ktq, TP=1 & TP=2) */
+        if (have_ktqi) {
+            for (bool legacy_exl3 : { true, false }) {
+                for (int tp : { 1, 2 }) {
+                    MetaKV mk = qwen35_27b_meta(false, legacy_exl3 ? "exl3" : "ktq");
+                    mk.set(legacy_exl3 ? "exl3.act.*" : "ktq.act.*", "a8g128");
+                    const RadModelMeta* mm = mk.meta();
+                    int ns = 0, nf = 0, nst = 0, nk = 0, nad = 0;
+                    run_lora_case(env, legacy_exl3 ? "lora-qwen35-exl3-legacy" : "lora-qwen35-ktq",
+                                  "qwen35_ktq", mk, tp, RAD_I8, 0, kQwenGdn,
+                                  [mm, legacy_exl3](const std::string& name, const Program&, WeightSource* out) -> int {
+                                      if (name.rfind("output.k", 0) == 0 || name.find(".ssm_ab.") != std::string::npos)
+                                          return RAD_E_NOTFOUND;
+                                      if (name.find(".ssm_a.") != std::string::npos || name.find(".ssm_b.") != std::string::npos) {
+                                          out->enc = rad_enc_plain(RAD_BF16);
+                                          out->rank = 2; out->shape[0] = 48; out->shape[1] = mm->n_embd;
+                                          return RAD_OK;
+                                      }
+                                      if (name == "token_embd.weight" || name == "output.weight" ||
+                                          name.find("norm") != std::string::npos || name.find("ssm_conv1d") != std::string::npos ||
+                                          name.find("ssm_dt") != std::string::npos || name.find("ssm_a") != std::string::npos) {
+                                          out->enc = rad_enc_plain(RAD_BF16); out->rank = 0; return RAD_OK;
+                                      }
+                                      int64_t rows = mm->n_embd, cols = mm->n_embd;
+                                      int stacked = 0;
+                                      if (name.find("ffn_gate_up.") != std::string::npos) { rows = 2 * mm->n_ff; stacked = 1; }
+                                      else if (name.find("ffn_down.") != std::string::npos) { cols = mm->n_ff; }
+                                      else if (name.find("attn_qg.") != std::string::npos) { rows = 2 * mm->n_head * mm->head_dim; }
+                                      else if (name.find("attn_k.") != std::string::npos || name.find("attn_v.") != std::string::npos) { rows = mm->n_head_kv * mm->head_dim; }
+                                      else if (name.find("attn_output.") != std::string::npos) { cols = mm->n_head * mm->head_dim; }
+                                      else if (name.find("ssm_qkv.") != std::string::npos) { rows = 2 * 16 * 128 + 48 * 128; }
+                                      else if (name.find("ssm_z.") != std::string::npos) { rows = 48 * 128; }
+                                      else if (name.find("ssm_out.") != std::string::npos) { cols = 48 * 128; }
+                                      else { out->enc = rad_enc_plain(RAD_BF16); out->rank = 0; return RAD_OK; }
+                                      if (ktqi_encoding_make(legacy_exl3 ? 56 : 64, KTQI_CB_MAD, stacked, rows, cols, &out->enc) != RAD_OK)
+                                          return RAD_E_INVAL;
+                                      if (legacy_exl3) rad_enc_copy_str(out->enc.scheme, KTQI_LEGACY_SCHEME);
+                                      out->rank = 2; out->shape[0] = rows; out->shape[1] = cols;
+                                      return RAD_OK;
+                                  },
+                                  nullptr, &ns, &nf, &nst, &nk, &nad);
+                    CHECK(ns > 0);
+                    CHECK_EQ(nk, ns);
+                    CHECK(nad > 0);
+                }
+            }
+        }
+
+        /* 3. gemma4_bf16 (Gemma-4-31B-it W4A8, TP=1 & TP=2) */
+        {
+            std::string why;
+            CompiledRecipe g4_w4a8;
+            REQUIRE(g4_w4a8.load_file("gemma4-31b-dense-w4a8.recipe", env.reg, &why));
+            for (int tp : { 1, 2 }) {
+                if (lib == "libbw" && tp > 1) continue; /* ar_rmsnorm_quant_i8 TP2 is an existing non-LoRA gap on libbw */
+                int ns = 0, nf = 0, nst = 0, nk = 0, nad = 0;
+                run_lora_case(env, "lora-gemma4-31b-w4a8", "gemma4_bf16",
+                              gemma4_31b_meta("bf16", true), tp, RAD_BF16, 0, kAttnMlp,
+                              [&](const std::string& name, const Program&, WeightSource* out) -> int {
+                                  if (name.rfind("output.k", 0) == 0) return RAD_E_NOTFOUND;
+                                  if (!g4_w4a8.recipe.match(name)) return RAD_E_NOTFOUND;
+                                  const int64_t dummy[RAD_MAX_RANK] = { 2048, 2048, 0, 0 };
+                                  g4_w4a8.encoding_for(name, RAD_BF16, 2, dummy, &out->enc);
+                                  out->rank = 0;
+                                  return RAD_OK;
+                              },
+                              nullptr, &ns, &nf, &nst, &nk, &nad);
+                CHECK(ns > 0);
+                CHECK_EQ(nst, ns);   /* every Gemma-4 W4A8 linear uses step-order i8 LoRA */
+            }
+        }
+
+        /* 4. museglimmer (16GB SuperQuant IQR-v4 group=128 & IQ8R group=256, TP=1 & TP=2) */
+        if (env.arch_plugin("museglimmer")) {
+            for (const char* recipe_file : { "museglimmer-30b-iq4r-s-v4-i8vision.recipe",
+                                             "museglimmer-30b-iq8r.recipe" }) {
+                std::string why;
+                CompiledRecipe cr;
+                REQUIRE(cr.load_file(recipe_file, env.reg, &why));
+                for (int tp : { 1, 2 }) {
+                    int ns = 0, nf = 0, nst = 0, nk = 0, nad = 0;
+                    run_lora_case(env, recipe_file, "museglimmer",
+                                  muse15_30b_meta("compressed-tensors", false, false), tp, RAD_I8, 0,
+                                  kAttnMlp,
+                                  [&](const std::string& name, const Program&, WeightSource* out) -> int {
+                                      if (name.rfind("output.k", 0) == 0) return RAD_E_NOTFOUND;
+                                      const int64_t dummy[RAD_MAX_RANK] = { 2048, 2048, 0, 0 };
+                                      cr.encoding_for(name, RAD_BF16, 2, dummy, &out->enc);
+                                      out->rank = 0;
+                                      return RAD_OK;
+                                  },
+                                  nullptr, &ns, &nf, &nst, &nk, &nad);
+                    CHECK(ns > 0);
+                    CHECK(nf > 0);
+                }
+            }
+        }
+
+        /* 5. mistrallarge5 (NemoChonk-Nano-95B IQ8R dense attn/GDP/latent-MoE, TP=1 & TP=2) */
+        {
+            std::string why;
+            CompiledRecipe chonk_iq8r;
+            REQUIRE(chonk_iq8r.load_file("nemochonk-nano-iq8r-head.recipe", env.reg, &why));
+            REQUIRE(chonk_iq8r.load_text(
+                "blk.*.ffn_gate_up_exps.*.weight     rtn codes=fp4_e2m1 group=32 scale=e8m0\n"
+                "blk.*.ffn_down_exps.*.weight        rtn codes=fp4_e2m1 group=32 scale=e8m0\n"
+                "mtp.blk.*.ffn_gate_up_exps.*.weight rtn codes=fp4_e2m1 group=32 scale=e8m0\n"
+                "mtp.blk.*.ffn_down_exps.*.weight    rtn codes=fp4_e2m1 group=32 scale=e8m0\n",
+                "inline:chonk-lora-mxfp4", env.reg, &why));
+            for (int tp : { 1, 2 }) {
+                MetaKV mk = nemochonk_meta(false);
+                mk.set("quantization_config.quant_method", "w8a8")
+                  .set("quantization_config.fmt", "fwht128");
+                int ns = 0, nf = 0, nst = 0, nk = 0, nad = 0;
+                run_lora_case(env, "lora-nemochonk-iq8r", "mistrallarge5", mk, tp, RAD_F8E4M3, 3,
+                              kNemoDense,
+                              [&](const std::string& name, const Program&, WeightSource* out) -> int {
+                                  if (name.rfind("output.k", 0) == 0) return RAD_E_NOTFOUND;
+                                  if (!chonk_iq8r.recipe.match(name)) return RAD_E_NOTFOUND;
+                                  const int64_t dummy[RAD_MAX_RANK] = { 2048, 2048, 0, 0 };
+                                  chonk_iq8r.encoding_for(name, RAD_BF16, 2, dummy, &out->enc);
+                                  out->rank = 0;
+                                  return RAD_OK;
+                              },
+                              nullptr, &ns, &nf, &nst, &nk, &nad);
+                CHECK(ns > 0);
+                CHECK(nf > 0);
+            }
+        }
+
+        /* 6. qwen4exp_fp8 (Qwen4-35B-A3B IQ4R-v4 & IQ5R dense attn/GDN/shared-expert, TP=1 & TP=2) */
+        {
+            const lora::TargetSet kQ4Targets = {
+                "q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv", "in_proj_z", "out_proj"
+            };
+            for (const char* recipe_file : { "qwen4-35b-a3b-iq4r-v4.recipe",
+                                             "qwen4-35b-a3b-iq5r-df2.recipe" }) {
+                std::string why;
+                CompiledRecipe cr;
+                REQUIRE(cr.load_file(recipe_file, env.reg, &why));
+                REQUIRE(cr.load_text(kQwen4PlainAuxRecipe, "inline:qwen4-lora-aux", env.reg, &why));
+                const bool is_df2 = std::strstr(recipe_file, "-df2") != nullptr;
+                for (int tp : { 1, 2 }) {
+                    if (lib == "libbw" && tp > 1) continue; /* ar_hc_write TP2 is an existing non-LoRA gap on libbw */
+                    int ns = 0, nf = 0, nst = 0, nk = 0, nad = 0;
+                    run_lora_case(env, recipe_file, "qwen4exp_fp8",
+                                  qwen4_35b_a3b_meta(is_df2), tp, RAD_I8, is_df2 ? 7 : 0, kQ4Targets,
+                                  [&](const std::string& name, const Program&, WeightSource* out) -> int {
+                                      if (name.rfind("output.k", 0) == 0) return RAD_E_NOTFOUND;
+                                      if (!cr.recipe.match(name)) return RAD_E_NOTFOUND;
+                                      const int64_t dummy[RAD_MAX_RANK] = { 2048, 2048, 0, 0 };
+                                      cr.encoding_for(name, RAD_BF16, 2, dummy, &out->enc);
+                                      out->rank = 0;
+                                      return RAD_OK;
+                                  },
+                                  nullptr, &ns, &nf, &nst, &nk, &nad);
+                    CHECK(ns > 0);
+                    CHECK(nf > 0);
+                }
+            }
+        }
+
+        /* 7. gemma4_ktq (Gemma-4-31B-it KTQ, TP=1 & TP=2) */
+        if (have_ktqi) {
+            for (int tp : { 1, 2 }) {
+                MetaKV mk = gemma4_31b_meta("ktq", /*compressed=*/false);
+                mk.set("ktq.act.*", "a8g128");
+                const RadModelMeta* mm = mk.meta();
+                int ns = 0, nf = 0, nst = 0, nk = 0, nad = 0;
+                run_lora_case(env, "lora-gemma4-31b-ktq", "gemma4_ktq", mk, tp, RAD_BF16, 0,
+                              kAttnMlp,
+                              [mm](const std::string& name, const Program&, WeightSource* out) -> int {
+                                  if (name.rfind("output.k", 0) == 0) return RAD_E_NOTFOUND;
+                                  if (name == "token_embd.weight" ||
+                                      name.find("norm") != std::string::npos ||
+                                      name.find("layer_scalar") != std::string::npos) {
+                                      out->enc = rad_enc_plain(RAD_BF16); out->rank = 0; return RAD_OK;
+                                  }
+                                  if (name == "output.weight") {
+                                      if (ktqi_encoding_make_r16(90, KTQI_CB_MAD, 0,
+                                                                 mm->n_vocab, mm->n_embd, &out->enc) != RAD_OK)
+                                          return RAD_E_INVAL;
+                                      out->rank = 2; out->shape[0] = mm->n_vocab; out->shape[1] = mm->n_embd;
+                                      return RAD_OK;
+                                  }
+                                  const bool is_global_l = (name.find("blk.5.") == 0);
+                                  const int64_t hd = is_global_l ? 512 : mm->head_dim;
+                                  const int64_t nk_h = is_global_l ? 4 : mm->n_head_kv;
+                                  int64_t rows = mm->n_embd, cols = mm->n_embd;
+                                  int stacked = 0;
+                                  if (name.find("ffn_gate_up") != std::string::npos) { rows = 2 * mm->n_ff; stacked = 1; }
+                                  else if (name.find("ffn_down") != std::string::npos) { cols = mm->n_ff; }
+                                  else if (name.find("attn_q.") != std::string::npos) { rows = mm->n_head * hd; }
+                                  else if (name.find("attn_k.") != std::string::npos || name.find("attn_v.") != std::string::npos) { rows = nk_h * hd; }
+                                  else if (name.find("attn_o.") != std::string::npos) { cols = mm->n_head * hd; }
+                                  else return RAD_E_NOTFOUND;
+                                  if (ktqi_encoding_make(66, KTQI_CB_MAD, stacked, rows, cols, &out->enc) != RAD_OK)
+                                      return RAD_E_INVAL;
+                                  out->rank = 2; out->shape[0] = rows; out->shape[1] = cols;
+                                  return RAD_OK;
+                              },
+                              nullptr, &ns, &nf, &nst, &nk, &nad);
+                CHECK(ns > 0);
+                CHECK_EQ(nk, ns);
+                CHECK(nad > 0);
+            }
+        }
+    }
+    if (tested == 0) SKIP("no libr4d or libbw kernel library found in %s", kdir.c_str());
 }
 
 RAD_TEST_MAIN()

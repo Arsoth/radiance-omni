@@ -5,6 +5,7 @@
 
 #include "../format/safetensors.h"
 #include "../format/share.h"
+#include "rad_host_common.h"
 #include "rad_internal.h"
 #include "rad_plugin.h"
 
@@ -172,7 +173,28 @@ bool op_live(const OpInfo& op) {
     return false;
 }
 
-/* The schema's operand position of `name`, or the built-in layout of the four capable ops when
+bool is_ktq_dense_op(const std::string& op) {
+    return op == "ktqi_dense" || op == "exl3i_dense";
+}
+
+bool ktq_r16_encoding(const WeightInfo& w) {
+    if (!w.enc_known) return false;
+    const size_t len = ::strnlen(w.enc.transform, RAD_ENC_STR);
+    const std::string_view sv(w.enc.transform, len);
+    size_t pos = 0;
+    while (pos <= sv.size()) {
+        const size_t slash = sv.find('/', pos);
+        const std::string_view tok = (slash == std::string_view::npos)
+                                         ? sv.substr(pos)
+                                         : sv.substr(pos, slash - pos);
+        if (tok == "r16") return true;
+        if (slash == std::string_view::npos) break;
+        pos = slash + 1;
+    }
+    return false;
+}
+
+/* The schema's operand position of `name`, or the built-in layout of the capable GEMM ops when
  * there is no schema on the OpInfo (a fixture). */
 int operand_pos(const OpInfo& op, const char* name) {
     if (op.schema && op.schema->operands) {
@@ -181,16 +203,32 @@ int operand_pos(const OpInfo& op, const char* name) {
                 return i;
         return -1;
     }
-    /* docs/OPS.md GEMM table. */
+    /* docs/OPS.md GEMM table and ktqi_abi.h / exl3i_abi.h. */
     if (!std::strcmp(name, "b")) {
         if (op.op == "gemm_nt" || op.op == "gemm_nt_bias") return 1;
         if (op.op == "gemm_nt_q" || op.op == "gemm_nt_q_bias") return 2;
     }
+    if (is_ktq_dense_op(op.op)) {
+        if (!std::strcmp(name, "record")) return 1;
+        if (!std::strcmp(name, "suh"))    return 2;
+        if (!std::strcmp(name, "svh"))    return 3;
+        if (!std::strcmp(name, "suh1"))   return 4;
+    }
     return -1;
 }
 
+rad_weight weight_at_opd(const OpInfo& op, const char* name) {
+    const int pos = operand_pos(op, name);
+    if (pos >= 0 && op.weight_opd.size() == op.weights.size()) {
+        for (size_t i = 0; i < op.weights.size(); ++i)
+            if (op.weight_opd[i] == pos) return op.weights[i];
+    }
+    return 0;
+}
+
 rad_weight b_weight(const OpInfo& op) {
-    const int pos = operand_pos(op, "b");
+    const char* want = is_ktq_dense_op(op.op) ? "record" : "b";
+    const int pos = operand_pos(op, want);
     if (pos >= 0 && op.weight_opd.size() == op.weights.size()) {
         for (size_t i = 0; i < op.weights.size(); ++i)
             if (op.weight_opd[i] == pos) return op.weights[i];
@@ -315,21 +353,38 @@ bool accepts_fwht128_input(const OpInfo& op, const WeightInfo& w) {
         (w.enc.plane[0].dtype == RAD_I8 || rad_enc_is(&w.enc, "trellis") ||
          rad_enc_is(&w.enc, "affine")))
         return group == kLoraTransformWidth || group == 2 * kLoraTransformWidth;
-    if (std::strcmp(dtype, "w4a8i8_asym") != 0 || group != kLoraTransformWidth ||
-        w.enc.plane[0].dtype != RAD_U4 || !rad_enc_is(&w.enc, "affine") || w.enc.n_planes != 3)
+    const uint32_t cdt = w.enc.plane[0].dtype;
+    const bool asym_u4 = std::strcmp(dtype, "w4a8i8_asym") == 0 && cdt == RAD_U4;
+    const bool asym_u5 = std::strcmp(dtype, "w5a8i8") == 0 && cdt == RAD_U5;
+    if ((!asym_u4 && !asym_u5) || group != kLoraTransformWidth ||
+        !rad_enc_is(&w.enc, "affine") || w.enc.n_planes != 3)
         return false;
     const RadEncPlane* scale = rad_enc_plane(&w.enc, "scale");
     const RadEncPlane* zero = rad_enc_plane(&w.enc, "zero");
     return w.enc.plane[0].block[1] == 1 && scale && zero && scale->dtype == RAD_F16 &&
-           (zero->dtype == RAD_U8 || zero->dtype == RAD_U4) &&
+           (zero->dtype == RAD_U8 || zero->dtype == cdt) &&
            scale->block[0] == 1 && zero->block[0] == 1 &&
            scale->block[1] == group && zero->block[1] == group;
+}
+
+/* Untransformed w4a8 / w8a8 gemm_nt_q reads quant_act_i8's per-row int8 codes in the
+ * 16-element WMMA step order (rad_host::i8_step_pos: swaps dwords 1 and 2 of each 16-byte chunk,
+ * an involution). Permuting each row of A by i8_step_pos at pack time yields the exact inner
+ * product against quant_act_i8's codes with zero runtime permutation and keeps fused norm/act
+ * quantizers (rmsnorm_quant_i8, ar_rmsnorm_quant_i8, gelu_mul_quant_i8, attn_paged_quant_i8)
+ * intact. Transformed weights (e.g. had_quant_act_i8) and unknown encodings fail closed. */
+bool accepts_i8_step_input(const OpInfo& op, const WeightInfo& w) {
+    if (op.op != "gemm_nt_q") return false;
+    if (!w.enc_known || w.enc.transform[0]) return false;
+    const char* dtype = op.base.get_s("dtype");
+    return dtype && (std::strcmp(dtype, "w4a8") == 0 || std::strcmp(dtype, "w8a8") == 0);
 }
 
 bool same_layout(const Site& a, const Site& b) {
     if (a.weight != b.weight || a.shard != b.shard || a.K_r != b.K_r || a.k_lo != b.k_lo ||
         a.K_full != b.K_full || a.col_slice != b.col_slice || a.col0 != b.col0 || a.N_r != b.N_r ||
         a.R != b.R || a.n_modules != b.n_modules || a.fwht128_input != b.fwht128_input ||
+        a.i8_step_input != b.i8_step_input ||
         a.parts_resolved != b.parts_resolved || a.part_total != b.part_total ||
         a.part_lo != b.part_lo || a.part_hi != b.part_hi || a.part_y != b.part_y ||
         a.parts.size() != b.parts.size() || a.sources.size() != b.sources.size())
@@ -352,7 +407,112 @@ bool same_layout(const Site& a, const Site& b) {
 int make_site(const Program& prog, const MapIndex& mi, const TargetSet& targets, int max_rank,
               uint32_t op_index, rad_weight wh, Site* out, std::string* err) {
     const OpInfo& op = prog.ops[op_index];
-    const WeightInfo& W = prog.weights[wh];
+    const WeightInfo& W_raw = prog.weights[wh];
+    const bool ktq = is_ktq_dense_op(op.op);
+    WeightInfo W_logical = W_raw;
+    if (ktq) {
+        long long pn = 0, pk = 0;
+        if (!op.base.get_i("N", &pn) || !op.base.get_i("K", &pk) || pn <= 0 || pk <= 0)
+            return fail(err, RAD_E_SHAPE,
+                        fmt("op %u (%s) over '%s' has invalid N=%lld K=%lld",
+                            op_index, op.op.c_str(), W_raw.name.c_str(), pn, pk));
+        const rad_weight h_suh  = weight_at_opd(op, "suh");
+        const rad_weight h_svh  = weight_at_opd(op, "svh");
+        const rad_weight h_suh1 = weight_at_opd(op, "suh1");
+        if (h_suh == 0 || h_suh >= prog.weights.size() ||
+            h_svh == 0 || h_svh >= prog.weights.size())
+            return fail(err, RAD_E_SHAPE,
+                        fmt("op %u (%s) over '%s' is missing suh or svh weight views",
+                            op_index, op.op.c_str(), W_raw.name.c_str()));
+        const WeightInfo& W_suh = prog.weights[h_suh];
+        const WeightInfo& W_svh = prog.weights[h_svh];
+        if (W_suh.source != W_raw.source || W_svh.source != W_raw.source)
+            return fail(err, RAD_E_SHAPE,
+                        fmt("op %u (%s) over '%s': record, suh and svh do not share one logical weight",
+                            op_index, op.op.c_str(), W_raw.name.c_str()));
+        if (W_raw.decl.rank != 2 || pn % 16 != 0 || W_raw.decl.shape[0] != pn / 16 ||
+            W_svh.decl.rank != 2 || W_svh.decl.shape[0] != pn ||
+            W_suh.decl.rank != 2 || W_suh.decl.shape[1] != pk)
+            return fail(err, RAD_E_SHAPE,
+                        fmt("op %u (%s) over '%s': declared N=%lld K=%lld disagrees with record/svh/suh "
+                            "planes ([%lld*16], [%lld], [%lld])",
+                            op_index, op.op.c_str(), W_raw.name.c_str(), pn, pk,
+                            (long long)W_raw.decl.shape[0], (long long)W_svh.decl.shape[0],
+                            (long long)W_suh.decl.shape[1]));
+        if (h_suh1 != 0) {
+            if (h_suh1 >= prog.weights.size())
+                return fail(err, RAD_E_SHAPE,
+                            fmt("op %u (%s) over '%s' has invalid suh1 handle",
+                                op_index, op.op.c_str(), W_raw.name.c_str()));
+            const WeightInfo& W_suh1 = prog.weights[h_suh1];
+            if (W_suh1.source != W_raw.source || W_suh1.decl.rank != 2 ||
+                W_suh1.decl.shape[1] != pk ||
+                (W_raw.decl.shard == RAD_SHARD_COL &&
+                 (W_suh1.shard_lo != W_suh.shard_lo || W_suh1.shard_hi != W_suh.shard_hi)))
+                return fail(err, RAD_E_SHAPE,
+                            fmt("op %u (%s) over '%s': suh1 disagrees with record/suh layout",
+                                op_index, op.op.c_str(), W_raw.name.c_str()));
+        }
+        W_logical.decl.rank = 2;
+        W_logical.decl.shape[0] = pn;
+        W_logical.decl.shape[1] = pk;
+        W_logical.decl.shard = W_raw.decl.shard;
+        W_logical.shard_lo = 0;
+        W_logical.shard_hi = 0;
+        W_logical.n_part_spans = 0;
+        W_logical.decl.n_row_parts = 0;
+        if (W_raw.decl.shard == RAD_SHARD_COL) {
+            if (W_raw.decl.n_row_parts > 1)
+                return fail(err, RAD_E_SHAPE,
+                            fmt("weight '%s': column-sharded KTQ weight has %d row parts",
+                                W_raw.name.c_str(), W_raw.decl.n_row_parts));
+            W_logical.shard_lo = W_suh.shard_lo;
+            W_logical.shard_hi = W_suh.shard_hi;
+        } else if (W_raw.decl.shard == RAD_SHARD_ROW) {
+            W_logical.decl.n_row_parts = W_svh.decl.n_row_parts;
+            for (int g = 0; g < W_svh.decl.n_row_parts && g < RAD_MAX_ROW_PARTS; ++g)
+                W_logical.decl.row_parts[g] = W_svh.decl.row_parts[g];
+            W_logical.shard_lo = W_svh.shard_lo;
+            W_logical.shard_hi = W_svh.shard_hi;
+            W_logical.n_part_spans = W_svh.n_part_spans;
+            for (int g = 0; g < W_svh.n_part_spans && g < RAD_MAX_ROW_PARTS; ++g) {
+                W_logical.part_lo[g]    = W_svh.part_lo[g];
+                W_logical.part_hi[g]    = W_svh.part_hi[g];
+                W_logical.part_total[g] = W_svh.part_total[g];
+            }
+            if (W_raw.decl.n_row_parts > 1) {
+                if (W_raw.decl.n_row_parts > RAD_MAX_ROW_PARTS ||
+                    W_svh.decl.n_row_parts != W_raw.decl.n_row_parts)
+                    return fail(err, RAD_E_SHAPE,
+                                fmt("weight '%s': record has %d row parts and svh has %d",
+                                    W_raw.name.c_str(), W_raw.decl.n_row_parts,
+                                    W_svh.decl.n_row_parts));
+                for (int g = 0; g < W_raw.decl.n_row_parts && g < RAD_MAX_ROW_PARTS; ++g) {
+                    const int64_t rp = W_raw.decl.row_parts[g];
+                    if (rp <= 0 || rp > INT64_MAX / 16 || rp * 16 != W_svh.decl.row_parts[g])
+                        return fail(err, RAD_E_SHAPE,
+                                    fmt("weight '%s': record part %d (%lld*16) disagrees with svh (%lld)",
+                                        W_raw.name.c_str(), g, (long long)rp,
+                                        (long long)W_svh.decl.row_parts[g]));
+                }
+            }
+        } else if (W_raw.decl.n_row_parts > 1) {
+            if (W_raw.decl.n_row_parts > RAD_MAX_ROW_PARTS)
+                return fail(err, RAD_E_SHAPE,
+                            fmt("weight '%s': record has %d row parts (max %d)",
+                                W_raw.name.c_str(), W_raw.decl.n_row_parts, RAD_MAX_ROW_PARTS));
+            W_logical.decl.n_row_parts = W_raw.decl.n_row_parts;
+            for (int g = 0; g < W_raw.decl.n_row_parts && g < RAD_MAX_ROW_PARTS; ++g) {
+                const int64_t rp = W_raw.decl.row_parts[g];
+                if (rp <= 0 || rp > INT64_MAX / 16)
+                    return fail(err, RAD_E_SHAPE,
+                                fmt("weight '%s': invalid record row part %d (%lld)",
+                                    W_raw.name.c_str(), g, (long long)rp));
+                W_logical.decl.row_parts[g] = rp * 16;
+            }
+        }
+    }
+    const WeightInfo& W = ktq ? W_logical : W_raw;
     Site s;
     s.gemm = op_index;
     s.op = op.op;
@@ -360,6 +520,7 @@ int make_site(const Program& prog, const MapIndex& mi, const TargetSet& targets,
     s.shard = W.decl.shard;
     s.max_rank = max_rank;
     s.fwht128_input = accepts_fwht128_input(op, W);
+    s.i8_step_input = accepts_i8_step_input(op, W);
 
     if (W.decl.rank != 2)
         return fail(err, RAD_E_SHAPE, fmt("weight '%s' is rank %u; a LoRA site needs a matrix",
@@ -400,6 +561,9 @@ int make_site(const Program& prog, const MapIndex& mi, const TargetSet& targets,
     if (s.fwht128_input && (s.K_r % kLoraTransformWidth || s.k_lo % kLoraTransformWidth))
         return fail(err, RAD_E_SHAPE, fmt("weight '%s': LoRA column slice must align to the "
                                           "128-column Hadamard blocks", W.name.c_str()));
+    if (s.i8_step_input && (s.K_r % 16 != 0))
+        return fail(err, RAD_E_SHAPE, fmt("weight '%s': step-order int8 LoRA requires K (%lld) "
+                                          "to be a multiple of 16", W.name.c_str(), (long long)s.K_r));
 
     /* ---- rows: share.cpp's per-part cut, in each part's own units. */
     const int P = W.decl.n_row_parts > 1 ? W.decl.n_row_parts : 1;
@@ -601,11 +765,56 @@ bool op_is_site(const Program& prog, const OpInfo& op, rad_weight* b_out, std::s
     auto no = [&](const std::string& m) { if (why) *why = m; return false; };
     if (b_out) *b_out = 0;
     const bool g = op.op == "gemm_nt", gb = op.op == "gemm_nt_bias", gq = op.op == "gemm_nt_q",
-               gqb = op.op == "gemm_nt_q_bias";
-    if (!g && !gb && !gq && !gqb) return no("op '" + op.op + "' is not a LoRA-capable GEMM");
+               gqb = op.op == "gemm_nt_q_bias", ktq = is_ktq_dense_op(op.op);
+    if (!g && !gb && !gq && !gqb && !ktq) return no("op '" + op.op + "' is not a LoRA-capable GEMM");
     const rad_weight b = b_weight(op);
-    if (b == 0 || b >= prog.weights.size()) return no("op '" + op.op + "' names no `b` weight");
+    if (b == 0 || b >= prog.weights.size())
+        return no(fmt("op '%s' names no `%s` weight", op.op.c_str(), ktq ? "record" : "b"));
     if (b_out) *b_out = b;
+    const WeightInfo& w = prog.weights[b];
+    if (ktq) {
+        long long n = 0, k = 0, row0 = 0, rec_rows = 0;
+        if (!op.base.get_i("N", &n) || !op.base.get_i("K", &k) || n <= 0 || k <= 0)
+            return no(fmt("%s has invalid N=%lld K=%lld", op.op.c_str(), n, k));
+        if ((op.base.get_i("row0", &row0) && row0 != 0) ||
+            (op.base.get_i("rec_rows", &rec_rows) && rec_rows != n))
+            return no(fmt("%s over a row span (row0=%lld rec_rows=%lld N=%lld) cannot carry an adapter",
+                          op.op.c_str(), row0, rec_rows, n));
+        if (!w.enc_known)
+            return no(fmt("weight '%s' has unknown KTQ / EXL3 encoding", w.name.c_str()));
+        if (ktq_r16_encoding(w))
+            return no(fmt("weight '%s' is stored in R16 permuted row order", w.name.c_str()));
+        const rad_weight h_suh  = weight_at_opd(op, "suh");
+        const rad_weight h_svh  = weight_at_opd(op, "svh");
+        const rad_weight h_suh1 = weight_at_opd(op, "suh1");
+        if (h_suh == 0 || h_suh >= prog.weights.size() ||
+            h_svh == 0 || h_svh >= prog.weights.size())
+            return no(fmt("%s over '%s' is missing suh or svh weight views",
+                          op.op.c_str(), w.name.c_str()));
+        const WeightInfo& w_suh = prog.weights[h_suh];
+        const WeightInfo& w_svh = prog.weights[h_svh];
+        if (w_suh.source != w.source || w_svh.source != w.source)
+            return no(fmt("%s over '%s': record, suh and svh do not share one logical weight",
+                          op.op.c_str(), w.name.c_str()));
+        if (w.decl.rank != 2 || n % 16 != 0 || w.decl.shape[0] != n / 16 ||
+            w_svh.decl.rank != 2 || w_svh.decl.shape[0] != n ||
+            w_suh.decl.rank != 2 || w_suh.decl.shape[1] != k)
+            return no(fmt("%s declares N=%lld K=%lld against incompatible record/svh/suh shapes",
+                          op.op.c_str(), n, k));
+        if (h_suh1 != 0) {
+            if (h_suh1 >= prog.weights.size())
+                return no(fmt("%s over '%s' has invalid suh1 handle",
+                              op.op.c_str(), w.name.c_str()));
+            const WeightInfo& w_suh1 = prog.weights[h_suh1];
+            if (w_suh1.source != w.source || w_suh1.decl.rank != 2 ||
+                w_suh1.decl.shape[1] != k ||
+                (w.decl.shard == RAD_SHARD_COL &&
+                 (w_suh1.shard_lo != w_suh.shard_lo || w_suh1.shard_hi != w_suh.shard_hi)))
+                return no(fmt("%s over '%s': suh1 disagrees with record/suh layout",
+                              op.op.c_str(), w.name.c_str()));
+        }
+        return true;
+    }
     if (gb) {
         const char* act = op.base.get_s("act");
         if (act && *act && std::strcmp(act, "none") != 0)
@@ -621,14 +830,22 @@ bool op_is_site(const Program& prog, const OpInfo& op, rad_weight* b_out, std::s
     }
     if (gq || gqb) {
         /* At w4a8, w8a8 and w2a8 `a` is quant_act_i8's codes in the int8 WMMA's step order (the
-         * middle dwords of every 16-byte step exchanged, docs/OPS.md), which lora_shrink would
-         * read as the activation's columns. */
+         * middle dwords of every 16-byte step exchanged, docs/OPS.md). Untransformed w4a8 and w8a8
+         * gemm_nt_q adapt by permuting A with i8_step_pos at pack time; transformed weights,
+         * unknown encodings, w2a8 (3-read asymmetric draft-head grid), and gemm_nt_q_bias stay
+         * refused. */
         const char* dt = op.base.get_s("dtype");
-        if (dt && (!std::strcmp(dt, "w4a8") || !std::strcmp(dt, "w8a8") || !std::strcmp(dt, "w2a8")))
-            return no(fmt("%s at %s reads quant_act_i8's codes in the int8 WMMA's step order, not "
-                          "in the activation's column order", op.op.c_str(), dt));
+        if (dt && (!std::strcmp(dt, "w4a8") || !std::strcmp(dt, "w8a8") || !std::strcmp(dt, "w2a8"))) {
+            if (!accepts_i8_step_input(op, w)) {
+                if (w.enc_known && w.enc.transform[0])
+                    return no(fmt("weight '%s' is stored in the '%.*s' transform basis, so its "
+                                  "%s GEMM is fed a transformed activation in step order",
+                                  w.name.c_str(), (int)RAD_ENC_STR, w.enc.transform, dt));
+                return no(fmt("%s at %s reads quant_act_i8's codes in the int8 WMMA's step order, not "
+                              "in the activation's column order", op.op.c_str(), dt));
+            }
+        }
     }
-    const WeightInfo& w = prog.weights[b];
     if (gq || gqb) {
         long long k = 0;
         if (w.decl.rank == 2 && op.base.get_i("K", &k) && k != w.decl.shape[1])
@@ -657,10 +874,10 @@ int find_unsupported_uses(const Program& prog, const TargetSet& targets,
     for (size_t i = 1; i < prog.ops.size(); ++i) {
         const OpInfo& op = prog.ops[i];
         if (op.weights.empty() || !op_live(op)) continue;
-        /* A prefetch only stages a weight's planes for the GEMMs that read them; the adapter's
-         * delta is applied at the site's expand op, so staging the base planes stays correct.
-         * A prefetch neither carries nor invalidates an adapter. */
-        if (op.op == "prefetch") continue;
+        /* A prefetch only stages a weight's planes for the GEMMs that read them, and ktqi_nt_prep
+         * only pre-rotates plain activations with suh for ktqi_dense (leaving `a` intact for
+         * lora_shrink); neither carries nor invalidates an adapter. */
+        if (op.op == "prefetch" || op.op == "ktqi_nt_prep") continue;
         rad_weight b = 0;
         std::string why;
         const bool site = op_is_site(prog, op, &b, &why);
@@ -706,6 +923,7 @@ int build_sites(const Program& prog, const TargetSet& targets, int max_rank,
         for (size_t i = 1; i < prog.ops.size(); ++i) {
             const OpInfo& op = prog.ops[i];
             if (op.weights.empty() || !op_live(op)) continue;
+            if (op.op == "prefetch" || op.op == "ktqi_nt_prep") continue;
             rad_weight b = 0;
             const bool site = op_is_site(prog, op, &b, nullptr);
             for (rad_weight h : op.weights)
@@ -785,6 +1003,9 @@ std::string explain_module(const Program& prog, const TargetSet& targets, const 
         for (size_t h = 1; h < prog.weights.size() && !w; ++h)
             if (prog.weights[h].name == m.declared && prog.weights[h].source == m.declared)
                 w = (rad_weight)h;
+        for (size_t h = 1; h < prog.weights.size() && !w; ++h)
+            if (prog.weights[h].source == m.declared)
+                w = (rad_weight)h;
         if (excluded_source(src)) {
             why = src + " is in a non-trunk scope (drafter / MTP / tower / vocab)";
         } else if (!targets.count(leaf)) {
@@ -799,13 +1020,16 @@ std::string explain_module(const Program& prog, const TargetSet& targets, const 
             for (size_t i = 1; i < prog.ops.size(); ++i) {
                 const OpInfo& op = prog.ops[i];
                 if (!op_live(op)) continue;
+                if (op.op == "prefetch" || op.op == "ktqi_nt_prep") continue;
                 bool uses = false;
                 for (rad_weight x : op.weights)
                     if (x && x < prog.weights.size() && prog.weights[x].source == m.declared) uses = true;
                 if (!uses) continue;
                 rad_weight b = 0;
                 std::string no;
-                if (op_is_site(prog, op, &b, &no) && b == w) { site = true; continue; }
+                if (op_is_site(prog, op, &b, &no) && b && prog.weights[b].source == m.declared) {
+                    site = true; continue;
+                }
                 reads += fmt("%sop %zu %s (%s)", reads.empty() ? "" : "; ", i, op.op.c_str(), no.c_str());
             }
             if (!reads.empty()) why = std::string("'") + m.declared + "' is read by " + reads;
@@ -1022,6 +1246,13 @@ void pack_fwht128_row(uint16_t* dst, const StTensor& factor, int64_t offset, int
         for (int64_t i = 0; i < kLoraTransformWidth; ++i)
             dst[block + i] = rad_f32_to_bf16(values[i] / kLoraTransformWidth);
     }
+}
+
+/* Permute A's columns into quant_act_i8's 16-element WMMA step order (rad_host::i8_step_pos).
+ * Because i8_step_pos is an involution on each 16-column block, <perm(A), perm(q)> == <A, q>. */
+void pack_i8_step_row(uint16_t* dst, const StTensor& factor, int64_t offset, int64_t columns) {
+    for (int64_t k = 0; k < columns; ++k)
+        dst[rad_host::i8_step_pos(k)] = elem_bf16(factor, offset + k);
 }
 
 }  // namespace
@@ -1260,6 +1491,22 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
                     if (t0 + j < s.R) out.rank_adapter[(size_t)(t0 + j)] = (*am[i]->rank_adapter)[(size_t)j];
             }
         }
+        if (s.k_lo < 0 || s.col0 < 0)
+            return fail(perr, RAD_E_INVAL,
+                        fmt("weight '%s': negative column offset (col0=%lld k_lo=%lld)",
+                            s.weight.c_str(), (long long)s.col0, (long long)s.k_lo));
+        if (s.fwht128_input &&
+            (s.K_r <= 0 || s.K_r % kLoraTransformWidth != 0 || s.k_lo % kLoraTransformWidth != 0))
+            return fail(perr, RAD_E_INVAL,
+                        fmt("weight '%s': fwht128_input requires K_r and k_lo divisible by %lld "
+                            "(got K_r=%lld k_lo=%lld)",
+                            s.weight.c_str(), (long long)kLoraTransformWidth,
+                            (long long)s.K_r, (long long)s.k_lo));
+        if (s.i8_step_input && (s.K_r <= 0 || s.K_r % 16 != 0 || s.k_lo % 16 != 0))
+            return fail(perr, RAD_E_INVAL,
+                        fmt("weight '%s': i8_step_input requires K_r and k_lo divisible by 16 "
+                            "(got K_r=%lld k_lo=%lld)",
+                            s.weight.c_str(), (long long)s.K_r, (long long)s.k_lo));
         for (size_t i = 0; i < n; ++i) {
             if (!am[i]) continue;
             const StTensor& A = *am[i]->A;
@@ -1269,6 +1516,7 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
                 uint16_t* dst = out.a.data() + (t0 + j) * s.K_r;
                 const int64_t src = j * kc + s.col0 + s.k_lo;
                 if (s.fwht128_input) pack_fwht128_row(dst, A, src, s.K_r);
+                else if (s.i8_step_input) pack_i8_step_row(dst, A, src, s.K_r);
                 else
                     for (int64_t k = 0; k < s.K_r; ++k) dst[k] = elem_bf16(A, src + k);
             }
@@ -1364,7 +1612,7 @@ std::map<std::string, std::string> generator_placement_issues(
     for (uint32_t index : resolved) {
         if (index == 0 || index >= prog.ops.size()) continue;
         const auto& op = prog.ops[index];
-        if (op.anchor >= 0) continue; // Core adapter ops read pools, not checkpoint matrices.
+        if (op.anchor >= 0 || op.op == "prefetch" || op.op == "ktqi_nt_prep") continue; // Core adapter & read-only prep ops.
         for (rad_weight weight : op.weights) {
             if (!targeted_idx(prog, maps, weight, targets)) continue;
             const auto& info = prog.weights[weight];

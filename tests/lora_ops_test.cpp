@@ -320,4 +320,576 @@ TEST(lora_shrink_over_rotated_int8_codes_gives_the_plain_product) {
     }
 }
 
+/* W4A8 / W8A8 (`quant_act_i8` WMMA step order): packing A with `i8_step_input` permutes each
+ * 16-column block via `i8_step_pos`, so `lora_shrink` + `lora_expand` over `quant_act_i8`'s
+ * step-order INT8 codes and per-row f32 scale matches exact fp64 `base(x) + scale * B * (A * x)`
+ * across multi-slot batches, base rows (preserved bit-for-bit including -0.0), and TP=2 column
+ * splits on both libref and libavx. Unpermuted A is far off. */
+TEST(lora_w4a8_step_order_parity_multislot_and_tp2) {
+    Lib ref, avx;
+    ref.open("libref.so");
+    avx.open("libavx.so");
+    REQUIRE(ref.shrink != nullptr && ref.expand != nullptr);
+    REQUIRE(avx.shrink != nullptr && avx.expand != nullptr);
+    lora_cases::LaunchFn quant = nullptr;
+    if (const auto* k = ref.plug.find_if([](const RadKernelInfo* r) {
+            return r->op && !std::strcmp(r->op, "quant_act_i8");
+        }))
+        quant = k->launch;
+    REQUIRE(quant != nullptr);
+
+    constexpr int64_t M = 6, K_full = 512, N = 64, R = 16, S = 2, rank = 12;
+    const int32_t kSlots[M] = { 0, -1, 1, 0, -5, 1 };
+    std::vector<float> x_full((size_t)(M * K_full));
+    for (size_t i = 0; i < x_full.size(); ++i)
+        x_full[i] = std::sin(0.29f * (float)i) * (i % 73 == 3 ? 4.0f : 1.0f);
+
+    std::vector<std::vector<float>> a_full(S, std::vector<float>((size_t)(rank * K_full)));
+    std::vector<std::vector<float>> b_full(S, std::vector<float>((size_t)(N * rank)));
+    const float kScales[S] = { 16.0f / (float)rank, 8.0f / (float)rank };
+    for (int64_t sl = 0; sl < S; ++sl) {
+        for (size_t i = 0; i < a_full[(size_t)sl].size(); ++i)
+            a_full[(size_t)sl][i] = std::cos(0.063f * (float)(i * 5 + 1) + 0.9f * (float)sl) * 0.25f;
+        for (size_t i = 0; i < b_full[(size_t)sl].size(); ++i)
+            b_full[(size_t)sl][i] = std::sin(0.041f * (float)(i * 3 + 7) - 0.7f * (float)sl) * 0.15f;
+    }
+
+    auto pack_rank = [&](bool i8_step, int tp_rank, int tp_world, int64_t sl,
+                         std::vector<uint16_t>* out_a, std::vector<uint16_t>* out_b,
+                         std::vector<float>* out_sc) {
+        const int64_t K_r = K_full / tp_world;
+        const std::string mod = "model.layers.0.self_attn.o_proj";
+        lora::Site site;
+        site.pool = 0; site.weight = "blk.0.attn_o.weight"; site.max_rank = (int)R; site.R = R;
+        site.shard = tp_world > 1 ? RAD_SHARD_COL : RAD_SHARD_NONE;
+        site.K_r = K_r; site.k_lo = (int64_t)tp_rank * K_r; site.K_full = K_full; site.N_r = N;
+        site.i8_step_input = i8_step;
+        site.parts_resolved = true; site.part_total = { N };
+        lora::SiteSource src;
+        src.module = mod; src.slot = 0; src.targeted = true; src.part_lo = 0; src.part_hi = 1;
+        site.sources.push_back(src);
+        lora::SitePart sp;
+        sp.module = mod; sp.src_lo = 0; sp.src_hi = N;
+        site.parts.push_back(sp);
+        StTensor ta, tb;
+        ta.name = mod + ".lora_A.weight"; ta.dtype = RAD_F32; ta.dtype_str = "F32";
+        ta.shape = { rank, K_full }; ta.bytes = a_full[(size_t)sl].size() * 4;
+        ta.data = reinterpret_cast<const uint8_t*>(a_full[(size_t)sl].data());
+        tb.name = mod + ".lora_B.weight"; tb.dtype = RAD_F32; tb.dtype_str = "F32";
+        tb.shape = { N, rank }; tb.bytes = b_full[(size_t)sl].size() * 4;
+        tb.data = reinterpret_cast<const uint8_t*>(b_full[(size_t)sl].data());
+        std::map<std::string, lora::AdModule> mods;
+        mods[mod] = { mod, &ta, &tb, rank, (double)(kScales[sl] * (float)rank), kScales[sl] };
+        lora::AdapterInfo info;
+        std::vector<lora::PackedSite> packed;
+        std::string err;
+        REQUIRE_EQ(lora::pack_modules({ site }, (int)R, mods, &info, &packed, &err), RAD_OK);
+        REQUIRE_EQ(packed.size(), (size_t)1);
+        out_a->insert(out_a->end(), packed[0].a.begin(), packed[0].a.end());
+        out_b->insert(out_b->end(), packed[0].b.begin(), packed[0].b.end());
+        out_sc->insert(out_sc->end(), packed[0].scale.begin(), packed[0].scale.end());
+    };
+
+    for (const int world : { 1, 2 }) {
+        const int64_t K_r = K_full / world;
+        /* Quantize each TP rank's [M, K_r] slice via libref quant_act_i8. */
+        std::vector<std::vector<int8_t>> q_rank((size_t)world, std::vector<int8_t>((size_t)(M * K_r)));
+        std::vector<std::vector<float>>  s_rank((size_t)world, std::vector<float>((size_t)M));
+        for (int r = 0; r < world; ++r) {
+            std::vector<float> xr((size_t)(M * K_r));
+            for (int64_t m = 0; m < M; ++m)
+                for (int64_t k = 0; k < K_r; ++k)
+                    xr[(size_t)(m * K_r + k)] = x_full[(size_t)(m * K_full + r * K_r + k)];
+            RadParam ps[1] = { RAD_INT("n", K_r) };
+            RadTensor ts[3]{};
+            ts[0].data = xr.data(); ts[0].dtype = RAD_F32; ts[0].rank = 2;
+            ts[0].shape[0] = M; ts[0].shape[1] = K_r; ts[0].stride[0] = K_r; ts[0].stride[1] = 1;
+            ts[1].data = q_rank[(size_t)r].data(); ts[1].dtype = RAD_I8; ts[1].rank = 2;
+            ts[1].shape[0] = M; ts[1].shape[1] = K_r; ts[1].stride[0] = K_r; ts[1].stride[1] = 1;
+            ts[2].data = s_rank[(size_t)r].data(); ts[2].dtype = RAD_F32; ts[2].rank = 2;
+            ts[2].shape[0] = M; ts[2].shape[1] = 1; ts[2].stride[0] = 1; ts[2].stride[1] = 1;
+            RadArgs args{};
+            args.p = ps; args.n_p = 1; args.t = ts; args.n_t = 3;
+            REQUIRE_EQ(quant(&args, nullptr), RAD_OK);
+        }
+
+        std::vector<std::vector<uint16_t>> a_step((size_t)world), a_unperm((size_t)world);
+        std::vector<std::vector<uint16_t>> b_pool((size_t)world);
+        std::vector<std::vector<float>>    sc_pool((size_t)world);
+        for (int r = 0; r < world; ++r) {
+            for (int64_t sl = 0; sl < S; ++sl) {
+                pack_rank(true, r, world, sl, &a_step[(size_t)r], &b_pool[(size_t)r], &sc_pool[(size_t)r]);
+                std::vector<uint16_t> dummy_b; std::vector<float> dummy_s;
+                pack_rank(false, r, world, sl, &a_unperm[(size_t)r], &dummy_b, &dummy_s);
+            }
+        }
+
+        for (const auto& impl : { std::make_pair(ref.shrink, ref.expand),
+                                  std::make_pair(avx.shrink, avx.expand) }) {
+            std::vector<int32_t> slot(kSlots, kSlots + M);
+            /* Initialize base y with distinct values including -0.0f on base rows. */
+            std::vector<float> y_base((size_t)(M * N));
+            for (int64_t m = 0; m < M; ++m)
+                for (int64_t n = 0; n < N; ++n)
+                    y_base[(size_t)(m * N + n)] =
+                        (kSlots[m] < 0 && n % 2 == 0) ? -0.0f : 0.125f * (float)((m * 17 + n) % 19 - 9);
+
+            std::vector<float> y_sum(y_base);
+            std::vector<float> y_unperm(y_base);
+            for (int r = 0; r < world; ++r) {
+                std::vector<float> t((size_t)(M * R), std::nanf(""));
+                std::vector<float> t_bad((size_t)(M * R), std::nanf(""));
+                auto run_shrink = [&](std::vector<uint16_t>& la, std::vector<float>& tout) {
+                    RadParam ps[6] = { RAD_INT("M", M), RAD_INT("K", K_r), RAD_INT("R", R),
+                                       RAD_INT("S", S), RAD_INT("group", K_r), RAD_STR("dtype", "i8") };
+                    RadTensor ts[5]{};
+                    ts[0].data = q_rank[(size_t)r].data(); ts[0].dtype = RAD_I8; ts[0].rank = 2;
+                    ts[0].shape[0] = M; ts[0].shape[1] = K_r; ts[0].stride[0] = K_r; ts[0].stride[1] = 1;
+                    ts[1].data = s_rank[(size_t)r].data(); ts[1].dtype = RAD_F32; ts[1].rank = 2;
+                    ts[1].shape[0] = M; ts[1].shape[1] = 1; ts[1].stride[0] = 1; ts[1].stride[1] = 1;
+                    ts[2].data = slot.data(); ts[2].dtype = RAD_I32; ts[2].rank = 1;
+                    ts[2].shape[0] = M; ts[2].stride[0] = 1;
+                    ts[3].data = la.data(); ts[3].dtype = RAD_BF16; ts[3].rank = 3;
+                    ts[3].shape[0] = S; ts[3].shape[1] = R; ts[3].shape[2] = K_r;
+                    ts[3].stride[0] = R * K_r; ts[3].stride[1] = K_r; ts[3].stride[2] = 1;
+                    ts[4].data = tout.data(); ts[4].dtype = RAD_F32; ts[4].rank = 2;
+                    ts[4].shape[0] = M; ts[4].shape[1] = R; ts[4].stride[0] = R; ts[4].stride[1] = 1;
+                    RadArgs args{};
+                    args.p = ps; args.n_p = 6; args.t = ts; args.n_t = 5;
+                    REQUIRE_EQ(impl.first(&args, nullptr), RAD_OK);
+                };
+                auto run_expand = [&](std::vector<float>& tin, std::vector<float>& yio) {
+                    RadParam ps[5] = { RAD_INT("M", M), RAD_INT("N", N), RAD_INT("R", R),
+                                       RAD_INT("S", S), RAD_STR("dtype", "f32") };
+                    RadTensor ts[5]{};
+                    ts[0].data = tin.data(); ts[0].dtype = RAD_F32; ts[0].rank = 2;
+                    ts[0].shape[0] = M; ts[0].shape[1] = R; ts[0].stride[0] = R; ts[0].stride[1] = 1;
+                    ts[1].data = slot.data(); ts[1].dtype = RAD_I32; ts[1].rank = 1;
+                    ts[1].shape[0] = M; ts[1].stride[0] = 1;
+                    ts[2].data = b_pool[(size_t)r].data(); ts[2].dtype = RAD_BF16; ts[2].rank = 3;
+                    ts[2].shape[0] = S; ts[2].shape[1] = N; ts[2].shape[2] = R;
+                    ts[2].stride[0] = N * R; ts[2].stride[1] = R; ts[2].stride[2] = 1;
+                    ts[3].data = sc_pool[(size_t)r].data(); ts[3].dtype = RAD_F32; ts[3].rank = 2;
+                    ts[3].shape[0] = S; ts[3].shape[1] = N; ts[3].stride[0] = N; ts[3].stride[1] = 1;
+                    ts[4].data = yio.data(); ts[4].dtype = RAD_F32; ts[4].rank = 2;
+                    ts[4].shape[0] = M; ts[4].shape[1] = N; ts[4].stride[0] = N; ts[4].stride[1] = 1;
+                    RadArgs args{};
+                    args.p = ps; args.n_p = 5; args.t = ts; args.n_t = 5;
+                    REQUIRE_EQ(impl.second(&args, nullptr), RAD_OK);
+                };
+                run_shrink(a_step[(size_t)r], t);
+                run_shrink(a_unperm[(size_t)r], t_bad);
+                /* Base rows in t must remain untouched NaN. */
+                for (int64_t m = 0; m < M; ++m)
+                    if (kSlots[m] < 0)
+                        for (int64_t j = 0; j < R; ++j) CHECK(std::isnan(t[(size_t)(m * R + j)]));
+                /* Simulate row-parallel partial sum + all-reduce: rank 0 adds onto y_base, rank 1 adds onto 0 then sums. */
+                if (r == 0) {
+                    run_expand(t, y_sum);
+                    run_expand(t_bad, y_unperm);
+                } else {
+                    std::vector<float> y_p((size_t)(M * N), 0.0f), y_pb((size_t)(M * N), 0.0f);
+                    run_expand(t, y_p);
+                    run_expand(t_bad, y_pb);
+                    for (int64_t m = 0; m < M; ++m) {
+                        if (kSlots[m] < 0) continue;   /* base row stays bit-exact */
+                        for (int64_t n = 0; n < N; ++n) {
+                            y_sum[(size_t)(m * N + n)] += y_p[(size_t)(m * N + n)];
+                            y_unperm[(size_t)(m * N + n)] += y_pb[(size_t)(m * N + n)];
+                        }
+                    }
+                }
+            }
+
+            /* Compare against exact fp64 reference base(x) + scale * B * (A * x). */
+            double max_err = 0.0, max_bad = 0.0, max_delta = 0.0;
+            for (int64_t m = 0; m < M; ++m) {
+                const int32_t sl = kSlots[m];
+                for (int64_t n = 0; n < N; ++n) {
+                    const size_t idx = (size_t)(m * N + n);
+                    if (sl < 0) {
+                        uint32_t b0 = 0, b1 = 0;
+                        std::memcpy(&b0, &y_base[idx], 4);
+                        std::memcpy(&b1, &y_sum[idx], 4);
+                        CHECK_EQ(b0, b1);   /* -0.0 preserved bit-for-bit */
+                        continue;
+                    }
+                    double delta = 0.0;
+                    for (int64_t j = 0; j < rank; ++j) {
+                        double ax = 0.0;
+                        for (int64_t k = 0; k < K_full; ++k)
+                            ax += (double)a_full[(size_t)sl][(size_t)(j * K_full + k)] *
+                                  (double)x_full[(size_t)(m * K_full + k)];
+                        delta += (double)b_full[(size_t)sl][(size_t)(n * rank + j)] * ax;
+                    }
+                    delta *= (double)kScales[sl];
+                    const double want = (double)y_base[idx] + delta;
+                    max_err = std::max(max_err, std::fabs((double)y_sum[idx] - want));
+                    max_bad = std::max(max_bad, std::fabs((double)y_unperm[idx] - want));
+                    max_delta = std::max(max_delta, std::fabs(delta));
+                }
+            }
+            CHECK(max_err < 0.05 * max_delta + 1e-3);
+            CHECK(max_bad > 0.20 * max_delta);   /* proves i8_step_pos permutation is essential */
+        }
+    }
+}
+
+/* Plain-BF16 runtime LoRA parity (used by KTQ / EXL3 ktqi_dense & exl3i_dense and dense BF16):
+ * verifies libref and libavx against exact fp64 base(x) + scale * B * (A * x) across multi-slot
+ * batches (2 adapters + base slot -1 with -0.0f bit-exact preservation), both TP=1 and TP=2
+ * (column-parallel output split and row-parallel input split). */
+TEST(lora_plain_bf16_ktq_parity_multislot_and_tp2) {
+    Lib ref, avx;
+    ref.open("libref.so");
+    avx.open("libavx.so");
+    REQUIRE(ref.shrink != nullptr && ref.expand != nullptr);
+    REQUIRE(avx.shrink != nullptr && avx.expand != nullptr);
+
+    const int64_t M = 6, K_full = 128, N_full = 96, R = 16, S = 2, rank = 8;
+    const int32_t kSlots[M] = { 0, -1, 1, 0, -1, 1 };
+    const float kScales[S] = { 1.5f, 0.75f };
+
+    std::vector<uint16_t> x_bf16((size_t)(M * K_full));
+    std::vector<float> x_f32((size_t)(M * K_full));
+    for (int64_t m = 0; m < M; ++m)
+        for (int64_t k = 0; k < K_full; ++k) {
+            const float v = std::sin(0.09f * (float)(m * 31 + k * 7) + 0.3f) * 1.25f;
+            x_bf16[(size_t)(m * K_full + k)] = rad_f32_to_bf16(v);
+            x_f32[(size_t)(m * K_full + k)] = rad_bf16_to_f32(x_bf16[(size_t)(m * K_full + k)]);
+        }
+
+    std::vector<std::vector<float>> a_full(S), b_full(S);
+    for (int64_t sl = 0; sl < S; ++sl) {
+        a_full[(size_t)sl].resize((size_t)(rank * K_full));
+        b_full[(size_t)sl].resize((size_t)(N_full * rank));
+        for (int64_t j = 0; j < rank; ++j)
+            for (int64_t k = 0; k < K_full; ++k)
+                a_full[(size_t)sl][(size_t)(j * K_full + k)] =
+                    rad_bf16_to_f32(rad_f32_to_bf16(0.11f * std::cos(0.13f * (float)((sl + 1) * 97 + j * 41 + k))));
+        for (int64_t n = 0; n < N_full; ++n)
+            for (int64_t j = 0; j < rank; ++j)
+                b_full[(size_t)sl][(size_t)(n * rank + j)] =
+                    rad_bf16_to_f32(rad_f32_to_bf16(0.13f * std::sin(0.17f * (float)((sl + 1) * 59 + n * 19 + j))));
+    }
+
+    std::vector<int32_t> slot(kSlots, kSlots + M);
+    std::vector<float> y_base((size_t)(M * N_full));
+    for (int64_t m = 0; m < M; ++m)
+        for (int64_t n = 0; n < N_full; ++n)
+            y_base[(size_t)(m * N_full + n)] =
+                (kSlots[m] < 0 && n % 2 == 0) ? -0.0f : 0.25f * (float)((m * 13 + n) % 17 - 8);
+
+    /* Exact fp64 reference */
+    std::vector<double> y_ref((size_t)(M * N_full));
+    for (int64_t m = 0; m < M; ++m) {
+        const int32_t sl = kSlots[m];
+        for (int64_t n = 0; n < N_full; ++n) {
+            const size_t idx = (size_t)(m * N_full + n);
+            if (sl < 0) { y_ref[idx] = (double)y_base[idx]; continue; }
+            double delta = 0.0;
+            for (int64_t j = 0; j < rank; ++j) {
+                double ax = 0.0;
+                for (int64_t k = 0; k < K_full; ++k)
+                    ax += (double)a_full[(size_t)sl][(size_t)(j * K_full + k)] *
+                          (double)x_f32[(size_t)(m * K_full + k)];
+                delta += (double)b_full[(size_t)sl][(size_t)(n * rank + j)] * ax;
+            }
+            y_ref[idx] = (double)y_base[idx] + (double)kScales[sl] * delta;
+        }
+    }
+
+    for (const auto& impl : { std::make_pair(ref.shrink, ref.expand),
+                              std::make_pair(avx.shrink, avx.expand) }) {
+        /* Mode 0: TP=1 full (2D); Mode 1: TP=2 column-parallel (N split); Mode 2: TP=2 row-parallel
+         * (K split + AR); Mode 3: TP=1 rank-3 [M, 4, 32] activation (qwen35_ktq ssm_out layout). */
+        for (int mode = 0; mode < 4; ++mode) {
+            const int n_ranks = (mode == 0 || mode == 3) ? 1 : 2;
+            const int64_t K_r = (mode == 2) ? K_full / 2 : K_full;
+            const int64_t N_r = (mode == 1) ? N_full / 2 : N_full;
+            std::vector<float> y_got(y_base);
+
+            for (int r = 0; r < n_ranks; ++r) {
+                const int64_t k0 = (mode == 2) ? r * K_r : 0;
+                const int64_t n0 = (mode == 1) ? r * N_r : 0;
+
+                std::vector<uint16_t> xr((size_t)(M * K_r));
+                for (int64_t m = 0; m < M; ++m)
+                    for (int64_t k = 0; k < K_r; ++k)
+                        xr[(size_t)(m * K_r + k)] = x_bf16[(size_t)(m * K_full + k0 + k)];
+
+                /* Pack via real lora::pack_modules() so site packing is covered end-to-end. */
+                std::vector<uint16_t> la, lb;
+                std::vector<float> sc;
+                const std::string mod = "model.layers.0.self_attn.q_proj";
+                for (int64_t sl = 0; sl < S; ++sl) {
+                    lora::Site site;
+                    site.pool = 0; site.weight = "blk.0.attn_q.weight"; site.max_rank = (int)R; site.R = R;
+                    site.shard = mode == 2 ? RAD_SHARD_COL : (mode == 1 ? RAD_SHARD_ROW : RAD_SHARD_NONE);
+                    site.K_r = K_r; site.k_lo = k0; site.K_full = K_full; site.N_r = N_r;
+                    site.parts_resolved = true; site.part_total = { N_full };
+                    site.sources.push_back({ mod, true, 0, 0, 1 });
+                    site.parts.push_back({ mod, n0, n0 + N_r, 0, 0 });
+                    StTensor ta, tb;
+                    ta.name = mod + ".lora_A.weight"; ta.dtype = RAD_F32; ta.dtype_str = "F32";
+                    ta.shape = { rank, K_full }; ta.bytes = a_full[(size_t)sl].size() * 4;
+                    ta.data = reinterpret_cast<const uint8_t*>(a_full[(size_t)sl].data());
+                    tb.name = mod + ".lora_B.weight"; tb.dtype = RAD_F32; tb.dtype_str = "F32";
+                    tb.shape = { N_full, rank }; tb.bytes = b_full[(size_t)sl].size() * 4;
+                    tb.data = reinterpret_cast<const uint8_t*>(b_full[(size_t)sl].data());
+                    std::map<std::string, lora::AdModule> mods;
+                    mods[mod] = { mod, &ta, &tb, rank, (double)(kScales[sl] * (float)rank), kScales[sl] };
+                    lora::AdapterInfo info;
+                    std::vector<lora::PackedSite> packed;
+                    std::string err;
+                    REQUIRE_EQ(lora::pack_modules({ site }, (int)R, mods, &info, &packed, &err), RAD_OK);
+                    REQUIRE_EQ(packed.size(), (size_t)1);
+                    la.insert(la.end(), packed[0].a.begin(), packed[0].a.end());
+                    lb.insert(lb.end(), packed[0].b.begin(), packed[0].b.end());
+                    sc.insert(sc.end(), packed[0].scale.begin(), packed[0].scale.end());
+                }
+
+                std::vector<float> t((size_t)(M * R), std::nanf(""));
+                RadParam sp[5] = { RAD_INT("M", M), RAD_INT("K", K_r), RAD_INT("R", R),
+                                   RAD_INT("S", S), RAD_STR("dtype", "bf16") };
+                RadTensor st[5]{};
+                st[0].data = xr.data(); st[0].dtype = RAD_BF16;
+                if (mode == 3) {
+                    st[0].rank = 3;
+                    st[0].shape[0] = M; st[0].shape[1] = 4; st[0].shape[2] = K_r / 4;
+                    st[0].stride[0] = K_r; st[0].stride[1] = K_r / 4; st[0].stride[2] = 1;
+                } else {
+                    st[0].rank = 2;
+                    st[0].shape[0] = M; st[0].shape[1] = K_r; st[0].stride[0] = K_r; st[0].stride[1] = 1;
+                }
+                /* st[1] is unused scale slot for float inputs */
+                st[2].data = slot.data(); st[2].dtype = RAD_I32; st[2].rank = 1;
+                st[2].shape[0] = M; st[2].stride[0] = 1;
+                st[3].data = la.data(); st[3].dtype = RAD_BF16; st[3].rank = 3;
+                st[3].shape[0] = S; st[3].shape[1] = R; st[3].shape[2] = K_r;
+                st[3].stride[0] = R * K_r; st[3].stride[1] = K_r; st[3].stride[2] = 1;
+                st[4].data = t.data(); st[4].dtype = RAD_F32; st[4].rank = 2;
+                st[4].shape[0] = M; st[4].shape[1] = R; st[4].stride[0] = R; st[4].stride[1] = 1;
+                RadArgs sargs{}; sargs.p = sp; sargs.n_p = 5; sargs.t = st; sargs.n_t = 5;
+                REQUIRE_EQ(impl.first(&sargs, nullptr), RAD_OK);
+
+                std::vector<float> y_loc((size_t)(M * N_r), 0.0f);
+                if (mode != 2 || r == 0) {
+                    for (int64_t m = 0; m < M; ++m)
+                        for (int64_t n = 0; n < N_r; ++n)
+                            y_loc[(size_t)(m * N_r + n)] = y_base[(size_t)(m * N_full + n0 + n)];
+                }
+                RadParam ep[5] = { RAD_INT("M", M), RAD_INT("N", N_r), RAD_INT("R", R),
+                                   RAD_INT("S", S), RAD_STR("dtype", "f32") };
+                RadTensor et[5]{};
+                et[0].data = t.data(); et[0].dtype = RAD_F32; et[0].rank = 2;
+                et[0].shape[0] = M; et[0].shape[1] = R; et[0].stride[0] = R; et[0].stride[1] = 1;
+                et[1].data = slot.data(); et[1].dtype = RAD_I32; et[1].rank = 1;
+                et[1].shape[0] = M; et[1].stride[0] = 1;
+                et[2].data = lb.data(); et[2].dtype = RAD_BF16; et[2].rank = 3;
+                et[2].shape[0] = S; et[2].shape[1] = N_r; et[2].shape[2] = R;
+                et[2].stride[0] = N_r * R; et[2].stride[1] = R; et[2].stride[2] = 1;
+                et[3].data = sc.data(); et[3].dtype = RAD_F32; et[3].rank = 2;
+                et[3].shape[0] = S; et[3].shape[1] = N_r; et[3].stride[0] = N_r; et[3].stride[1] = 1;
+                et[4].data = y_loc.data(); et[4].dtype = RAD_F32; et[4].rank = 2;
+                et[4].shape[0] = M; et[4].shape[1] = N_r; et[4].stride[0] = N_r; et[4].stride[1] = 1;
+                RadArgs eargs{}; eargs.p = ep; eargs.n_p = 5; eargs.t = et; eargs.n_t = 5;
+                REQUIRE_EQ(impl.second(&eargs, nullptr), RAD_OK);
+
+                for (int64_t m = 0; m < M; ++m)
+                    for (int64_t n = 0; n < N_r; ++n) {
+                        if (mode == 2 && r > 0) {
+                            if (kSlots[m] >= 0) y_got[(size_t)(m * N_full + n)] += y_loc[(size_t)(m * N_r + n)];
+                        } else {
+                            y_got[(size_t)(m * N_full + n0 + n)] = y_loc[(size_t)(m * N_r + n)];
+                        }
+                    }
+            }
+
+            double max_err = 0.0;
+            for (int64_t m = 0; m < M; ++m) {
+                for (int64_t n = 0; n < N_full; ++n) {
+                    const size_t idx = (size_t)(m * N_full + n);
+                    if (kSlots[m] < 0) {
+                        uint32_t b0 = 0, b1 = 0;
+                        std::memcpy(&b0, &y_base[idx], 4);
+                        std::memcpy(&b1, &y_got[idx], 4);
+                        CHECK_EQ(b0, b1);
+                    } else {
+                        max_err = std::max(max_err, std::fabs((double)y_got[idx] - y_ref[idx]));
+                    }
+                }
+            }
+            CHECK(max_err < 1e-4);
+        }
+    }
+}
+
+/* Column-sliced wide-parent fwht128 parity (e.g. mistrallarge5 / NemoChonk TP=2 ffn_latent_out):
+ * full rotated parent activation is [M, 512] with scales [M, 4] (group=128). Each TP rank passes
+ * a strided column slice view (data = base + k_lo, shape = [M, 256], stride = [512, 1]; scales
+ * data = base + k_lo/128, shape = [M, 2], stride = [4, 1]). Summing both ranks' partial deltas
+ * matches exact fp64 base(x) + scale * B * (A * x) across libref and libavx. */
+TEST(lora_fwht128_wide_parent_col_slice_tp2_parity) {
+    Lib ref, avx;
+    ref.open("libref.so");
+    avx.open("libavx.so");
+    REQUIRE(ref.shrink != nullptr && ref.expand != nullptr);
+    REQUIRE(avx.shrink != nullptr && avx.expand != nullptr);
+    lora_cases::LaunchFn had_quant = nullptr;
+    if (const auto* k = ref.plug.find_if([](const RadKernelInfo* r) {
+            return r->op && !std::strcmp(r->op, "had_quant_act_i8g");
+        }))
+        had_quant = k->launch;
+    REQUIRE(had_quant != nullptr);
+
+    constexpr int64_t M = 6, K_full = 512, K_r = 256, G = 128, N = 48, R = 8, S = 2, rank = 6;
+    const int32_t kSlots[M] = { 0, -1, 1, 1, -1, 0 };
+    const float kScales[S] = { 1.25f, 0.5f };
+
+    std::vector<float> x_full((size_t)(M * K_full));
+    for (size_t i = 0; i < x_full.size(); ++i)
+        x_full[i] = std::sin(0.19f * (float)i + 0.1f) * ((i % 41 == 0) ? 3.0f : 1.0f);
+
+    /* Quantize the FULL [M, 512] parent buffer once (stride[0]=512, scale stride[0]=4). */
+    std::vector<int8_t> q_parent((size_t)(M * K_full));
+    std::vector<float>  s_parent((size_t)(M * (K_full / G)));
+    {
+        RadParam qp[2] = { RAD_INT("n", K_full), RAD_INT("group", G) };
+        RadTensor qt[3]{};
+        qt[0].data = x_full.data(); qt[0].dtype = RAD_F32; qt[0].rank = 2;
+        qt[0].shape[0] = M; qt[0].shape[1] = K_full; qt[0].stride[0] = K_full; qt[0].stride[1] = 1;
+        qt[1].data = q_parent.data(); qt[1].dtype = RAD_I8; qt[1].rank = 2;
+        qt[1].shape[0] = M; qt[1].shape[1] = K_full; qt[1].stride[0] = K_full; qt[1].stride[1] = 1;
+        qt[2].data = s_parent.data(); qt[2].dtype = RAD_F32; qt[2].rank = 2;
+        qt[2].shape[0] = M; qt[2].shape[1] = K_full / G; qt[2].stride[0] = K_full / G; qt[2].stride[1] = 1;
+        RadArgs qa{}; qa.p = qp; qa.n_p = 2; qa.t = qt; qa.n_t = 3;
+        REQUIRE_EQ(had_quant(&qa, nullptr), RAD_OK);
+    }
+
+    std::vector<std::vector<float>> a_full(S), b_full(S);
+    for (int64_t sl = 0; sl < S; ++sl) {
+        a_full[(size_t)sl].resize((size_t)(rank * K_full));
+        b_full[(size_t)sl].resize((size_t)(N * rank));
+        for (size_t i = 0; i < a_full[(size_t)sl].size(); ++i)
+            a_full[(size_t)sl][i] = std::cos(0.053f * (float)(i + 1) + 0.7f * (float)sl) * 0.2f;
+        for (size_t i = 0; i < b_full[(size_t)sl].size(); ++i)
+            b_full[(size_t)sl][i] = std::sin(0.037f * (float)(i + 3) - 0.5f * (float)sl) * 0.18f;
+    }
+
+    std::vector<int32_t> slot(kSlots, kSlots + M);
+    std::vector<float> y_base((size_t)(M * N));
+    for (int64_t m = 0; m < M; ++m)
+        for (int64_t n = 0; n < N; ++n)
+            y_base[(size_t)(m * N + n)] = (kSlots[m] < 0) ? -0.0f : 0.2f * (float)((m + n) % 11 - 5);
+
+    for (const auto& impl : { std::make_pair(ref.shrink, ref.expand),
+                              std::make_pair(avx.shrink, avx.expand) }) {
+        std::vector<float> y_sum(y_base);
+        for (int r = 0; r < 2; ++r) {
+            const int64_t k_lo = (int64_t)r * K_r;
+            std::vector<uint16_t> la, lb;
+            std::vector<float> sc;
+            const std::string mod = "model.layers.0.mlp.routed_expert_up_proj";
+            for (int64_t sl = 0; sl < S; ++sl) {
+                lora::Site site;
+                site.pool = 0; site.weight = "blk.0.ffn_latent_out.weight";
+                site.max_rank = (int)R; site.R = R; site.shard = RAD_SHARD_COL;
+                site.K_r = K_r; site.k_lo = k_lo; site.K_full = K_full; site.N_r = N;
+                site.fwht128_input = true; site.parts_resolved = true; site.part_total = { N };
+                site.sources.push_back({ mod, true, 0, 0, 1 });
+                site.parts.push_back({ mod, 0, N, 0, 0 });
+                StTensor ta, tb;
+                ta.name = mod + ".lora_A.weight"; ta.dtype = RAD_F32; ta.dtype_str = "F32";
+                ta.shape = { rank, K_full }; ta.bytes = a_full[(size_t)sl].size() * 4;
+                ta.data = reinterpret_cast<const uint8_t*>(a_full[(size_t)sl].data());
+                tb.name = mod + ".lora_B.weight"; tb.dtype = RAD_F32; tb.dtype_str = "F32";
+                tb.shape = { N, rank }; tb.bytes = b_full[(size_t)sl].size() * 4;
+                tb.data = reinterpret_cast<const uint8_t*>(b_full[(size_t)sl].data());
+                std::map<std::string, lora::AdModule> mods;
+                mods[mod] = { mod, &ta, &tb, rank, (double)(kScales[sl] * (float)rank), kScales[sl] };
+                lora::AdapterInfo info;
+                std::vector<lora::PackedSite> packed;
+                std::string err;
+                REQUIRE_EQ(lora::pack_modules({ site }, (int)R, mods, &info, &packed, &err), RAD_OK);
+                la.insert(la.end(), packed[0].a.begin(), packed[0].a.end());
+                lb.insert(lb.end(), packed[0].b.begin(), packed[0].b.end());
+                sc.insert(sc.end(), packed[0].scale.begin(), packed[0].scale.end());
+            }
+
+            /* Strided column-slice view directly into the wider [M, 512] / [M, 4] parent buffers! */
+            std::vector<float> t((size_t)(M * R), std::nanf(""));
+            RadParam sp[6] = { RAD_INT("M", M), RAD_INT("K", K_r), RAD_INT("R", R),
+                               RAD_INT("S", S), RAD_INT("group", G), RAD_STR("dtype", "i8") };
+            RadTensor st[5]{};
+            st[0].data = q_parent.data() + k_lo; st[0].dtype = RAD_I8; st[0].rank = 2;
+            st[0].shape[0] = M; st[0].shape[1] = K_r;
+            st[0].stride[0] = K_full; st[0].stride[1] = 1;
+            st[1].data = s_parent.data() + (k_lo / G); st[1].dtype = RAD_F32; st[1].rank = 2;
+            st[1].shape[0] = M; st[1].shape[1] = K_r / G;
+            st[1].stride[0] = K_full / G; st[1].stride[1] = 1;
+            st[2].data = slot.data(); st[2].dtype = RAD_I32; st[2].rank = 1;
+            st[2].shape[0] = M; st[2].stride[0] = 1;
+            st[3].data = la.data(); st[3].dtype = RAD_BF16; st[3].rank = 3;
+            st[3].shape[0] = S; st[3].shape[1] = R; st[3].shape[2] = K_r;
+            st[3].stride[0] = R * K_r; st[3].stride[1] = K_r; st[3].stride[2] = 1;
+            st[4].data = t.data(); st[4].dtype = RAD_F32; st[4].rank = 2;
+            st[4].shape[0] = M; st[4].shape[1] = R; st[4].stride[0] = R; st[4].stride[1] = 1;
+            RadArgs sargs{}; sargs.p = sp; sargs.n_p = 6; sargs.t = st; sargs.n_t = 5;
+            REQUIRE_EQ(impl.first(&sargs, nullptr), RAD_OK);
+
+            std::vector<float> y_p((size_t)(M * N), 0.0f);
+            RadParam ep[5] = { RAD_INT("M", M), RAD_INT("N", N), RAD_INT("R", R),
+                               RAD_INT("S", S), RAD_STR("dtype", "f32") };
+            RadTensor et[5]{};
+            et[0].data = t.data(); et[0].dtype = RAD_F32; et[0].rank = 2;
+            et[0].shape[0] = M; et[0].shape[1] = R; et[0].stride[0] = R; et[0].stride[1] = 1;
+            et[1].data = slot.data(); et[1].dtype = RAD_I32; et[1].rank = 1;
+            et[1].shape[0] = M; et[1].stride[0] = 1;
+            et[2].data = lb.data(); et[2].dtype = RAD_BF16; et[2].rank = 3;
+            et[2].shape[0] = S; et[2].shape[1] = N; et[2].shape[2] = R;
+            et[2].stride[0] = N * R; et[2].stride[1] = R; et[2].stride[2] = 1;
+            et[3].data = sc.data(); et[3].dtype = RAD_F32; et[3].rank = 2;
+            et[3].shape[0] = S; et[3].shape[1] = N; et[3].stride[0] = N; et[3].stride[1] = 1;
+            et[4].data = (r == 0 ? y_sum.data() : y_p.data()); et[4].dtype = RAD_F32; et[4].rank = 2;
+            et[4].shape[0] = M; et[4].shape[1] = N; et[4].stride[0] = N; et[4].stride[1] = 1;
+            RadArgs eargs{}; eargs.p = ep; eargs.n_p = 5; eargs.t = et; eargs.n_t = 5;
+            REQUIRE_EQ(impl.second(&eargs, nullptr), RAD_OK);
+            if (r > 0) {
+                for (int64_t m = 0; m < M; ++m)
+                    if (kSlots[m] >= 0)
+                        for (int64_t n = 0; n < N; ++n)
+                            y_sum[(size_t)(m * N + n)] += y_p[(size_t)(m * N + n)];
+            }
+        }
+
+        double max_err = 0.0, max_delta = 0.0;
+        for (int64_t m = 0; m < M; ++m) {
+            const int32_t sl = kSlots[m];
+            for (int64_t n = 0; n < N; ++n) {
+                const size_t idx = (size_t)(m * N + n);
+                if (sl < 0) {
+                    uint32_t b0 = 0, b1 = 0;
+                    std::memcpy(&b0, &y_base[idx], 4);
+                    std::memcpy(&b1, &y_sum[idx], 4);
+                    CHECK_EQ(b0, b1);
+                    continue;
+                }
+                double delta = 0.0;
+                for (int64_t j = 0; j < rank; ++j) {
+                    double ax = 0.0;
+                    for (int64_t k = 0; k < K_full; ++k)
+                        ax += (double)a_full[(size_t)sl][(size_t)(j * K_full + k)] *
+                              (double)x_full[(size_t)(m * K_full + k)];
+                    delta += (double)b_full[(size_t)sl][(size_t)(n * rank + j)] * ax;
+                }
+                delta *= (double)kScales[sl];
+                max_err = std::max(max_err, std::fabs((double)y_sum[idx] - ((double)y_base[idx] + delta)));
+                max_delta = std::max(max_delta, std::fabs(delta));
+            }
+        }
+        CHECK(max_err < 0.05 * max_delta + 1e-3);
+    }
+}
+
 RAD_TEST_MAIN()

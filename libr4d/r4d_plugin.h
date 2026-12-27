@@ -791,6 +791,24 @@ int r4d_rad_qk_norm_rope_gate     (const RadArgs*, RadStream);
 int r4d_rad_qk_norm_rope_gate_kv_store(const RadArgs*, RadStream);
 int r4d_rad_qk_norm_rope_gate_kv_store_streamed(const RadArgs*, RadStream);
 int r4d_rad_qkv_norm_rope_kv_store_i4r(const RadArgs*, RadStream);
+#ifdef RAD_OMNI_ONLY
+int     r4d_rad_gemma4_prokv_update    (const RadArgs*, RadStream);
+int     r4d_rad_gemma4_prokv_qnr_store (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_prokv_h512_scratch(const RadArgs*);
+#define R4D_PROKV_DECL(G)                                                                         \
+    int r4d_rad_attn_prokv_h512_gqa##G##_bf16(const RadArgs*, RadStream);                         \
+    int r4d_rad_attn_prokv_h512_gqa##G##_i8  (const RadArgs*, RadStream);                         \
+    int r4d_rad_attn_prokv_h512_gqa##G##_i4r (const RadArgs*, RadStream);                         \
+    int r4d_rad_attn_prokv_h512_gqa##G##_i6r (const RadArgs*, RadStream);                         \
+    int r4d_rad_attn_prokv_h512_gqa##G##_i64r(const RadArgs*, RadStream);                         \
+    int r4d_rad_attn_prokv_tree_h512_gqa##G##_bf16(const RadArgs*, RadStream);                    \
+    int r4d_rad_attn_prokv_tree_h512_gqa##G##_i8  (const RadArgs*, RadStream);                    \
+    int r4d_rad_attn_prokv_tree_h512_gqa##G##_i4r (const RadArgs*, RadStream);                    \
+    int r4d_rad_attn_prokv_tree_h512_gqa##G##_i6r (const RadArgs*, RadStream);                    \
+    int r4d_rad_attn_prokv_tree_h512_gqa##G##_i64r(const RadArgs*, RadStream);
+R4D_PROKV_DECL(1) R4D_PROKV_DECL(2) R4D_PROKV_DECL(4) R4D_PROKV_DECL(8) R4D_PROKV_DECL(16)
+#undef R4D_PROKV_DECL
+#endif
 int r4d_rad_rope_table            (const RadArgs*, RadStream);
 
 /* -- the int8 GEMMs, the activation quantisers and the device sampler --

@@ -1697,7 +1697,8 @@ static bool& fv_test_off() {
 static bool fv_takes(const Model& m, const Layer& l, const RadBatch* batch) {
     if (!m.fv_on || !l.full || fv_test_off()) return false;
     const int64_t T = batch->n_tok, R = batch->n_out;
-    if (R >= T || R > m.g.max_logit_rows || (R > 0 && !batch->out_ids)) return false;
+    if (R >= T || R > m.g.max_logit_rows || (R > 0 && (!batch->out_ids || batch->lora_slot != nullptr)))
+        return false;
     if (R == 0 && l.attn.op_qk_kv && T <= l.attn.qk_rows && !rope_mixed(batch)) return false;
     return true;
 }

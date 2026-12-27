@@ -1236,12 +1236,18 @@ private:
             return false;
         if (window_snapshots(p, cfg_)) return true;
         /* The flag adds the drafter's window to the slots a model with linear state already has;
-         * with none (no linear state, no trunk window) there are no slots to carry it. */
-        bool linear = false;
-        for (const KVGroupInfo& kg : p.kv_groups)
+         * if the trunk also carries a snapshotted RAD_KV_WINDOW alongside linear metadata (e.g.
+         * Gemma-4 PRO-KV), the slot already snapshots the trunk window so ride the drafter too. */
+        bool linear = false, trunk_window = false;
+        for (const KVGroupInfo& kg : p.kv_groups) {
             if (kg.decl.kind != RAD_KV_FULL && kg.decl.kind != RAD_KV_WINDOW &&
                 kg.decl.kind != RAD_KV_RING)
                 linear = true;
+            else if (kg.decl.kind == RAD_KV_WINDOW && kg.block_size > 0 && !kg.layers.empty() &&
+                     !kg.drafter)
+                trunk_window = true;
+        }
+        if (trunk_window && cfg_.prefix_cache && cfg_.checkpoint_interval > 0) return true;
         return cfg_.checkpoint_draft_window && linear && cfg_.prefix_cache &&
                cfg_.checkpoint_interval > 0;
     }

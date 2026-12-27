@@ -117,6 +117,16 @@ struct Gemma4Attn {
      * no library serves it, which the model reads as "no trees". */
     bool   tree = false;
     rad_op op_attn_tree = 0, op_tree_lift = 0;
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY: per-sequence global lossless <bos> sink + PRO-KV state (RAD_KV_LINEAR). */
+    rad_kvgroup kv_prokv = 0;
+    int         n_sink   = 0;
+    bool        use_prokv = false;
+    rad_op      op_prokv_upd  = 0;
+    rad_op      op_prokv_qnr  = 0;
+    rad_op      op_prokv_attn = 0;
+    rad_op      op_prokv_tree = 0;
+#endif
     /* Pictures read both ways (Model::bidi, set before declare; sliding layers only): attention
      * again over a run's keys without the causal bound (RadBatch::n_bidi), reading q in the row
      * (op_bidi_row) where the step's attention does, else in its own rows (op_bidi); 0 where no
@@ -162,7 +172,12 @@ struct Gemma4Attn {
      * prefill overlap's slices), `used` the context the slice ends at (kv_len_trim for a slice
      * that ends before the step does). Only with the one-launch prologue and a prefill-height
      * attention that reads q dense or in the row (slicable). */
-    bool slicable() const { return op_qnr_kv && (op_attn_row || op_attn); }
+    bool slicable() const {
+#ifdef RAD_OMNI_ONLY
+        if (kv_prokv) return false;
+#endif
+        return op_qnr_kv && (op_attn_row || op_attn);
+    }
     bool attend_rows(RadCtx* c, const RadBatch* batch, int64_t r0, int64_t n,
                      RadOperand used) const;
     /* The rows of each run read both ways, attended again (see op_bidi); `q_dense`: the step's
@@ -320,6 +335,7 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
     /* Gemma 4 scores Q.K without the 1/sqrt(head_dim) factor (HF Gemma4TextAttention and vLLM
      * use scaling = 1.0; the q/k norm gains absorb it). attn_paged defaults to 1/sqrt(head_dim),
      * so 1.0 is passed explicitly. */
+    const char* const kv_dt = cls.kv_dtype ? cls.kv_dtype : g.kv_dtype;
     auto attn = [&](const char* op, std::initializer_list<rad_buf> rd, int64_t q_hi = 0,
                     int causal = 1) {
         return rw(b, RAD_OP(b, op,
@@ -330,7 +346,7 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
                                 RAD_INT("block_size", RAD_KV_BLOCK),
                                 RAD_INT("max_seqs", g.max_seqs), RAD_INT("max_ctx", g.max_ctx),
                                 RAD_F64("scale", 1.0),
-                                RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype)),
+                                RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", kv_dt)),
                      RAD_NOWEIGHTS),
                   rd, {w.attn});
     };
@@ -370,6 +386,73 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
         return cast_op(b, g.max_tok, n, g.dtype, g.dtype, w.qkv, dst);
     };
 
+#ifdef RAD_OMNI_ONLY
+    const bool prokv_path = (kv_prokv != 0);
+#else
+    const bool prokv_path = false;
+#endif
+    if (prokv_path) {
+#ifdef RAD_OMNI_ONLY
+        const rad_buf q_in = fused ? w.qkv : w.q;
+        const rad_buf k_in = fused ? w.qkv : w.k;
+        op_prokv_upd = rw(b, RAD_OP(b, "gemma4_prokv_update",
+                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                        RAD_INT("head_dim", cls.head_dim),
+                                        RAD_INT("n_head_kv", cls.n_head_kv),
+                                        RAD_F64("eps", g.eps), RAD_F64("wadd", g.wadd_qk),
+                                        RAD_INT("n_sink", n_sink),
+                                        RAD_INT("prokv", use_prokv ? 1 : 0),
+                                        RAD_STR("dtype", g.dtype)),
+                             RAD_WEIGHTS(w_kn)),
+                          {k_in}, {});
+        if (!op_prokv_upd) return RAD_E_UNSUPPORTED;
+        auto decl_prokv_attn = [&](const char* op, int64_t q_hi = 0) {
+            return rw(b, RAD_OP(b, op,
+                         RAD_PARAMS(RAD_RANGE("q_len", 1, q_hi > 0 ? q_hi : g.max_tok),
+                                    RAD_INT("head_dim", cls.head_dim),
+                                    RAD_INT("gqa", cls.gqa()), RAD_INT("causal", 1),
+                                    RAD_INT("window", cls.window), RAD_INT("n_head", cls.n_head),
+                                    RAD_INT("block_size", RAD_KV_BLOCK),
+                                    RAD_INT("max_seqs", g.max_seqs), RAD_INT("max_ctx", g.max_ctx),
+                                    RAD_F64("scale", 1.0),
+                                    RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", kv_dt),
+                                    RAD_INT("n_sink", n_sink),
+                                    RAD_INT("prokv", use_prokv ? 1 : 0),
+                                    RAD_F64("theta", cls.theta), RAD_F64("rope_scale", cls.scale),
+                                    RAD_INT("rotary_dim", cls.n_rot),
+                                    RAD_STR("ladder", cls.head_ladder ? "head" : "rotary")),
+                         RAD_NOWEIGHTS),
+                      {q_in}, {w.attn});
+        };
+        op_prokv_attn = decl_prokv_attn("attn_paged_prokv");
+        if (!op_prokv_attn) return RAD_E_UNSUPPORTED;
+        if (tree && rad_op_declared(b, "attn_paged_prokv_tree")) {
+            const int64_t thi = std::min<int64_t>(
+                g.max_tok, std::max<int64_t>({ (int64_t)1, 64 / cls.gqa(), (int64_t)g.max_spec + 1 }));
+            op_prokv_tree = decl_prokv_attn("attn_paged_prokv_tree", thi);
+            op_attn_tree  = op_prokv_tree;
+        }
+        op_prokv_qnr = RAD_OP(b, "gemma4_prokv_qnr_store",
+                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok),
+                                    RAD_INT("head_dim", cls.head_dim),
+                                    RAD_INT("n_head", cls.n_head),
+                                    RAD_INT("n_head_kv", cls.n_head_kv),
+                                    RAD_F64("theta", cls.theta), RAD_F64("eps", g.eps),
+                                    RAD_F64("scale", cls.scale), RAD_STR("mode", "neox"),
+                                    RAD_INT("rotary_dim", cls.n_rot),
+                                    RAD_STR("ladder", cls.head_ladder ? "head" : "rotary"),
+                                    RAD_F64("wadd", g.wadd_qk),
+                                    RAD_INT("v_from_k", cls.has_v ? 0 : 1),
+                                    RAD_STR("dtype", g.dtype),
+                                    RAD_INT("block_size", rad_kv_block_size(b, kv)),
+                                    RAD_STR("kv_dtype", kv_dt),
+                                    RAD_INT("n_sink", n_sink),
+                                    RAD_INT("prokv", use_prokv ? 1 : 0)),
+                         RAD_WEIGHTS(w_qn, w_kn));
+        op_prokv_qnr = qnr_rw(op_prokv_qnr);
+        if (!op_prokv_qnr) return RAD_E_UNSUPPORTED;
+#endif
+    } else {
     if (!fused) {
         op_attn = attn("attn_paged", {w.q});
         decl_qnr();
@@ -402,7 +485,7 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
             op_attn = attn("attn_paged", {w.q, w.qkv});
         }
     }
-    const bool q8_kv_ok = std::strcmp(g.kv_dtype, "bf16") == 0 || std::strcmp(g.kv_dtype, "i8") == 0;
+    const bool q8_kv_ok = std::strcmp(kv_dt, "bf16") == 0 || std::strcmp(kv_dt, "i8") == 0;
     const bool q8_hd_ok = cls.head_dim >= 64 && cls.head_dim <= 512 && (cls.head_dim % 64) == 0;
     if (ln_o.quant && !ln_o.shared_in && !fused &&
         std::strcmp(g.dtype, "bf16") == 0 && q8_kv_ok && q8_hd_ok && RAD_KV_BLOCK == 16 &&
@@ -416,7 +499,7 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
                                  RAD_INT("block_size", RAD_KV_BLOCK),
                                  RAD_INT("max_seqs", g.max_seqs), RAD_INT("max_ctx", g.max_ctx),
                                  RAD_F64("scale", 1.0),
-                                 RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype)),
+                                 RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", kv_dt)),
                       RAD_NOWEIGHTS);
         if (op_attn_q8 && !rad_op_resolved(b, op_attn_q8)) op_attn_q8 = 0;
         if (op_attn_q8) {
@@ -467,7 +550,7 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
                                  RAD_F64("wadd", g.wadd_qk), RAD_INT("v_from_k", cls.has_v ? 0 : 1),
                                  RAD_STR("dtype", g.dtype),
                                  RAD_INT("block_size", rad_kv_block_size(b, kv)),
-                                 RAD_STR("kv_dtype", g.kv_dtype)),
+                                 RAD_STR("kv_dtype", kv_dt)),
                       RAD_WEIGHTS(w_qn, w_kn));
         if (cand && rad_op_resolved(b, cand)) op_qnr_kv = qnr_rw(cand);
     }
@@ -479,11 +562,12 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_dim", cls.head_dim),
                                RAD_INT("n_head_kv", cls.n_head_kv),
                                RAD_INT("block_size", rad_kv_block_size(b, kv)),
-                               RAD_STR("kv_dtype", g.kv_dtype)),
+                               RAD_STR("kv_dtype", kv_dt)),
                     RAD_NOWEIGHTS);
         if (!(fused && op_qnr)) op_kv = rw(b, op_kv, {w.k, w.v}, {});
         else if (cls.has_v)     op_kv = rw(b, op_kv, {w.qkv}, {});
         else                    op_kv = rw(b, op_kv, {w.qkv, w.v}, {});
+    }
     }
 
     /* o_proj is column-sharded: the rank's partial sum is reduced first, then normed. */
@@ -559,6 +643,7 @@ int Gemma4Attn::declare_shared(RadBuilder* b, Names& nm, const char* pre) {
                            RAD_WEIGHTS(w_qn));
         if (cand && rad_op_resolved(b, cand)) op_qnr_only = rw(b, cand, {w.q}, {w.q});
     }
+    const char* const kv_dt = cls.kv_dtype ? cls.kv_dtype : g.kv_dtype;
     op_attn = rw(b, RAD_OP(b, "attn_paged",
                      RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok),
                                 RAD_INT("head_dim", cls.head_dim),
@@ -567,7 +652,7 @@ int Gemma4Attn::declare_shared(RadBuilder* b, Names& nm, const char* pre) {
                                 RAD_INT("block_size", RAD_KV_BLOCK),
                                 RAD_INT("max_seqs", g.max_seqs), RAD_INT("max_ctx", g.max_ctx),
                                 RAD_F64("scale", 1.0),
-                                RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype)),
+                                RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", kv_dt)),
                      RAD_NOWEIGHTS),
                   {w.q}, {w.attn});
     if (want_bidi) {
@@ -580,7 +665,7 @@ int Gemma4Attn::declare_shared(RadBuilder* b, Names& nm, const char* pre) {
                                      RAD_INT("block_size", RAD_KV_BLOCK),
                                      RAD_INT("max_seqs", g.max_seqs), RAD_INT("max_ctx", g.max_ctx),
                                      RAD_F64("scale", 1.0),
-                                     RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", g.kv_dtype)),
+                                     RAD_STR("q_dtype", g.dtype), RAD_STR("kv_dtype", kv_dt)),
                           RAD_NOWEIGHTS),
                        {w.q}, {w.attn});
         };
@@ -700,6 +785,57 @@ bool Gemma4Attn::attend(RadCtx* c, const RadBatch* batch) const {
         attend_bidi(c, batch, true);
         return false;
     }
+#ifdef RAD_OMNI_ONLY
+    if (kv_prokv) {
+        const RadKVGroupBatch* pkb = kv_batch(batch, kv_prokv);
+        const int32_t* sidx = pkb ? pkb->state_index : nullptr;
+        const int64_t spitch = (pkb && pkb->state_index_pitch > 0) ? pkb->state_index_pitch : 1;
+        const RadOperand Q = fused ? bcol(w.qkv, 0, qd, T) : brows(w.q, T);
+        const RadOperand K = fused ? bcol(w.qkv, qd, kvd, T) : brows(w.k, T);
+        const RadOperand V = brows(w.v, T);
+        if (op_prokv_upd) {
+            RAD_ISSUE_N(c, op_prokv_upd, T, K, RAD_W(w_kn),
+                        praw(batch->positions, RAD_I32, T),
+                        praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
+                        praw2(sidx, RAD_I32, batch->n_seq, spitch),
+                        kv_cache(kv_prokv, layer));
+        }
+        RAD_ISSUE_N(c, op_prokv_qnr, T, Q, K, V, rope_posmc(g, batch, T),
+                    RAD_W(w_qn), RAD_W(w_kn), praw(slot, RAD_I32, T), kv_cache(kv, layer),
+                    praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
+                    praw(used, RAD_I32, batch->n_seq),
+                    praw2(sidx, RAD_I32, batch->n_seq, spitch),
+                    kv_cache(kv_prokv, layer));
+        const bool tree_step = op_prokv_tree && batch->spec_parent && batch->draft_pass == 0 &&
+                               batch->n_seq_decode > 0;
+        if (!tree_step || batch->n_seq_decode < batch->n_seq) {
+            RAD_ISSUE_N(c, op_prokv_attn, batch->max_q_len,
+                        Q, kv_cache(kv, layer),
+                        praw2(table, RAD_I32, batch->n_seq, kvb ? kvb->block_table_pitch : 0),
+                        praw(used, RAD_I32, batch->n_seq),
+                        RAD_NONE, RAD_NONE,
+                        praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
+                        brows(w.attn, T),
+                        praw2(sidx, RAD_I32, batch->n_seq, spitch),
+                        kv_cache(kv_prokv, layer));
+        }
+        if (tree_step) {
+            const int64_t Td = batch->n_tok_decode, Sd = batch->n_seq_decode;
+            const RadOperand tq = fused ? bcol(w.qkv, 0, qd, Td) : brows(w.q, Td);
+            RAD_ISSUE_N(c, op_prokv_tree, batch->max_q_len_decode,
+                        tq, kv_cache(kv, layer),
+                        praw2(table, RAD_I32, Sd, kvb ? kvb->block_table_pitch : 0),
+                        praw(used, RAD_I32, Sd),
+                        RAD_NONE, RAD_NONE,
+                        praw(batch->cu_seqlens, RAD_I32, Sd + 1),
+                        brows(w.attn, Td),
+                        praw(batch->spec_parent, RAD_I32, Td),
+                        praw2(sidx, RAD_I32, Sd, spitch),
+                        kv_cache(kv_prokv, layer));
+        }
+        return false;
+    }
+#endif
     /* q, k and v where the prologue works on them: their own buffers, or on a fused layer with the
      * one-op prologue the row's column slices (a k_eq_v class's v is its own buffer either way). */
     const bool row = fused && op_qnr;
@@ -1232,6 +1368,9 @@ struct Model {
     int64_t    n_main = 0;
 
     rad_kvgroup kv_s = 0, kv_g = 0;
+#ifdef RAD_OMNI_ONLY
+    rad_kvgroup kv_prokv = 0;
+#endif
 
     rad_buf b_x = 0, b_h = 0, b_hout = 0, b_logits = 0, b_proj_on = 0, b_cast_on = 0;
     /* OMNI-ONLY: npack v1 Universal Ring Bus shared state (zero buffers/ops when unmounted). */
@@ -1489,26 +1628,74 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.cg.kv_rep = g.world > kv_g_all;         m.cg.kv_off = kv_off_g;
     m.cg.n_head_kv_all = kv_g_all;
 
-    /* ---- the two KV groups. */
+    /* ---- the two KV groups (plus optional OMNI-ONLY global PRO-KV / sink state group). */
     const uint32_t kvdt = rad_kv_cache_dtype_i4r(ctx, RAD_BF16);
     if (kvdt == RAD_DT_INVALID) return RAD_E_UNSUPPORTED;
-    if (rad_kvr_is_rot_kv(kvdt) &&
-        (!rad_kv_i4r_hd_ok(g.head_dim) || !rad_kv_i4r_hd_ok(head_g))) {
+    uint32_t kvdt_s = kvdt;
+    const uint32_t kvdt_g = kvdt;
+#ifdef RAD_OMNI_ONLY
+    const bool kv_sliding_bf16 = rad_kv_sliding_bf16(b) != 0;
+    const int  kv_sink_tokens  = rad_kv_sink_tokens(b);
+    const bool kv_prokv_on     = rad_kv_prokv(b) != 0;
+    if (kv_sliding_bf16) kvdt_s = RAD_BF16;
+    if (kv_sink_tokens < 0 || kv_sink_tokens > RAD_PROKV_MAX_SINK) {
+        fprintf(stderr, "radiance: gemma4: --kv-sink-tokens %d out of range [0, %d]\n",
+                kv_sink_tokens, RAD_PROKV_MAX_SINK);
+        return RAD_E_INVAL;
+    }
+    if (kv_sink_tokens > 0 || kv_prokv_on) {
+        if (kv_shared > 0 || m.cg.has_v || g.rope_mc || g.yarn.factor != 0.0f ||
+            head_g != 512 || n_rot_g <= 0 || n_rot_g > 128) {
+            fprintf(stderr, "radiance: gemma4: --kv-sink-tokens / --kv-prokv require global "
+                            "h512 v_from_k=1 layers with rotary_dim<=128 and no KV sharing or YaRN/M-RoPE\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        if (rad_ctx_draft_head(ctx) && has_assistant(meta)) {
+            fprintf(stderr, "radiance: gemma4: --kv-sink-tokens / --kv-prokv do not support the "
+                            "serial assistant head (use DFlash2 or --num-speculative-tokens 0)\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        if (kvdt_g == RAD_F8E4M3) {
+            fprintf(stderr, "radiance: gemma4: --kv-sink-tokens / --kv-prokv support bf16, i8, "
+                            "i4r, i6r and i6-4r global KV caches (not fp8)\n");
+            return RAD_E_UNSUPPORTED;
+        }
+    }
+#endif
+    if ((rad_kvr_is_rot_kv(kvdt_s) && !rad_kv_i4r_hd_ok(g.head_dim)) ||
+        (rad_kvr_is_rot_kv(kvdt_g) && !rad_kv_i4r_hd_ok(head_g))) {
         fprintf(stderr, "radiance: gemma4: --kv-cache-dtype %s requires power-of-2 "
                         "head_dim in [32, %d] (got sliding=%lld, global=%lld)\n",
                 rad_dtype_name(kvdt), RAD_KV_I4R_MAX_HD, (long long)g.head_dim, (long long)head_g);
         return RAD_E_UNSUPPORTED;
     }
     RadKVGroupDecl sd{};
-    sd.kind = RAD_KV_WINDOW;  sd.dtype = kvdt;  sd.window = sliding_win;
+    sd.kind = RAD_KV_WINDOW;  sd.dtype = kvdt_s;  sd.window = sliding_win;
     sd.n_head_kv = g.n_head_kv;  sd.head_dim = g.head_dim;
     m.kv_s = rad_decl_kv_group(b, nm.f("kv_sliding"), &sd);
     RadKVGroupDecl gd{};
-    gd.kind = RAD_KV_FULL;    gd.dtype = kvdt;  gd.window = 0;
+    gd.kind = RAD_KV_FULL;    gd.dtype = kvdt_g;  gd.window = 0;
     gd.n_head_kv = kv_g;      gd.head_dim = head_g;
     m.kv_g = rad_decl_kv_group(b, nm.f("kv_global"), &gd);
-    g.kv_dtype = rad_dtype_name(kvdt);
+    m.cs.kv_dtype = rad_dtype_name(kvdt_s);
+    m.cg.kv_dtype = rad_dtype_name(kvdt_g);
+    g.kv_dtype = rad_dtype_name(kvdt_g);
     if (m.kv_s == 0 || m.kv_g == 0) { fprintf(stderr, "radiance: gemma4: a KV group failed to declare\n"); return RAD_E_INVAL; }
+#ifdef RAD_OMNI_ONLY
+    if (kv_sink_tokens > 0 || kv_prokv_on) {
+        RadKVGroupDecl pd{};
+        pd.kind = RAD_KV_LINEAR;
+        pd.dtype = RAD_I32;
+        pd.n_head_kv = kv_g;
+        pd.state_dim[0] = RAD_PROKV_STATE_ROWS;
+        pd.state_dim[1] = head_g;
+        m.kv_prokv = rad_decl_kv_group(b, nm.f("kv_global_prokv"), &pd);
+        if (m.kv_prokv == 0) {
+            fprintf(stderr, "radiance: gemma4: kv_global_prokv state group failed to declare\n");
+            return RAD_E_INVAL;
+        }
+    }
+#endif
 
     /* ---- buffers. The two classes have different row widths, so they keep their own rows. */
     m.b_x  = decl_b(b, nm.f("x"), g.act_dtype, {g.max_tok, g.n_embd});
@@ -1705,6 +1892,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const Gemma4Attn::Wire& aw   = lay.global ? gw : sw;
         /* A KV-shared layer is not bound: the group's pages hold only the layers that write. */
         if (kv_src[(size_t)l] < 0) RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, kg));
+#ifdef RAD_OMNI_ONLY
+        if (lay.global && m.kv_prokv) {
+            RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_prokv));
+            lay.attn.kv_prokv  = m.kv_prokv;
+            lay.attn.n_sink    = kv_sink_tokens;
+            lay.attn.use_prokv = kv_prokv_on;
+        }
+#endif
         lay.attn.tree = tree_want;
         RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, cgeo, kg, aw, pre,
                                       lay.global ? &m.b_qkvg : &m.b_qkvs, kv_src[(size_t)l]));
@@ -2049,6 +2244,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              g.rank, g.world, (long long)g.n_layer, (long long)n_global,
              (long long)(g.n_layer - n_global), (long long)sliding_win,
               (long long)g.n_head, (long long)g.head_dim, (long long)g.n_head, (long long)head_g);
+#ifdef RAD_OMNI_ONLY
+    if (kv_sliding_bf16 || kv_sink_tokens > 0 || kv_prokv_on) {
+        rad_note(b, "kv policy: kv_sliding=%s, kv_global=%s, sink_tokens=%d, prokv=%s",
+                 m.cs.kv_dtype, m.cg.kv_dtype, kv_sink_tokens, kv_prokv_on ? "on" : "off");
+    }
+#endif
     if (kv_shared > 0) {
         int src_s = -1, src_f = -1;
         for (int64_t l = first_shared; l < g.n_layer; ++l)

@@ -75,6 +75,7 @@ struct Site {
     int32_t     n_modules = 0;       /* targeted sources */
     int32_t     max_rank = 0;
     bool        fwht128_input = false;          /* shrink reads row-major H128(x) int8 codes */
+    bool        i8_step_input = false;          /* shrink reads quant_act_i8 WMMA step-order codes */
     bool        parts_resolved = true;   /* false: the fused layout is decided by B rows at load */
     std::vector<SiteSource> sources;
     /* Per row part g of the weight (P = max(1, n_row_parts) entries): the part's rows in the
@@ -155,12 +156,15 @@ bool weight_targeted(const Program& prog, rad_weight w, const TargetSet& targets
  * matches nothing. */
 bool source_targeted(const Program& prog, const TargetSet& targets, const std::string& src);
 
-/* Is this op a LoRA-capable GEMM over weight handle `w` (as its `b` operand)? `why` says why not.
- * gemm_nt and gemm_nt_bias without `act` read plain activations, including when the kernel's
- * layout presents transformed stored weights in the plain basis. gemm_nt_q without pb1/pb2,
- * with K == the weight's K, and gemm_nt_q_bias require an untransformed weight, except that a
- * supported fwht128 INT8 / IQR (i8a8h) or asymmetric U4 (w4a8i8_asym) path adapts in the rotated
- * input basis, on a text model's token steps as on a generator's passes. */
+/* Is this op a LoRA-capable GEMM over weight handle `w` (as its `b` / `record` operand)? `why`
+ * says why not. gemm_nt and gemm_nt_bias without `act` read plain activations, including when the
+ * kernel's layout presents transformed stored weights in the plain basis. ktqi_dense and
+ * exl3i_dense (without row span or R16 row permutation) read plain activations directly when
+ * ktqi_actq / exl3i_actq is declined for targeted weights. gemm_nt_q without pb1/pb2, with K ==
+ * the weight's K, and gemm_nt_q_bias require an untransformed weight, except that a supported
+ * fwht128 INT8 / IQR (`i8a8h`) or asymmetric U4/U5 (`w4a8i8_asym` / `w5a8i8`) path adapts in the
+ * rotated input basis, and an untransformed `w4a8` / `w8a8` `gemm_nt_q` adapts in `quant_act_i8`'s
+ * WMMA step order, on a text model's token steps as on a generator's passes. */
 bool op_is_site(const Program& prog, const OpInfo& op, rad_weight* b_out, std::string* why);
 
 /* Every op that reads a targeted weight (any view of it) and is not a capable site over it. */

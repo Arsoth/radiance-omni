@@ -67,6 +67,26 @@ static const RadParamSpec kRadSp_24[] = { RAD_SP_I("M"), RAD_SP_CAP("N"), RAD_SP
 static const RadParamSpec kRadSp_25[] = { RAD_SP_I("M"), RAD_SP_I("head_dim"), RAD_SP_I("n_head"), RAD_SP_I("left"), RAD_SP_I("right"), RAD_SP_F("softcap"), RAD_SP_IO("cu_div"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_26[] = { RAD_SP_I("M"), RAD_SP_I("head_dim"), RAD_SP_I("kt"), RAD_SP_I("kh"), RAD_SP_I("kw"), RAD_SP_S("dtype"), RAD_SP_FO("scale") };
 static const RadParamSpec kRadSp_27[] = { RAD_SP_I("q_len"), RAD_SP_I("head_dim"), RAD_SP_I("gqa"), RAD_SP_ID("block_size"), RAD_SP_I("causal"), RAD_SP_I("window"), RAD_SP_S("q_dtype"), RAD_SP_S("kv_dtype"), RAD_SP_FO("scale"), RAD_SP_IO("max_ctx"), RAD_SP_IO("n_head"), RAD_SP_IO("max_seqs"), RAD_SP_IO("prefill_fp8") };
+#ifdef RAD_OMNI_ONLY
+static const RadParamSpec kRadSp_attn_paged_prokv[] = {
+    RAD_SP_I("q_len"), RAD_SP_I("head_dim"), RAD_SP_I("gqa"), RAD_SP_ID("block_size"),
+    RAD_SP_I("causal"), RAD_SP_I("window"), RAD_SP_S("q_dtype"), RAD_SP_S("kv_dtype"),
+    RAD_SP_FO("scale"), RAD_SP_IO("max_ctx"), RAD_SP_IO("n_head"), RAD_SP_IO("max_seqs"),
+    RAD_SP_IO("n_sink"), RAD_SP_IO("prokv"), RAD_SP_FO("theta"), RAD_SP_FO("rope_scale"),
+    RAD_SP_IO("rotary_dim"), RAD_SP_SO("ladder")
+};
+static const RadParamSpec kRadSp_gemma4_prokv_update[] = {
+    RAD_SP_I("M"), RAD_SP_I("head_dim"), RAD_SP_I("n_head_kv"), RAD_SP_F("eps"),
+    RAD_SP_FO("wadd"), RAD_SP_IO("n_sink"), RAD_SP_IO("prokv"), RAD_SP_S("dtype")
+};
+static const RadParamSpec kRadSp_gemma4_prokv_qnr_store[] = {
+    RAD_SP_I("M"), RAD_SP_I("head_dim"), RAD_SP_I("n_head"), RAD_SP_I("n_head_kv"),
+    RAD_SP_F("theta"), RAD_SP_F("eps"), RAD_SP_FO("scale"), RAD_SP_SO("mode"),
+    RAD_SP_IO("rotary_dim"), RAD_SP_SO("ladder"), RAD_SP_FO("wadd"), RAD_SP_FO("q_mult"),
+    RAD_SP_IO("v_from_k"), RAD_SP_S("dtype"), RAD_SP_IO("v_norm"), RAD_SP_I("block_size"),
+    RAD_SP_S("kv_dtype"), RAD_SP_IO("n_sink"), RAD_SP_IO("prokv")
+};
+#endif
 static const RadParamSpec kRadSp_28[] = { RAD_SP_I("q_len"), RAD_SP_I("head_dim"), RAD_SP_I("gqa"), RAD_SP_I("block_size"), RAD_SP_I("causal"), RAD_SP_I("window"), RAD_SP_S("q_dtype"), RAD_SP_S("kv_dtype"), RAD_SP_FO("scale"), RAD_SP_IO("max_ctx"), RAD_SP_IO("n_head"), { "max_seqs", RAD_P_INT, RAD_OPTIONAL, RAD_PROLE_CAPACITY }, RAD_SP_I("group"), RAD_SP_S("act") };
 static const RadParamSpec kRadSp_29[] = { RAD_SP_I("q_len"), RAD_SP_I("head_dim"), RAD_SP_I("gqa"), RAD_SP_ID("block_size"), RAD_SP_I("causal"), RAD_SP_I("window"), RAD_SP_S("q_dtype"), RAD_SP_S("kv_dtype"), RAD_SP_FO("scale"), RAD_SP_IO("max_ctx"), RAD_SP_IO("n_head"), RAD_SP_IO("max_seqs"), RAD_SP_IO("prefill_fp8"), RAD_SP_I("d_rel"), RAD_SP_I("extent") };
 static const RadParamSpec kRadSp_30[] = { RAD_SP_I("M"), RAD_SP_I("heads"), RAD_SP_I("head_dim"), RAD_SP_I("block_size"), RAD_SP_I("n_seq"), RAD_SP_I("causal"), RAD_SP_FO("scale"), RAD_SP_S("dtype") };
@@ -442,6 +462,27 @@ static const RadOperandSpec kRadSo_28[] = { RAD_SO_IN("q"), RAD_SO_IN("kv_cache"
 static const RadOperandSpec kRadSo_29[] = { RAD_SO_IN("q"), RAD_SO_IN("kv_cache"), RAD_SO_IN("block_table"), RAD_SO_IN("seqused"), RAD_SO_INO("k_descale"), RAD_SO_INO("v_descale"), RAD_SO_INO("cu_seqlens"), RAD_SO_OUT("out"), RAD_SO_IN("gate"), RAD_SO_OUT("q8"), RAD_SO_OUT("q8_scale") };
 static const RadOperandSpec kRadSo_30[] = { RAD_SO_IN("q"), RAD_SO_IN("kv_cache"), RAD_SO_IN("block_table"), RAD_SO_IN("seqused"), RAD_SO_INO("k_descale"), RAD_SO_INO("v_descale"), RAD_SO_INO("cu_seqlens"), RAD_SO_OUT("out"), RAD_SO_OUT("lse") };
 static const RadOperandSpec kRadSo_31[] = { RAD_SO_IN("q"), RAD_SO_IN("kv_cache"), RAD_SO_IN("block_table"), RAD_SO_IN("seqused"), RAD_SO_INO("k_descale"), RAD_SO_INO("v_descale"), RAD_SO_INO("cu_seqlens"), RAD_SO_OUT("out"), RAD_SO_IN("spec_parent") };
+#ifdef RAD_OMNI_ONLY
+static const RadOperandSpec kRadSo_attn_paged_prokv[] = {
+    RAD_SO_IN("q"), RAD_SO_IN("kv_cache"), RAD_SO_IN("block_table"), RAD_SO_IN("seqused"),
+    RAD_SO_INO("k_descale"), RAD_SO_INO("v_descale"), RAD_SO_INO("cu_seqlens"), RAD_SO_OUT("out"),
+    RAD_SO_IN("state_index"), RAD_SO_IN("prokv_state")
+};
+static const RadOperandSpec kRadSo_attn_paged_prokv_tree[] = {
+    RAD_SO_IN("q"), RAD_SO_IN("kv_cache"), RAD_SO_IN("block_table"), RAD_SO_IN("seqused"),
+    RAD_SO_INO("k_descale"), RAD_SO_INO("v_descale"), RAD_SO_INO("cu_seqlens"), RAD_SO_OUT("out"),
+    RAD_SO_IN("spec_parent"), RAD_SO_IN("state_index"), RAD_SO_IN("prokv_state")
+};
+static const RadOperandSpec kRadSo_gemma4_prokv_update[] = {
+    RAD_SO_IN("k"), RAD_SO_WGT("k_w"), RAD_SO_IN("positions"), RAD_SO_IN("cu_seqlens"),
+    RAD_SO_IN("state_index"), RAD_SO_IO("prokv_state")
+};
+static const RadOperandSpec kRadSo_gemma4_prokv_qnr_store[] = {
+    RAD_SO_IO("q"), RAD_SO_IO("k"), RAD_SO_IO("v"), RAD_SO_IN("positions"),
+    RAD_SO_WGT("q_w"), RAD_SO_WGT("k_w"), RAD_SO_IN("slot_mapping"), RAD_SO_IO("kv_cache"),
+    RAD_SO_IN("cu_seqlens"), RAD_SO_IN("seqused"), RAD_SO_IN("state_index"), RAD_SO_IO("prokv_state")
+};
+#endif
 static const RadOperandSpec kRadSo_32[] = { RAD_SO_IN("q"), RAD_SO_IN("kv_cache"), RAD_SO_IN("block_table"), RAD_SO_IN("seqused"), RAD_SO_INO("k_descale"), RAD_SO_INO("v_descale"), RAD_SO_INO("cu_seqlens"), RAD_SO_OUT("out"), RAD_SO_OUT("q8"), RAD_SO_OUT("q8_scale") };
 static const RadOperandSpec kRadSo_33[] = { RAD_SO_IN("q"), RAD_SO_IN("kv_cache"), RAD_SO_IN("block_table"), RAD_SO_IN("seqused"), RAD_SO_INO("k_descale"), RAD_SO_INO("v_descale"), RAD_SO_INO("cu_seqlens"), RAD_SO_IN("r"), RAD_SO_WGT("rel_proj"), RAD_SO_IN("sink"), RAD_SO_OUT("out") };
 static const RadOperandSpec kRadSo_34[] = { RAD_SO_IN("q"), RAD_SO_IN("kv_cache"), RAD_SO_IN("block_table"), RAD_SO_IN("seqused"), RAD_SO_INO("k_descale"), RAD_SO_INO("v_descale"), RAD_SO_INO("cu_seqlens"), RAD_SO_WGT("sinks"), RAD_SO_OUT("out") };
@@ -864,6 +905,10 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "attn_paged_gate_had_quant", RAD_SCH_ARR(kRadSp_28), RAD_SCH_ARR(kRadSo_29), "attn_paged_gate_quant with gate_had_quant_i8g as the quantiser: int8 codes of the gated bf16 product behind a `group`-wide Hadamard, for an out projection stored rotated (dtype i8a8h); `out` holds the unrotated product." },
     { "attn_paged_gate_quant", RAD_SCH_ARR(kRadSp_28), RAD_SCH_ARR(kRadSo_29), "attn_paged followed by gate_quant_fp8 over its output, in the split-KV merge: each merged (token, head) row is gated, rounded, written to `out` and quantised to E4M3 with one scale per 128 columns into `q8` / `q8_scale`." },
     { "attn_paged_lse", RAD_SCH_ARR(kRadSp_27), RAD_SCH_ARR(kRadSo_30), "attn_paged also emitting each (row, head) natural-log softmax normaliser `lse` [rows, q_heads] f32 (-inf when no key is visible), so a downstream merge can combine paged context attention with ephemeral intra-block keys exactly." },
+#ifdef RAD_OMNI_ONLY
+    { "attn_paged_prokv", RAD_SCH_ARR(kRadSp_attn_paged_prokv), RAD_SCH_ARR(kRadSo_attn_paged_prokv), "OMNI-ONLY: pitched-q paged attention with lossless bf16 <bos> sink tokens (pos < n_sink) and PRO-KV (arXiv:2612.19709) pre-RoPE K centering + V centering restoration from per-sequence prokv_state." },
+    { "attn_paged_prokv_tree", RAD_SCH_ARR(kRadSp_attn_paged_prokv), RAD_SCH_ARR(kRadSo_attn_paged_prokv_tree), "OMNI-ONLY: attn_paged_prokv with tree-verify spec_parent mask (rad_drafter_tree)." },
+#endif
     { "attn_paged_qrow", RAD_SCH_ARR(kRadSp_27), RAD_SCH_ARR(kRadSo_28), "attn_paged, parameter for parameter and value for value, with q read at its own row pitch: a column slice of a wider row -- the q part of a fused [q|k|v] projection -- read where it lies rather than lifted into a dense block first." },
     { "attn_paged_qrow_ahead", RAD_SCH_ARR(kRadSp_27), RAD_SCH_ARR(kRadSo_28), "attn_paged_ahead with q read at its own row pitch, as attn_paged_qrow." },
     { "attn_paged_qrow_tree", RAD_SCH_ARR(kRadSp_27), RAD_SCH_ARR(kRadSo_31), "attn_paged_qrow over a tree verify (rad_drafter_tree): spec_parent is -2 for an ordinary causal row, else the row's parent's index within its sequence's rows (-1 for the block's first row). Inside the block such a row sees itself and its ancestors only, and its window is measured from the block's first position plus its depth." },
@@ -1003,6 +1048,10 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "gemm_nt_q_quant_fp8", RAD_SCH_ARR(kRadSp_131), RAD_SCH_ARR(kRadSo_140), "gemm_nt_q over an [N, K] quantised weight with quant_act_fp8 in the epilogue: the product is rounded to bf16 (written to optional out_bf16 when bound) and quantised per out_group columns to E4M3 codes and f32 scales (power-of-two ceil scales when ue8m0 is nonzero)." },
     { "gemm_nt_q_relu2_had_i8g", RAD_SCH_ARR(kRadSp_132), RAD_SCH_ARR(kRadSo_140), "gemm_nt_q over an [N, K] quantised weight with relu2_clamped_had_quant_i8g in the epilogue: the product is rounded to bf16, passed through max(limit * tanh(x / limit), 0)^2 rounded to bf16 (written to optional out_bf16 when bound), rotated by a width-128 Walsh-Hadamard transform, and quantised to per-group symmetric int8 codes and f32 scales." },
     { "gemm_nt_q_short", RAD_SCH_ARR(kRadSp_126), RAD_SCH_ARR(kRadSo_138), "Narrow fp8 GEMM (M <= 16) for short-prompt decode, unsplit K." },
+#ifdef RAD_OMNI_ONLY
+    { "gemma4_prokv_qnr_store", RAD_SCH_ARR(kRadSp_gemma4_prokv_qnr_store), RAD_SCH_ARR(kRadSo_gemma4_prokv_qnr_store), "OMNI-ONLY: Gemma-4 global-layer qkv_norm_rope with lossless bf16 <bos> sink capture (pos < n_sink), PRO-KV pre-RoPE K centering & V centering, and paged KV store (bf16/i8/i4r/i6r/i6-4r)." },
+    { "gemma4_prokv_update", RAD_SCH_ARR(kRadSp_gemma4_prokv_update), RAD_SCH_ARR(kRadSo_gemma4_prokv_update), "OMNI-ONLY: freeze per-sequence Gemma-4 global-layer PRO-KV means mu_V = mean(rmsnorm_p(K_raw)) and mu_K = mu_V * w_kn over pos >= n_sink of the first prompt chunk (no-op once frozen)." },
+#endif
     { "givens_dense_quant", RAD_SCH_ARR(kRadSp_133), RAD_SCH_ARR(kRadSo_143), "ParoQuant's activation quantiser with the rotation as a dense per-group matrix: y = T (x / rscale) for each of `parts` rotated copies, T the [128, 128] f16 matrix a (part, 128-column group) that its Givens stages compose to, then the block-scaled quantiser `out` names (\\\"i8\\\": scale amax / 127, round to nearest; \\\"fp8\\\": E4M3, amax / 448). q is [M, parts * n] and scale [M, parts * n / group]; tdense is [parts * n, 128]. The same activation as the sequential rotation, up to the f16 rounding of T." },
     { "givens_rotate", RAD_SCH_ARR(kRadSp_134), RAD_SCH_ARR(kRadSo_144), "ParoQuant's rotation without a quantiser: y = x / rscale rotated by `stages` rounds of Givens pairs, `parts` copies side by side ([M, parts * n]) in y's own dtype. For a weight whose GEMM reads a 16-bit activation. `group` is the width a pair stays inside." },
     { "gram_accum", RAD_SCH_ARR(kRadSp_135), RAD_SCH_ARR(kRadSo_145), "h[k1][k2] += sum over rows m of dequant(a)[m][k1] * dequant(a)[m][k2], in f32. The second moment of a layer's real input over a calibration corpus -- the Hessian a GPTQ packer needs. dequant(a) is a * a_scale for fp8a8 and `a` itself for bf16, which passes no a_scale. `h` is [n, n] and INOUT: it is READ and added to, not stored. NOT gemm_nt with a transposed operand; that op contracts the last axis of both sides and this one contracts the first." },

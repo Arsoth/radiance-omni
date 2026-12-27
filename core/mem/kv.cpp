@@ -214,7 +214,10 @@ int KVManager::plan_groups(const std::vector<KVGroupInfo>& groups, const Config&
                  * copies so tree compaction is untouched). The engine zeroes all copies when
                  * handed out (a zero factor replays as the identity) and makes state_index wide
                  * enough to name them. */
-                if (cfg.n_spec > 0) {
+                /* Non-recurrent RAD_I32 per-sequence metadata groups (e.g. Gemma-4 PRO-KV / sink
+                 * state) never use GDN/GDP anchor replay factors, so keep state_copies = 1 even
+                 * under speculation (avoids 2x state VRAM and prevents ADV_POOL_ANCHOR capture). */
+                if (cfg.n_spec > 0 && g.decl.dtype != RAD_I32) {
                     int64_t fac_copies = 1;
                     if (g.anchor_rec_per_slot > 0 && g.anchor_max_factor_copies > 1) {
                         fac_copies = ceil_div(1 + (int64_t)cfg.n_spec, g.anchor_rec_per_slot);
