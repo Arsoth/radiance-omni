@@ -2917,6 +2917,374 @@ TEST(encoder_passes_interleave_with_running_decode_sequences) {
     CHECK(!f.sch.encodes_pending());
 }
 
+/* Fix 3 (v3.3.0): Encoder yield invariants while text agents are actively decoding:
+ *   1. Cache-hit passes (patches == 0) never trigger spurious decode-interleave stalls.
+ *   2. Fast GPU encoder passes (pass_s < ema_decode_s_) under auto interleave still yield >= 1
+ *      decode step instead of truncating interleave_steps_for() to 0.
+ *   3. Even with --prefill-interleave 0 (non-deterministic), consecutive GPU encoder passes yield
+ *      at least 1 decode step while sequences are actively decoding; --deterministic preserves 0. */
+TEST(v330_encoder_yield_floor_and_cache_hit_passthrough) {
+    /* 1 & 2: auto prefill_interleave with slow decode EMA (0.20s) and fast ViT pass (0.04s). */
+    {
+        Fixture f;
+        f.build();
+        f.cfg.prefill_interleave = -1;
+        f.cfg.prefill_interleave_share = 0.25;
+        CHECK_OK(f.start());
+        f.submit(4, /*max_tokens=*/16);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(10);
+        f.sch.note_step_cost(/*chunk=*/false, 0.20);
+
+        std::shared_ptr<mm::Item> ia, ib;
+        f.submit_unencoded(160, 8, &ia);
+        f.submit_unencoded(160, 8, &ib);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(11);
+
+        /* Pure cache hit (patches == 0) MUST NOT stall subsequent encodes. */
+        std::vector<std::shared_ptr<mm::Item>> items;
+        f.sch.take_encodes(&items);
+        REQUIRE_EQ(items.size(), 2u);
+        std::vector<std::shared_ptr<mm::Item>> rest = items;
+        f.sch.requeue_encodes(&rest);
+        f.sch.encodes_done(/*items=*/0, /*patches=*/0, 0.001);
+        CHECK(f.sch.encode_due());
+
+        /* Fast GPU pass (0.04s vs 0.20s decode EMA -> share*0.04/0.20 = 0.05 -> floor 1 step!). */
+        f.sch.take_encodes(&items);
+        REQUIRE_EQ(items.size(), 2u);
+        ia->encoded = true;
+        rest = { items[1] };
+        f.sch.requeue_encodes(&rest);
+        f.sch.encodes_done(/*items=*/1, /*patches=*/256, 0.04);
+        CHECK(!f.sch.encode_due());
+
+        /* One decode step drains the yield and allows ib to encode. */
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(12);
+        CHECK(f.sch.encode_due());
+    }
+
+    /* 3: prefill_interleave == 0 yields 1 decode step when non-deterministic, 0 when deterministic. */
+    for (bool det : { false, true }) {
+        Fixture f;
+        f.build();
+        f.cfg.prefill_interleave = 0;
+        f.cfg.deterministic = det;
+        CHECK_OK(f.start());
+        f.submit(4, /*max_tokens=*/16);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(20);
+
+        std::shared_ptr<mm::Item> ia, ib;
+        f.submit_unencoded(160, 8, &ia);
+        f.submit_unencoded(160, 8, &ib);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(21);
+
+        std::vector<std::shared_ptr<mm::Item>> items;
+        f.sch.take_encodes(&items);
+        REQUIRE_EQ(items.size(), 2u);
+        ia->encoded = true;
+        std::vector<std::shared_ptr<mm::Item>> rest{ items[1] };
+        f.sch.requeue_encodes(&rest);
+        f.sch.encodes_done(/*items=*/1, /*patches=*/256, 0.10);
+        if (det) {
+            CHECK(f.sch.encode_due());
+        } else {
+            CHECK(!f.sch.encode_due());
+            REQUIRE(f.sch.step() != nullptr);
+            f.commit_plain(22);
+            CHECK(f.sch.encode_due());
+        }
+    }
+
+    /* 4 (P0-2): prefill_interleave == 0 && mixed_step_target_ms == 0 preserves enc_yield_left_
+     * across steps with no decode rows while a decoding sequence is still live, decrements on
+     * an actual decode step (n_seq_decode > 0), and clears immediately if all decoders exit! */
+    {
+        Fixture f;
+        f.build(4096, 64, /*max_tok=*/64, 4096, /*windowed=*/false, /*linear=*/false);
+        f.cfg.prefill_interleave = 0;
+        f.cfg.mixed_step_target_ms = 0;
+        CHECK_OK(f.start());
+        const uint64_t dec_id = f.submit(2, /*max_tokens=*/16);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(30); /* dec_id is now decoding! */
+
+        std::shared_ptr<mm::Item> ia, ib;
+        f.submit_unencoded(160, 8, &ia);
+        f.submit_unencoded(160, 8, &ib);
+        REQUIRE(f.sch.step() != nullptr);
+        f.commit_plain(31);
+
+        std::vector<std::shared_ptr<mm::Item>> items;
+        f.sch.take_encodes(&items);
+        REQUIRE_EQ(items.size(), 2u);
+        ia->encoded = true;
+        std::vector<std::shared_ptr<mm::Item>> rest{ items[1] };
+        f.sch.requeue_encodes(&rest);
+        f.sch.encodes_done(/*items=*/1, /*patches=*/256, 0.10);
+        CHECK(!f.sch.encode_due());
+
+        /* Real decode step drains enc_yield_left_ via plan_.n_seq_decode > 0 even when
+         * prefill_interleave == 0 && mixed_step_target_ms == 0! */
+        const RadBatch* b_dec = f.sch.step();
+        REQUIRE(b_dec != nullptr);
+        CHECK(b_dec->n_seq_decode > 0);
+        f.commit_plain(32);
+        CHECK(f.sch.encode_due());
+
+        /* If all decoding sequences are cancelled while enc_yield_left_ is armed, the next step
+         * sees !has_decoding_locked() and releases the yield cleanly. */
+        f.sch.take_encodes(&items);
+        REQUIRE_EQ(items.size(), 1u);
+        rest = items;
+        f.sch.requeue_encodes(&rest);
+        f.sch.encodes_done(/*items=*/0, /*patches=*/128, 0.10);
+        CHECK(!f.sch.encode_due());
+        CHECK_OK(f.sch.cancel(dec_id));
+        const RadBatch* b_after = f.sch.step();
+        if (b_after) f.commit_plain(33);
+        CHECK(f.sch.encode_due());
+    }
+
+    /* 5 (P1-2 / Fix 2): BatchBuilder::device_bytes omits encoder pixel/coord/cu staging for peer
+     * ranks when enc_rank0_only_peer is true. */
+    {
+        Fixture f;
+        f.build();
+        f.prog.encoder.modalities = RAD_MM_IMAGE;
+        f.prog.encoder.max_patches = 4096;
+        f.prog.encoder.patch_dim = 768;
+        f.prog.encoder.merge = 4;
+        f.prog.encoder.n_embd = 2048;
+        const int64_t r0_bytes = BatchBuilder::device_bytes(f.prog, f.cfg, f.kv.geom, false);
+        const int64_t r1_bytes = BatchBuilder::device_bytes(f.prog, f.cfg, f.kv.geom, true);
+        CHECK(r0_bytes > r1_bytes);
+        CHECK(r1_bytes > 0);
+    }
+}
+
+/* Bug 1 (v3.3.0 live R9700 Gate 2): BatchBuilder::build_encoder() MUST populate RadBatch::enc
+ * from the active parts' actual modality bitmask (not the encoder's combined declared
+ * modalities!), so compressed-video towers (e.g. Muse-16GB with RAD_MM_IMAGE | RAD_MM_VIDEO and
+ * video_pool > 1) receive RAD_MM_IMAGE for image passes and RAD_MM_VIDEO for video passes. */
+TEST(v330_build_encoder_sets_actual_pass_modality_and_splits_image_video) {
+    Fixture f;
+    f.build();
+    f.prog.encoder.modalities  = RAD_MM_IMAGE | RAD_MM_VIDEO;
+    f.prog.encoder.max_patches = 256;
+    f.prog.encoder.patch_dim   = 64;
+    f.prog.encoder.merge       = 4;
+    f.prog.encoder.n_embd      = 128;
+    f.prog.audio_encoder.modalities  = RAD_MM_AUDIO;
+    f.prog.audio_encoder.max_patches = 128;
+    f.prog.audio_encoder.patch_dim   = 64;
+    f.prog.audio_encoder.merge       = 2;
+    f.prog.audio_encoder.n_embd      = 128;
+
+    auto make_item = [&](mm::Kind kind, int32_t gh, int32_t gw, int32_t n_seg = 1) {
+        auto it = std::make_shared<mm::Item>();
+        it->kind = kind;
+        it->grid_t = n_seg;
+        it->grid_h = gh;
+        it->grid_w = gw;
+        it->n_seg = n_seg;
+        it->patch_dim = 64;
+        it->n_patch = (int64_t)n_seg * gh * gw;
+        it->seg_rows = (gh * gw) / 4;
+        it->rows_h = gh / 2;
+        it->rows_w = gw / 2;
+        it->pixels.assign((size_t)(it->n_patch * it->patch_dim), 0x3c00u);
+        return it;
+    };
+
+    /* 1. Multi-rank TP=2 BatchBuilder with rank0_only=true:
+     *    - Image-only pass on IMAGE|VIDEO encoder sets B.enc == RAD_MM_IMAGE (NOT IMAGE|VIDEO!),
+     *      and peer rank 1 gets B.enc == 0.
+     *    - Video-only pass sets B.enc == RAD_MM_VIDEO.
+     *    - Audio-only pass on AUDIO encoder sets B.enc == RAD_MM_AUDIO.
+     *    - Unsupported modality (Video on IMAGE-only encoder) is rejected (returns nullptr). */
+    BatchBuilder bb;
+    bb.set_enc_rank0_only(true);
+    ChunkGeometry geo;
+    REQUIRE_EQ(chunk_geometry_resolve(f.prog, f.cfg, &geo), RAD_OK);
+    std::vector<BatchBuilder::RankIO> rios{
+        { 0, nullptr, &f.prog },
+        { 0, nullptr, &f.prog },
+    };
+    REQUIRE_EQ(bb.init(f.prog, f.cfg, geo, f.kv.geom, rios), RAD_OK);
+
+    auto img = make_item(mm::Kind::Image, 8, 4, 1);
+    auto vid = make_item(mm::Kind::Video, 8, 4, 1);
+    auto aud = make_item(mm::Kind::Audio, 4, 4, 1);
+
+    const RadBatch* b_img = bb.build_encoder({ { img.get(), 0, 1 } }, 1, f.prog.encoder, true);
+    REQUIRE(b_img != nullptr);
+    CHECK_EQ(b_img->enc, (int32_t)RAD_MM_IMAGE);
+    CHECK_EQ(b_img->enc_n_patch, 32);
+    REQUIRE(bb.batch_for(1) != nullptr);
+    CHECK_EQ(bb.batch_for(1)->enc, 0);
+
+    const RadBatch* b_vid = bb.build_encoder({ { vid.get(), 0, 1 } }, 2, f.prog.encoder, true);
+    REQUIRE(b_vid != nullptr);
+    CHECK_EQ(b_vid->enc, (int32_t)RAD_MM_VIDEO);
+    CHECK_EQ(b_vid->enc_n_patch, 32);
+    CHECK_EQ(bb.batch_for(1)->enc, 0);
+
+    const RadBatch* b_aud = bb.build_encoder({ { aud.get(), 0, 1 } }, 3, f.prog.audio_encoder, true);
+    REQUIRE(b_aud != nullptr);
+    CHECK_EQ(b_aud->enc, (int32_t)RAD_MM_AUDIO);
+
+    RadEncoderDecl img_only_enc = f.prog.encoder;
+    img_only_enc.modalities = RAD_MM_IMAGE;
+    CHECK(bb.build_encoder({ { vid.get(), 0, 1 } }, 4, img_only_enc, true) == nullptr);
+
+    /* Null item and mixed Image + Video parts in a single build_encoder() call are rejected upfront. */
+    CHECK(bb.build_encoder({ { nullptr, 0, 1 } }, 5, f.prog.encoder, true) == nullptr);
+    CHECK(bb.build_encoder({ { img.get(), 0, 1 }, { vid.get(), 0, 1 } }, 6, f.prog.encoder, true) == nullptr);
+
+    /* 2. Mixed Image + Video + Image queue: pass-kind separation mirrors Engine::run_encodes()
+     *    including the FIFO kind-transition break (`if (!out->empty()) break;`), so Pass 1 runs
+     *    ONLY img1 (NOT img1+img2 jumping over vid!), Pass 2 runs vid, and Pass 3 runs img2. */
+    auto img2 = make_item(mm::Kind::Image, 8, 4, 1);
+    std::vector<std::shared_ptr<mm::Item>> queue{ img, vid, img2 };
+    std::vector<BatchBuilder::EncoderPart> pass1_parts, pass2_parts, pass3_parts;
+    auto collect_pass = [&](std::vector<std::shared_ptr<mm::Item>>& q,
+                            std::vector<BatchBuilder::EncoderPart>* out) {
+        out->clear();
+        mm::Item* first = nullptr;
+        for (auto& p : q) if (p && !p->encoded) { first = p.get(); break; }
+        if (!first) return;
+        const mm::Kind pk = first->kind;
+        for (auto& p : q) {
+            if (!p || p->encoded) continue;
+            if (p->kind != pk) {
+                if (!out->empty()) break;
+                continue;
+            }
+            out->push_back({ p.get(), 0, p->n_seg });
+        }
+    };
+    collect_pass(queue, &pass1_parts);
+    REQUIRE_EQ(pass1_parts.size(), 1u);
+    CHECK_EQ(pass1_parts[0].item, img.get());
+    const RadBatch* bp1 = bb.build_encoder(pass1_parts, 7, f.prog.encoder, true);
+    REQUIRE(bp1 != nullptr);
+    CHECK_EQ(bp1->enc, (int32_t)RAD_MM_IMAGE);
+    img->encoded = true;
+
+    collect_pass(queue, &pass2_parts);
+    REQUIRE_EQ(pass2_parts.size(), 1u);
+    CHECK_EQ(pass2_parts[0].item, vid.get());
+    const RadBatch* bp2 = bb.build_encoder(pass2_parts, 8, f.prog.encoder, true);
+    REQUIRE(bp2 != nullptr);
+    CHECK_EQ(bp2->enc, (int32_t)RAD_MM_VIDEO);
+    vid->encoded = true;
+
+    collect_pass(queue, &pass3_parts);
+    REQUIRE_EQ(pass3_parts.size(), 1u);
+    CHECK_EQ(pass3_parts[0].item, img2.get());
+    const RadBatch* bp3 = bb.build_encoder(pass3_parts, 9, f.prog.encoder, true);
+    REQUIRE(bp3 != nullptr);
+    CHECK_EQ(bp3->enc, (int32_t)RAD_MM_IMAGE);
+    img2->encoded = true;
+
+    bb.fini();
+}
+
+/* Fix 4 / Ergo P1 #4 / Neon R2 P1-1: Bounded sliding-window admission guard prevents
+ * oversubscribing a scaled hybrid SWA+Global kv_sliding pool even with default
+ * prefill_room_gate == false, reserves active multi-chunk prefill headroom (step_blocks), and
+ * caps idle burst admission via took_ without ever blocking a lone long prompt on an idle engine. */
+TEST(v330_hybrid_swa_admission_guard_prevents_oversubscription) {
+    /* 1. Default prefill_room_gate == false with short concurrent prompts:
+     *    Group 1: RAD_KV_WINDOW (window=64, bs=16 -> win_blocks=5, win_cap=6 blocks/seq).
+     *    13 total blocks holds 2 concurrent windows (12 <= 13), 3rd needs 18 > 13 and waits! */
+    {
+        Fixture f;
+        f.build(/*blocks=*/256, /*states=*/16, /*max_tok=*/128, /*max_ctx=*/512,
+                /*windowed=*/true, /*linear=*/false);
+        f.cfg.prefill_interleave = 0;
+        f.cfg.prefill_room_gate  = false; /* default off! */
+        f.cfg.prefix_cache       = false;
+        REQUIRE_EQ(f.kv.geom.g.size(), 2u);
+        REQUIRE_EQ(f.kv.geom.g[1].kind, RAD_KV_WINDOW);
+        f.kv.total[1] = 13;
+        f.kv.refcnt[1].assign(13, 0);
+        f.kv.freelist[1].clear();
+        for (int64_t b = 12; b >= 0; --b) f.kv.freelist[1].push_back((int32_t)b);
+        CHECK_OK(f.start());
+
+        f.submit(64, /*max_tokens=*/4);
+        f.submit(64, /*max_tokens=*/4);
+        f.submit(64, /*max_tokens=*/4);
+        f.submit(64, /*max_tokens=*/4);
+        const RadBatch* b = f.sch.step();
+        REQUIRE(b != nullptr);
+        const SchedMetrics m = f.sch.metrics();
+        CHECK(m.running <= 2);
+        CHECK(m.queue_depth >= 2);
+        CHECK_EQ(m.preemptions, 0);
+        f.commit_plain(40);
+    }
+
+    /* 2. Multi-chunk long prompts (> window) with prefill_room_gate == false reserve step_blocks
+     *    chunk slack so concurrent long prefills do not trigger preemption storms! */
+    {
+        Fixture f;
+        f.build(/*blocks=*/256, /*states=*/16, /*max_tok=*/128, /*max_ctx=*/512,
+                /*windowed=*/true, /*linear=*/false);
+        f.cfg.prefill_interleave = 0;
+        f.cfg.prefill_room_gate  = false;
+        f.cfg.prefix_cache       = false;
+        /* win_cap=6/seq, step_blocks=128/16=8 -> 1 long seq needs 6+8=14, 2 long seqs need 20.
+         * With 16 blocks, 1st long prompt admits cleanly (idle), 2nd waits instead of preempting! */
+        f.kv.total[1] = 16;
+        f.kv.refcnt[1].assign(16, 0);
+        f.kv.freelist[1].clear();
+        for (int64_t b = 15; b >= 0; --b) f.kv.freelist[1].push_back((int32_t)b);
+        CHECK_OK(f.start());
+
+        f.submit(192, /*max_tokens=*/4);
+        f.submit(192, /*max_tokens=*/4);
+        const RadBatch* b = f.sch.step();
+        REQUIRE(b != nullptr);
+        const SchedMetrics m = f.sch.metrics();
+        CHECK_EQ(m.running, 1);
+        CHECK_EQ(m.queue_depth, 1);
+        CHECK_EQ(m.preemptions, 0);
+        f.commit_plain(41);
+    }
+
+    /* 3. Short prompts (16 tok) with large max_tokens (256 > window) reserve full steady-state
+     *    win_cap = 6 blocks/seq so concurrent admissions cannot over-admit and preempt mid-decode! */
+    {
+        Fixture f;
+        f.build(/*blocks=*/256, /*states=*/16, /*max_tok=*/128, /*max_ctx=*/512,
+                /*windowed=*/true, /*linear=*/false);
+        f.cfg.prefill_interleave = 0;
+        f.cfg.prefill_room_gate  = false;
+        f.cfg.prefix_cache       = false;
+        f.kv.total[1] = 13;
+        f.kv.refcnt[1].assign(13, 0);
+        f.kv.freelist[1].clear();
+        for (int64_t b = 12; b >= 0; --b) f.kv.freelist[1].push_back((int32_t)b);
+        CHECK_OK(f.start());
+
+        for (int i = 0; i < 5; ++i) f.submit(16, /*max_tokens=*/256);
+        const RadBatch* b = f.sch.step();
+        REQUIRE(b != nullptr);
+        const SchedMetrics m = f.sch.metrics();
+        CHECK(m.running <= 2);
+        CHECK(m.queue_depth >= 3);
+        CHECK_EQ(m.preemptions, 0);
+        f.commit_plain(42);
+    }
+}
+
 TEST(cancelled_multimodal_request_prunes_queued_and_requeued_encodes) {
     Fixture f;
     f.build();

@@ -6,13 +6,14 @@
 
 > **Release `v3.2.0`:** **Radiance Omni `v3.2.0`** ships **asymmetric Hadamard-rotated `i6-4r` KV cache** across AMD RDNA4 (`1,623/1,623` `r4d_selftest` PASS) and unified **NVIDIA Ada `sm_89` + Blackwell `sm_120`** (`599/599` `bw_selftest` PASS on RTX PRO 6000 & L40S, single `:cuda-v3.2.0` image + live host-RAM sparse-KV streaming), the **16 GB Hessian-calibrated `Muse-Glimmer-1.5-30B` SuperQuant** (`+29.6%` `c=1`, `219K` ctx on 16 GB), **native C++ in-runtime `omni_5` tools (`0` Python proxy procs, `0/1,324` Qwen4 Sealed-Vault truncations)**, **`tlwu` DFlash2 `d=3`** for NemoChonk-Nano-95B (`-1.01 GiB`, `+29.2%` KV cap), **`incoai` DFlash2 `hc_mean`** for Qwen3.8-Flash-Next (`+54.8%` `c=4`, `+37.0%` `64K` prefill), **`Gemma-4-31B-it` public 2-profile `.omni` debut**, tiny **`< 8 MiB` `.omnipatch` delta updaters**, and **Zero-Docker Linux `.tar.zst` / `.deb` packages** — all built on upstream **`StillDeadcode/radiance`** and community contributors with full attribution. See **[`docs/RELEASE_NOTES_v3.2.0.md`](docs/RELEASE_NOTES_v3.2.0.md)** and [`NOTICE`](NOTICE).
 
-> **Quick Install (Zero-Docker Native Linux Bundles OR Prebuilt Docker Containers — No Compiling Required):**
-> - **Zero-Docker Native Linux (`.tar.zst` / `.deb`, zero `sudo`) & 2-Command CLI:** See **[Quick Install (2 Commands)](#quick-install-2-commands)** below (`install.sh` + `radiance-omni`)
-> - **AMD GPUs (RX 9000 / RX 7000 / Strix Halo) & CPU:** **[`docs/INSTALL_AMD_DOCKER.md`](docs/INSTALL_AMD_DOCKER.md)**
-> - **NVIDIA Ada & Blackwell GPUs (RTX 4070 Ti Super / 4080 / 4090 / L40S / RTX 5060 Ti–5090 / RTX PRO 6000):** **[`docs/INSTALL_NVIDIA_DOCKER.md`](docs/INSTALL_NVIDIA_DOCKER.md)**
+> **Quick Install (Zero-Docker Native Linux `.tar.zst` / `.deb` OR Prebuilt Docker Containers — No Compiling Required):**
+> - **Zero-Docker Native Linux (`.tar.zst` / `.deb`, zero `sudo`) & 2-Command CLI:** See **[Quick Install (2 Commands)](#quick-install-2-commands)** below (`install.sh --native` or `.deb` + `radiance-omni`)
+> - **AMD GPUs (RX 9000 / RX 7000 / Strix Halo) & CPU (Native Linux + Docker):** **[`docs/INSTALL_AMD_DOCKER.md`](docs/INSTALL_AMD_DOCKER.md)**
+> - **NVIDIA Ada & Blackwell GPUs (RTX 4070 Ti Super / 4080 / 4090 / L40S / RTX 5060 Ti–5090 / RTX PRO 6000 — Native Linux + Docker):** **[`docs/INSTALL_NVIDIA_DOCKER.md`](docs/INSTALL_NVIDIA_DOCKER.md)**
+> - **Workload Profiles & Auto-Update (`--profile balanced|quality|multi-agent|long-context`):** **[`docs/WORKLOAD_PROFILES.md`](docs/WORKLOAD_PROFILES.md)**
 > - **Offline Knowledge Base Catalog (`87` packs / `38,416` docs):** **[`docs/KNOWLEDGE_BASE_CATALOG.md`](docs/KNOWLEDGE_BASE_CATALOG.md)**
 
-Its HTTP and WebSocket API serves OpenAI-compatible (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/images/*`, `/v1/audio/*`, `/v1/videos`, `/v1/realtime`), Anthropic-compatible (`/v1/messages`), reranking/metrics (`/v1/rerank`, `/metrics`, `/tokenize`), and legacy completion (`/completion`, `/infill`, `/props`) endpoints. Architectures, kernel libraries, and quantisers are `.so` plugins using a stable C ABI (ABI 52, [`docs/PLUGIN.md`](docs/PLUGIN.md)).
+Its HTTP and WebSocket API serves OpenAI-compatible (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/images/*`, `/v1/audio/*`, `/v1/videos`, `/v1/realtime`), Anthropic-compatible (`/v1/messages`), reranking/metrics (`/v1/rerank`, `/metrics`, `/tokenize`), and legacy completion (`/completion`, `/infill`, `/props`) endpoints. Architectures, kernel libraries, and quantisers are `.so` plugins using a stable C ABI (ABI 53, [`docs/PLUGIN.md`](docs/PLUGIN.md)).
 
 ---
 
@@ -21,11 +22,15 @@ Its HTTP and WebSocket API serves OpenAI-compatible (`/v1/chat/completions`, `/v
 Install the self-contained `radiance-omni` Linux CLI (`~/.local/bin/radiance-omni`, pure Python 3 stdlib, zero `sudo`, zero `pip` deps) and launch any `.omni` model without memorizing Docker flags:
 
 ```bash
-# 1a. Zero-Docker Native Linux install (.tar.zst, zero sudo, atomic rollback, CUDA 12 or ROCm):
+# 1a. Zero-Docker Native Linux (.tar.zst, zero sudo, atomic rollback, auto-detects CUDA 12 or ROCm; requires zstd):
 curl -fsSL https://raw.githubusercontent.com/rkcth/radiance-omni/main/install.sh | sh -s -- --native --version v3.2.0
 export PATH="$HOME/.local/bin:$PATH"
 
-# 1b. Or Docker CLI mode (pure Python 3 stdlib, AMD :v3.2.0 & NVIDIA RTX 40/50-series :cuda-v3.2.0):
+# 1b. Or Native .deb package on Ubuntu 22.04+ / Linux Mint 21+ / Debian (CUDA or ROCm):
+curl -fLO https://github.com/rkcth/radiance-omni/releases/download/v3.2.0/radiance-omni-cuda_3.2.0-1_amd64.deb
+sudo apt install ./radiance-omni-cuda_3.2.0-1_amd64.deb    # swap cuda -> rocm for AMD GPUs
+
+# 1c. Or Docker CLI mode (pure Python 3 stdlib, AMD :v3.2.0 & NVIDIA RTX 40/50-series :cuda-v3.2.0):
 curl -fsSL https://raw.githubusercontent.com/rkcth/radiance-omni/main/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 
@@ -117,7 +122,7 @@ To keep engineering and verification effort focused on the strongest models at e
 
 | Tier | Models | Support Scope |
 |---|---|---|
-| **Tier 1 — Flagship** | `Qwen4-35B-A3B`, `Qwen3.8-27B`, `Qwen3.8-Flash-Next` (`v3.0.0`); **`Gemma-4-31B-it`** joining in **`v3.0.1`** | Full `.omni` bundles (`auto` + `auto_uncensored`), actively updated HATS/CAST & new Omni features, full 5-suite QualityBench verification, priority bugfixes. |
+| **Tier 1 — Flagship** | `Muse-Glimmer-1.5-30B`, `NemoChonk-Nano-95B-A7B`, `Qwen4-35B-A3B`, `Qwen3.8-27B`, `Qwen3.8-Flash-Next`, `Gemma-4-31B-it` | Full `.omni` bundles (4 profiles; 2 profiles on Gemma-4), actively updated HATS/CAST & new Omni features, full QualityBench verification, priority bugfixes. |
 | **Tier 2 — Supported / Runnable** | Notable upstream Radiance-supported models | Full engine support, automatic `omni_5` tools & offline KBs, optional profile defaults; smoke-tested without ongoing HATS forging. |
 | **Tier 3 — Maintenance-Only / Legacy** | Superseded or lower-demand models (including **`Ripple-65B`** post-`v3.0.0`) | Bugfixes and smoke-test maintenance only; no ongoing HATS or new feature updates post-`v3.0.0`. |
 
@@ -167,11 +172,11 @@ For the full technical breakdown — algorithm architecture, zero-sync GPU kerne
 
 ## What Makes Radiance Omni Special
 
-1. **Multi-Vendor GPU Support (AMD + Native NVIDIA Blackwell `sm_120` + CPU)**
+1. **Multi-Vendor GPU Support (AMD + Native NVIDIA Ada `sm_89` & Blackwell `sm_120` + CPU)**
    - **AMD RDNA4** (`gfx1200`, `gfx1201`, `gfx12-generic`): `libr4d`, plus `plugin/exl3i` (EXL3-V3 trellis linears) and `plugin/glm`.
    - **AMD RDNA3 / 3.5** (`gfx11xx`, `gfx11-generic`, Strix Halo `gfx1151`): `libhalo` (WMMA) and `libr3d`.
    - **AMD RDNA2 / Vega 20 / CDNA1** (`gfx103x`, `gfx906`, `gfx908`): `libr2d`, `libv20`, and `libcdna` (opt-in via `RAD_GPU_TARGETS`), backed by `libgeneric` shared GPU fallback kernels.
-   - **NVIDIA Blackwell (`sm_120` / `sm_120-virtual`)**: Native CUDA device backend (`core/device/cuda_device.cpp`) and Phase-1 `libbw` kernel plugin (`cuBLASLt`, paged FlashAttention-style kernels, full HATS/CAST v3+ steering ops, Ripple `lerp_sigmoid`) compiled with `CMAKE_CUDA_ARCHITECTURES="120;120-virtual"` and dynamic `cudaMemGetInfo` budgeting — verified **40/40 PASS** on live **NVIDIA RTX PRO 6000 (96 GB, GB202)** and engineered with zero >16 GB assumptions for consumer **NVIDIA RTX 5070 Ti (16 GB GDDR7, GB203)**.
+   - **NVIDIA Ada Lovelace (`sm_89`) & Blackwell (`sm_120`)**: Native CUDA device backend (`core/device/cuda_device.cpp`) and unified `libbw` kernel plugin (`cuBLASLt`, paged FlashAttention + rotated `i6-4r`/`i6r`/`i4r` KV kernels, host-RAM sparse-KV streaming, full HATS/CAST v3+ steering ops, Ripple `lerp_sigmoid`) compiled with `CMAKE_CUDA_ARCHITECTURES="89-real;120-real;120-virtual"` and dynamic `cudaMemGetInfo` budgeting — verified **599/599 PASS** on live **NVIDIA RTX PRO 6000 (`sm_120`)** and **L40S (`sm_89`)** silicon and engineered cleanly for consumer 16–32 GB RTX 40/50-series cards.
    - **CPU (x86-64)**: `libavx` (AVX-512 / AVX2+FMA / AVX / scalar) and `libref` serve models without a GPU.
 
 2. **Single-File `.omni` v1.0 & `.hats` v1.0 Versioned Containers (Zero-Copy `mmap` + Two Built-In Modes)**
@@ -259,7 +264,7 @@ Requires Linux, git, CMake 3.21+, Ninja, and C++20 (`clang` / `clang++`).
 cmake -S . -B build -G Ninja -DRAD_GPU_TARGETS='gfx1201'   # cross-compile for specific AMD targets
 ```
 
-### NVIDIA Blackwell (`sm_120`: RTX PRO 6000 & RTX 5070 Ti)
+### NVIDIA Ada (`sm_89`) & Blackwell (`sm_120`: RTX 40/50-Series, L40S, RTX PRO 6000)
 
 Requires CUDA Toolkit 12.8+ (`nvcc` + `libcublasLt`) and Clang for host C++20:
 
@@ -271,11 +276,11 @@ cmake -S . -B build-cuda -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DRADIANCE_CUDA=ON \
   -DRAD_WITH_HIP=OFF \
-  -DCMAKE_CUDA_ARCHITECTURES="120;120-virtual"
+  -DCMAKE_CUDA_ARCHITECTURES="89-real;120-real;120-virtual"
 
 cmake --build build-cuda --target radiance libbw libref libavx bw_selftest -j"$(nproc)"
 
-# Run live Blackwell parity selftest (all 29 Phase-1 ops vs libref):
+# Run live CUDA parity selftest vs libref:
 build-cuda/bin/bw_selftest --require-gpu \
   build-cuda/radiance_home/kernels/libbw.so \
   build-cuda/radiance_home/kernels/libref.so
@@ -296,7 +301,7 @@ Starting in **`v3.1.0`**, self-contained `.omni` bundles launch directly in one 
 
 ```sh
 export RADIANCE_HOME=$PWD/build/radiance_home
-build/bin/radiance /models/muse-glimmer-1.5-30b-ktq-m500-tp1-v1.omni --port 8000
+build/bin/radiance /models/muse-glimmer-1.5-30b-ktq-m500-tp1-v2.omni --port 8000
 # Optional overrides: --tp N  --max-model-len N  --max-num-seqs N  --gpu-memory-mib N  --check
 ```
 
@@ -384,13 +389,14 @@ ctest --preset full   # host + gpu + out-of-tree plugin rebuild (oot)
 | [`docs/RELEASE_NOTES_v3.0.0.md`](docs/RELEASE_NOTES_v3.0.0.md) | `v3.0.0` release notes: QualityBench `N=1,324`, two built-in `.omni` modes (`auto` & `auto_uncensored`), 5-bundle offline KB, RDNA4 fixes, and attribution |
 | [`docs/RELEASE_NOTES_v2.9.0.md`](docs/RELEASE_NOTES_v2.9.0.md) | `v2.9.0` release notes with upstream `v2.7.0`/`v2.8.0` attribution, inline Omni fixes, and skipped changes |
 | [`docs/MULTIMODEL.md`](docs/MULTIMODEL.md) | Multi-model fleet serving, parking/eviction, pools, hot reload |
-| [`docs/INSTALL_AMD_DOCKER.md`](docs/INSTALL_AMD_DOCKER.md) | Step-by-step beginner Docker install guide for AMD GPUs (RX 9000 / RX 7000 / Strix Halo) & CPU on Linux |
-| [`docs/INSTALL_NVIDIA_DOCKER.md`](docs/INSTALL_NVIDIA_DOCKER.md) | Step-by-step beginner Docker install guide for NVIDIA Blackwell GPUs (RTX 50-series / RTX PRO 6000) on Linux |
+| [`docs/INSTALL_AMD_DOCKER.md`](docs/INSTALL_AMD_DOCKER.md) | Step-by-step Linux install guide (Zero-Docker `.tar.zst` / `.deb` + Docker) for AMD GPUs (RX 9000 / RX 7000 / Strix Halo) & CPU |
+| [`docs/INSTALL_NVIDIA_DOCKER.md`](docs/INSTALL_NVIDIA_DOCKER.md) | Step-by-step Linux install guide (Zero-Docker `.tar.zst` / `.deb` + Docker) for NVIDIA Ada (`sm_89`, RTX 40-series / L40S) & Blackwell (`sm_120`, RTX 50-series / RTX PRO 6000) GPUs |
+| [`docs/WORKLOAD_PROFILES.md`](docs/WORKLOAD_PROFILES.md) | Workload profiles (`balanced`, `quality`, `multi-agent`, `long-context`), CLI override flags, and non-blocking auto-update / rollback *(OMNI-ONLY)* |
 | [`docs/DOCKER.md`](docs/DOCKER.md) | Docker image, compose files, `docker run` flags, custom builds |
 | [`docs/PREPARING_YOUR_RIG.md`](docs/PREPARING_YOUR_RIG.md) | Bare-metal setup guide for a multi-GPU AMD Linux host |
 | [`docs/TOOLS.md`](docs/TOOLS.md) | CLI tools (`rad-convert`, `rad-info`, `rad-kbench`, `rad-tune`, `rad-sidecar`, `rad-yaml`, etc.) and recipe syntax |
 | [`docs/ARCHITECTURES.md`](docs/ARCHITECTURES.md) | Supported model plugins, geometry and per-family notes |
-| [`docs/PLUGIN.md`](docs/PLUGIN.md) | Writing kernel, architecture and quantiser `.so` plugins (ABI 49) |
+| [`docs/PLUGIN.md`](docs/PLUGIN.md) | Writing kernel, architecture and quantiser `.so` plugins (ABI 53) |
 | [`docs/IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) | Contributor guide, layout and build conventions |
 | [`docs/OPS.md`](docs/OPS.md) | Machine-checked op schema contract between arch plugins and kernel libraries |
 | [`docs/KERNELS.md`](docs/KERNELS.md) | Kernel libraries (`libr4d`, `libhalo`, `libr3d`, `libbw`, `libavx`, `libref`) and `rad-kbench` |

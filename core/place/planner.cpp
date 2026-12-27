@@ -1005,7 +1005,7 @@ int Planner::enforce_op_site_agreement(const Program& prog, Plan* p) {
         for (rad_weight w : o.weights) {
             if (w == RAD_NULL_HANDLE || w >= p->unit_of_weight.size()) continue;
             const int32_t u = p->unit_of_weight[w];
-            if (u < 0) continue;
+            if (u < 0 || p->units[(size_t)u].omitted_tower) continue;
             if (p->units[(size_t)u].site == Site::Host) any_host = true;
             else                                        any_dev = true;
         }
@@ -1013,7 +1013,8 @@ int Planner::enforce_op_site_agreement(const Program& prog, Plan* p) {
         for (rad_weight w : o.weights) {
             if (w == RAD_NULL_HANDLE || w >= p->unit_of_weight.size()) continue;
             const int32_t u = p->unit_of_weight[w];
-            if (u < 0 || p->units[(size_t)u].site != Site::Host) continue;
+            if (u < 0 || p->units[(size_t)u].omitted_tower || p->units[(size_t)u].site != Site::Host)
+                continue;
             MoveUnit& mu = p->units[(size_t)u];
             /* A mapped unit cannot be demoted: no device kernel exists to read a staged copy, so
              * the op is unrunnable and the plan says so. This needs a plugin bug: a weight grouped
@@ -1123,7 +1124,7 @@ void Planner::finish(const Program& prog, Plan* p) {
             pl.unit = i;
             pl.reason = mu.reason;
             pl.bytes = weight_bytes(prog.weights[w]);
-            p->totals.bytes[(int)mu.tier] += pl.bytes;
+            if (!mu.omitted_tower) p->totals.bytes[(int)mu.tier] += pl.bytes;
             if (mu.host_forced) p->forced_host_used += pl.bytes;
         }
     }
@@ -1195,6 +1196,230 @@ int Planner::pin_embedding(const Program& prog, const Config& cfg, Plan* p) cons
         rc = RAD_E_STATE;
     }
     return rc;
+}
+
+namespace {
+
+struct EncoderSubgraph {
+    std::vector<uint8_t> enc_ops;        /* indexed by op handle [1..ops.size()-1] */
+    std::vector<uint8_t> enc_bufs;       /* indexed by buf handle [1..buffers.size()-1] */
+    std::vector<uint8_t> enc_base_w;     /* base weight handles read by encoder ops */
+    std::vector<uint8_t> non_enc_base_w; /* base weight handles read by non-encoder ops */
+};
+
+static rad_weight base_weight_handle(const Program& prog, rad_weight w) {
+    if (w == RAD_NULL_HANDLE || (size_t)w >= prog.weights.size()) return RAD_NULL_HANDLE;
+    const rad_weight bw = prog.weights[(size_t)w].alias_of;
+    if (bw > 0 && (size_t)bw < prog.weights.size()) return bw;
+    return w;
+}
+
+/* Derives the complete encoder subgraph by backward buffer dataflow closure from all declared
+ * encoder output / span / auxiliary buffers (prog.encoder and prog.audio_encoder). Returns false
+ * (fail-closed) if any declared encoder output has no declared writer op in prog.ops. */
+static bool collect_encoder_subgraph(const Program& prog, EncoderSubgraph* out) {
+    if (!out) return false;
+    out->enc_ops.assign(prog.ops.size(), 0);
+    out->enc_bufs.assign(prog.buffers.size(), 0);
+    out->enc_base_w.assign(prog.weights.size(), 0);
+    out->non_enc_base_w.assign(prog.weights.size(), 0);
+
+    std::vector<rad_buf> required_outs;
+    auto seed_enc = [&](const RadEncoderDecl& e) -> bool {
+        if (e.modalities == 0) return true;
+        auto mark = [&](rad_buf b, bool required) -> bool {
+            if (b == RAD_NULL_HANDLE) return !required;
+            if ((size_t)b >= prog.buffers.size()) return false;
+            out->enc_bufs[(size_t)b] = 1;
+            if (required) required_outs.push_back(b);
+            return true;
+        };
+        if (!mark(e.out, true)) return false;
+        if (!mark(e.span_rows, false)) return false;
+        for (int t = 0; t < e.n_aux && t < RAD_ENCODER_MAX_AUX; ++t)
+            if (!mark(e.aux_out[t], true)) return false;
+        return true;
+    };
+    if (!seed_enc(prog.encoder) || !seed_enc(prog.audio_encoder)) return false;
+    if (required_outs.empty()) return false;
+
+    /* Fixed-point backward closure: any op that writes any buffer in enc_bufs belongs to the
+     * encoder subgraph, and all buffers it reads or writes become part of enc_bufs. */
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (size_t oi = 1; oi < prog.ops.size(); ++oi) {
+            if (out->enc_ops[oi]) continue;
+            const OpInfo& o = prog.ops[oi];
+            bool writes_enc = false;
+            for (rad_buf b : o.writes) {
+                if (b > 0 && (size_t)b < out->enc_bufs.size() && out->enc_bufs[(size_t)b]) {
+                    writes_enc = true;
+                    break;
+                }
+            }
+            if (!writes_enc) continue;
+            out->enc_ops[oi] = 1;
+            changed = true;
+            for (rad_buf b : o.reads) {
+                if (b > 0 && (size_t)b < out->enc_bufs.size() && !out->enc_bufs[(size_t)b])
+                    out->enc_bufs[(size_t)b] = 1;
+            }
+            for (rad_buf b : o.writes) {
+                if (b > 0 && (size_t)b < out->enc_bufs.size() && !out->enc_bufs[(size_t)b])
+                    out->enc_bufs[(size_t)b] = 1;
+            }
+        }
+    }
+
+    /* Fail closed if any declared encoder output has no op writing it (e.g. missing op_writes). */
+    for (rad_buf req_b : required_outs) {
+        bool has_writer = false;
+        for (size_t oi = 1; oi < prog.ops.size(); ++oi) {
+            if (!out->enc_ops[oi]) continue;
+            for (rad_buf wb : prog.ops[oi].writes) {
+                if (wb == req_b) { has_writer = true; break; }
+            }
+            if (has_writer) break;
+        }
+        if (!has_writer) return false;
+    }
+
+    for (size_t oi = 1; oi < prog.ops.size(); ++oi) {
+        const OpInfo& o = prog.ops[oi];
+        auto& dst = out->enc_ops[oi] ? out->enc_base_w : out->non_enc_base_w;
+        for (rad_weight w : o.weights) {
+            const rad_weight bw = base_weight_handle(prog, w);
+            if (bw > 0 && (size_t)bw < dst.size()) dst[(size_t)bw] = 1;
+        }
+    }
+    return true;
+}
+
+static bool op_is_collective(const OpInfo& o) {
+    if (o.op == "all_reduce" || o.op == "all_gather" || o.op == "reduce_scatter" ||
+        o.op == "broadcast")
+        return true;
+    for (const Band& b : o.bands) {
+        for (int d = 0; d < RAD_N_DOMAINS; ++d) {
+            if (b.dom[d] && b.dom[d].row && b.dom[d].row->collective) return true;
+        }
+    }
+    return false;
+}
+
+}  /* namespace */
+
+bool encoder_supports_rank0_only(const Program& prog, int tp, bool allow_env_override) {
+    if (tp <= 1) return false;
+    if (allow_env_override) {
+        const char* e = std::getenv("RADIANCE_ENC_RANK0_ONLY");
+        if (e && e[0] == '0' && !e[1]) return false;
+    }
+    if (prog.encoder.modalities == 0 && prog.audio_encoder.modalities == 0) return false;
+    if (prog.is_generator() || prog.is_audio_generator() || prog.is_video_generator() ||
+        prog.is_image_filter() || prog.is_restoration() || prog.is_shape_generator())
+        return false;
+    /* Fail closed on decision-head / plugin-word models (e.g. clef / clef4), whose non-encoder
+     * head weights also use RAD_ACCESS_PER_REQUEST on token steps across every TP rank. */
+    if (prog.plugin_words > 0) return false;
+
+    EncoderSubgraph sg;
+    if (!collect_encoder_subgraph(prog, &sg)) return false;
+
+    /* 1. Every op in the encoder subgraph must be non-collective and consume only replicated
+     *    weights (regardless of access class or alias indirection). */
+    for (size_t oi = 1; oi < prog.ops.size(); ++oi) {
+        if (!sg.enc_ops[oi]) continue;
+        const OpInfo& o = prog.ops[oi];
+        if (op_is_collective(o)) return false;
+        for (rad_weight w : o.weights) {
+            if (w == RAD_NULL_HANDLE || (size_t)w >= prog.weights.size()) continue;
+            if (prog.weights[(size_t)w].decl.shard != RAD_SHARD_NONE) return false;
+            const rad_weight bw = base_weight_handle(prog, w);
+            if (bw > 0 && prog.weights[(size_t)bw].decl.shard != RAD_SHARD_NONE) return false;
+        }
+    }
+
+    /* 2. Reject if ANY non-encoder op reads any encoder buffer directly (a peer rank skipping the
+     *    encoder pass would read uninitialized device memory), OR if ANY collective op reads or
+     *    writes any encoder buffer / touches any encoder or PER_REQUEST weight. */
+    for (size_t oi = 1; oi < prog.ops.size(); ++oi) {
+        const OpInfo& o = prog.ops[oi];
+        if (o.optional_declined || o.lora_declined) continue;
+        if (!sg.enc_ops[oi]) {
+            for (rad_buf b : o.reads)
+                if (b > 0 && (size_t)b < sg.enc_bufs.size() && sg.enc_bufs[(size_t)b]) return false;
+        }
+        if (!op_is_collective(o)) continue;
+        for (rad_buf b : o.reads)
+            if (b > 0 && (size_t)b < sg.enc_bufs.size() && sg.enc_bufs[(size_t)b]) return false;
+        for (rad_buf b : o.writes)
+            if (b > 0 && (size_t)b < sg.enc_bufs.size() && sg.enc_bufs[(size_t)b]) return false;
+        for (rad_weight w : o.weights) {
+            const rad_weight bw = base_weight_handle(prog, w);
+            if (bw > 0 && (size_t)bw < sg.enc_base_w.size() &&
+                (sg.enc_base_w[(size_t)bw] ||
+                 (prog.weights[(size_t)bw].decl.access == RAD_ACCESS_PER_REQUEST &&
+                  prog.weights[(size_t)bw].decl.group.expert < 0)))
+                return false;
+        }
+    }
+
+    /* 3. Ensure every non-expert RAD_ACCESS_PER_REQUEST weight belongs exclusively to the encoder
+     *    subgraph (never read by token-step ops and never unaccounted), so tower_pin_bytes() and
+     *    Planner::omit_peer_towers() agree to the exact byte and never omit non-encoder weights. */
+    for (size_t i = 1; i < prog.weights.size(); ++i) {
+        const WeightInfo& wi = prog.weights[i];
+        if (wi.alias_of > 0) continue;
+        if (wi.decl.access == RAD_ACCESS_PER_REQUEST && wi.decl.group.expert < 0) {
+            if (wi.decl.shard != RAD_SHARD_NONE) return false;
+            if (sg.non_enc_base_w[i]) return false;
+            if (!sg.enc_base_w[i]) return false;
+        }
+    }
+    return true;
+}
+
+void Planner::omit_peer_towers(const Program& prog, const Config& cfg, Plan* p) const {
+    if (!in_.enc_rank0_only || in_.rank <= 0 || cfg.tower_resolved != TablePlacement::Vram)
+        return;
+    EncoderSubgraph sg;
+    if (!collect_encoder_subgraph(prog, &sg)) return;
+    auto is_replicated_tower = [&](const MoveUnit& mu) {
+        if (mu.access != RAD_ACCESS_PER_REQUEST || mu.expert >= 0 ||
+            mu.tier == Tier::Mapped || mu.host_forced || mu.weights.empty())
+            return false;
+        /* Match tower_pin_bytes(wf, cfg.embedding_resolved): when token embeddings are in RAM,
+         * pin_embedding handles model-level lookup tables (e.g. Gemma-4 patch-position tables). */
+        if (cfg.embedding_resolved == TablePlacement::Ram && mu.layer < 0 &&
+            mu.weights.size() == 1 && is_embedding_table(prog, mu.weights[0]))
+            return false;
+        for (rad_weight wi : mu.weights) {
+            if (wi <= 0 || (size_t)wi >= prog.weights.size()) return false;
+            if (prog.weights[wi].decl.shard != RAD_SHARD_NONE) return false;
+            const rad_weight bw = base_weight_handle(prog, wi);
+            if (bw == RAD_NULL_HANDLE || (size_t)bw >= sg.enc_base_w.size()) return false;
+            if (!sg.enc_base_w[(size_t)bw] || sg.non_enc_base_w[(size_t)bw]) return false;
+        }
+        return true;
+    };
+    int64_t n = 0, bytes = 0;
+    for (MoveUnit& mu : p->units) {
+        if (!is_replicated_tower(mu)) continue;
+        mu.omitted_tower = true;
+        mu.tier = Tier::Mapped;
+        mu.site = Site::Device;
+        mu.movable = false;
+        mu.reason = "rank-0-only encoder tower; omitted on peer TP rank";
+        bytes += align_up(mu.bytes, RAD_ALIGN_UNIT);
+        ++n;
+    }
+    if (n > 0) {
+        p->tower_omitted_bytes = bytes;
+        RAD_INFO("placement: rank %d omitted %lld replicated encoder-tower unit(s) (%s VRAM saved; "
+                 "rank-0-only encoder execution)", in_.rank, (long long)n, humanb(bytes).c_str());
+    }
 }
 
 /* --vision-tower-placement ram: every encoder-tower unit goes to the pinned host pool before any
@@ -1395,8 +1620,10 @@ int Planner::plan(Plan* out) {
 
     resolve_sites(prog, &host_ok_, &device_ok_, in_.host_backend);
     build_units(prog, out);
-    /* Before build_classes and assign: mapped units get no class and no budget. */
+    /* Before build_classes and assign: mapped and rank-0-only peer-omitted encoder units get no
+     * class and no VRAM/host budget. */
     const int mrc = pin_mapped(prog, out);
+    omit_peer_towers(prog, cfg, out);
     build_classes(out);
 
     /* After build_classes: a unit's slot_bytes is its class's stride, and the pins below charge
@@ -1585,6 +1812,9 @@ std::string Plan::report(const Program& prog) const {
     if (tower_host_bytes)
         s += fmt("  encoder tower %12s  %12s   (--vision-tower-placement ram, pinned, read in place)\n",
                  "-", humanb(tower_host_bytes).c_str());
+    if (tower_omitted_bytes)
+        s += fmt("  encoder tower %12s  %12s   (rank-0-only, omitted on peer TP rank)\n",
+                 "-", humanb(tower_omitted_bytes).c_str());
     if (draft_host_bytes)
         s += fmt("  drafter       %12s  %12s   (--draft-expert-placement host, pinned, read in place)\n",
                  "-", humanb(draft_host_bytes).c_str());

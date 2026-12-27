@@ -684,8 +684,11 @@ public:
     void fini();
 
     /* Bytes init() allocates on each rank's card (the step slab and, with an encoder, the media
-     * regions), computed without allocating, for the VRAM budget. -1 if init() would refuse. */
-    static int64_t device_bytes(Program& prog, const Config& cfg, const KVGeom& kvg);
+     * regions), computed without allocating, for the VRAM budget. -1 if init() would refuse.
+     * When `enc_rank0_only_peer` is true, encoder pixel/coord/cu staging is omitted (rank > 0
+     * under rank-0-only TP encoder execution). */
+    static int64_t device_bytes(Program& prog, const Config& cfg, const KVGeom& kvg,
+                                bool enc_rank0_only_peer = false);
 
     /* Cause of a null return from build(): status == RAD_OK means the plan was empty (nothing to
      * do); status < 0 means staging failed. When seq != 0 the failure belongs to that single
@@ -753,18 +756,27 @@ public:
      * init. A position at or past it cannot be addressed. */
     int64_t max_ctx() const { return max_ctx_; }
 
+    /* Rank-0-only encoder execution (TP > 1 replicated encoder towers): skip allocating and
+     * uploading encoder pixel/coord/cu staging on ranks 1..TP-1. Call before init(). */
+    void set_enc_rank0_only(bool on) { enc_rank0_only_ = on; }
+
     /* An encoder pass (RadBatch::enc): patches of whole segments of one or more media items,
-     * staged into every rank's encoder input, since each rank runs the tower itself. Returns rank
+     * staged into rank 0 (when `rank0_only` is true) or every rank's encoder input. Returns rank
      * 0's batch like build(); batch_for() serves the rest. The caller must synchronise every
-     * rank's stream before the next encoder build. */
+     * participating rank's stream before the next encoder build. */
     struct EncoderPart {
         const mm::Item* item = nullptr;
         int32_t         seg0 = 0, n_seg = 0;
     };
-    /* `enc` is the encoder the pass runs: its patch width, pass size and merge bound the parts;
-     * its modalities become RadBatch::enc. */
+    /* Maps a media item's kind to its single RAD_MM_* modality bit. */
+    static uint32_t encoder_part_modality(mm::Kind kind);
+    /* `enc` is the encoder the pass runs: its patch width, pass size, merge, and declared
+     * modalities bound the parts. RadBatch::enc is set to the actual modality bitmask of `parts`
+     * in this pass (validated against enc.modalities), never blindly to enc.modalities, so
+     * multi-modality encoders (e.g. compressed-video towers declaring IMAGE|VIDEO) know whether
+     * the pass carries images or video. */
     const RadBatch* build_encoder(const std::vector<EncoderPart>& parts, int step,
-                                  const RadEncoderDecl& enc);
+                                  const RadEncoderDecl& enc, bool rank0_only = false);
 
 private:
     struct Group {
@@ -980,6 +992,7 @@ private:
      * (see RadBatch::mm_embd). The staging is refilled only after its last upload has run
      * (`mm_ev_`). */
     bool                   mm_on_ = false;
+    bool                   enc_rank0_only_ = false;
     bool                   bidi_on_ = false;   /* RadEncoderDecl::bidirectional */
     bool                   ckpt_cut_on_ = false;   /* set_ckpt_cut */
     /* The engine serves runtime LoRA adapters (Config::lora): the batch carries each row's slot. */

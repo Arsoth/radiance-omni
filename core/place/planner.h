@@ -89,6 +89,8 @@ struct MoveUnit {
                                   * the encoder tower's or the draft head's experts' */
     bool    shared_tower = false; /* replicated read-only encoder tower unit pinned once on rank 0
                                    * and shared across all TP ranks in device-mapped host memory */
+    bool    omitted_tower = false; /* replicated encoder tower unit omitted on peer TP rank > 0
+                                    * when rank-0-only encoder execution is active */
 
     /* Placed before any strategy runs, so every assignment pass skips it and no VRAM total counts
      * it: the mapped tier, --embedding-placement ram and --vision-tower-placement ram. */
@@ -244,6 +246,7 @@ public:
      * both flags' weight bytes, as the tier totals count them; the pooled figures exclude it. */
     int64_t embedding_host_bytes = 0;
     int64_t tower_host_bytes = 0;
+    int64_t tower_omitted_bytes = 0;
     int64_t draft_host_bytes = 0;
     int64_t forced_host_used = 0;
     /* --expert-profile and --expert-pin-top: the units the planner pinned resident, the profiled
@@ -321,7 +324,16 @@ struct PlannerInput {
      * VRAM placement without altering profile_share (so --expert-pin-top stays profile-driven). */
     const WarmExpertEntry* warm_residency = nullptr;
     int64_t                n_warm_residency = 0;
+    /* True when TP > 1 executes replicated encoder towers on rank 0 only (zero peer-rank VRAM
+     * allocation/load for replicated RAD_ACCESS_PER_REQUEST tower units). */
+    bool                   enc_rank0_only = false;
 };
+
+/* True iff the declared encoder(s) (vision / audio) are replicated across TP ranks (zero sharded
+ * RAD_ACCESS_PER_REQUEST tower weights, zero collective ops touching encoder weights/outputs,
+ * non-generator model, tp > 1) and thus safe to execute strictly on rank 0. Respects
+ * RADIANCE_ENC_RANK0_ONLY=0 when allow_env_override is true. */
+bool encoder_supports_rank0_only(const Program& prog, int tp, bool allow_env_override = true);
 
 /* Whether a host-only unit stays in the container's mapping. On a card, always: a host kernel
  * cannot read VRAM. On the host backend the weights pool is host memory, so a unit whose stored
@@ -352,6 +364,7 @@ private:
     bool host_kernel(const MoveUnit& mu) const;
     void build_units(const Program& prog, Plan* p);
     int  pin_mapped(const Program& prog, Plan* p);
+    void omit_peer_towers(const Program& prog, const Config& cfg, Plan* p) const;
     int  pin_embedding(const Program& prog, const Config& cfg, Plan* p) const;
     int  pin_towers(const Program& prog, const Config& cfg, Plan* p) const;
     int  pin_draft_experts(const Program& prog, const Config& cfg, Plan* p) const;

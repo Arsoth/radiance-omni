@@ -10,8 +10,10 @@
  * encoder attends within a segment (the processor keeps each within a pass). Several items share a
  * pass when they fit. An audio clip is one segment of the audio encoder, whose passes are separate.
  *
- * Every rank runs the whole tower from its own copy of the patches: every rank embeds every token,
- * so this costs compute per card instead of a transfer between them.
+ * Under TP > 1 with a replicated non-collective encoder (encoder_supports_rank0_only), only rank 0
+ * runs the encoder tower and reads back the compact output embeddings; peer ranks skip the tower
+ * pass and receive the embeddings via the subsequent prefill step's staging upload. Otherwise every
+ * rank runs the tower from its own copy of the patches.
  */
 #include "engine_priv.h"
 
@@ -178,15 +180,20 @@ int Engine::run_encodes() {
         return RAD_OK;
     }
 
-    /* Pick the encoder of the first unencoded item and run at most one pass so concurrent decode
-     * sequences are not stalled across a multi-item or multi-segment backlog. */
+    /* Pick the encoder of the first unencoded item and run at most one pass of that exact
+     * modality kind (Image, Video, or Audio -- never mixing Image and Video in the same pass,
+     * which compressed-video vision towers forbid) so concurrent decode sequences are not
+     * stalled across a multi-item or multi-segment backlog. */
     const mm::Kind pass_kind = first_unencoded->kind;
     const bool audio = pass_kind == mm::Kind::Audio;
     const RadEncoderDecl& enc = audio ? prog.audio_encoder : prog.encoder;
     const std::string& enc_name = audio ? prog.audio_encoder_name : prog.encoder_name;
-    if (enc.modalities == 0) {
+    const uint32_t want_mod = BatchBuilder::encoder_part_modality(pass_kind);
+    if (enc.modalities == 0 || (enc.modalities & want_mod) == 0) {
+        const char* kind_str = pass_kind == mm::Kind::Audio ? "audio"
+                             : (pass_kind == mm::Kind::Video ? "video" : "image");
         RAD_ERR("encoder: a %s item reached the encoder and this program declares no %s "
-                "encoder", audio ? "audio" : "picture", audio ? "audio" : "image");
+                "encoder (modalities=0x%x)", kind_str, kind_str, enc.modalities);
         return RAD_E_STATE;
     }
     if (enc.n_embd <= 0 || enc.n_aux < 0 || enc.n_aux > RAD_ENCODER_MAX_AUX) {
@@ -200,8 +207,12 @@ int Engine::run_encodes() {
     const int64_t n_embd = enc.n_embd;
     const bool one_grid = enc.one_grid != 0;
     /* While other sequences are running, cap each pass to one non-separator segment so decode
-     * lanes step between segments instead of waiting behind a full max_patches batch. */
+     * lanes step between segments instead of waiting behind a full max_patches batch. Even when
+     * no sequence is running yet, enforce mm_max_encoder_tokens_per_step across multi-segment
+     * passes (with forward progress for the first non-separator segment) so newly arriving text
+     * requests are not blocked behind a multi-frame video or multi-tile pass. */
     const bool one_seg = sched_.has_running();
+    const int64_t max_step_tok = cfg_.mm_max_encoder_tokens_per_step;
 
     auto fail_one = [&](mm::Item& it, const char* why) {
         it.cancelled.store(true, std::memory_order_release);
@@ -249,7 +260,13 @@ int Engine::run_encodes() {
         if (!ip) continue;
         mm::Item& it = *ip;
         if (it.cancelled.load(std::memory_order_acquire) ||
-            it.encoded || it.kind != pass_kind || is_live_dup(&it)) continue;
+            it.encoded || is_live_dup(&it)) continue;
+        /* Never mix distinct modalities (e.g. Image and Video) in a single encoder pass; break
+         * once this pass already carries parts so the other modality runs next in FIFO order. */
+        if (it.kind != pass_kind) {
+            if (!parts.empty()) break;
+            continue;
+        }
         if (it.seg_done >= it.n_seg) {
             auto kit = item_keys.find(&it);
             if (kit != item_keys.end() && kit->second.valid_key())
@@ -304,6 +321,7 @@ int Engine::run_encodes() {
             const int64_t seg_r = it.row_at(seg + 1) - it.row_at(seg);
             if (one_grid && !sep && np > 0 && seg_grid != 0 && g != seg_grid) break;
             if (one_seg && !sep && non_sep_segs > 0) break;
+            if (max_step_tok > 0 && !sep && non_sep_segs > 0 && nr + seg_r > max_step_tok) break;
             if (np + seg_p > max_p || nr + seg_r > max_r || n_segs + 1 > max_segs) break;
             np += seg_p;
             nr += seg_r;
@@ -312,17 +330,24 @@ int Engine::run_encodes() {
         }
         if (seg == first) break;
         parts.push_back({ &it, first, seg - first });
-        if (one_seg && non_sep_segs > 0) break;
+        /* Stop adding further items/parts to this pass once one_seg is satisfied OR the pass-level
+         * max_step_tok budget split the current item early (preserving FIFO item order and
+         * ensuring the pass yields back to decode promptly after the capped chunk). */
+        if ((one_seg || (max_step_tok > 0 && seg < it.n_seg)) && non_sep_segs > 0) break;
     }
 
     if (!parts.empty()) {
-        const RadBatch* b = sched_.build_encoder(parts, enc_step_++, enc);
+        const bool rank0_only = enc_rank0_only_;
+        const RadBatch* b = sched_.build_encoder(parts, enc_step_++, enc, rank0_only);
         if (!b) return RAD_E_STATE;
-        /* Hold the per-card step gate across encoder passes (exclusive for TP>=2, shared for
-         * TP=1) so TpCardPause waits for encoder GPU work to drain before remapping VMem. */
-        const std::vector<int> tp_cards = rank_devices();
+        /* Hold the per-card step gate across encoder passes (rank 0 only when rank0_only is
+         * active, or every TP card otherwise) so TpCardPause waits for encoder GPU work to drain
+         * before remapping VMem. */
+        const std::vector<int> tp_cards = rank0_only
+                                              ? std::vector<int>{ r0.device }
+                                              : rank_devices();
         TpStepLock tp_lock(tp_cards, !tp_cards.empty());
-        RAD_TRY(prepare_release(b));
+        RAD_TRY(prepare_release(b, rank0_only));
         /* Diagnostic: RADIANCE_DEBUG_MM_DUMP also writes the card's pixel staging exactly
          * as the pass reads it, so a bad upload is visible without a host probe. */
         if (dump_dir && *dump_dir && b->enc_pixels && b->enc_n_patch > 0) {
@@ -351,8 +376,11 @@ int Engine::run_encodes() {
                     enc_name.c_str());
             return RAD_E_STATE;
         }
-        /* kIssueModel: the pass only, with no sampler and no tiering tick. */
-        issue_what_.store(kIssueModel, std::memory_order_release);
+        /* kIssueModel / kIssueModelRank0: the pass only, with no sampler and no tiering tick.
+         * Under rank-0-only TP execution, peer ranks skip the encoder pass and hit the join
+         * barrier immediately (zero peer compute and zero peer host-PCIe weight reads); rank 0's
+         * compact output embeddings are read back below and staged for subsequent prefill steps. */
+        issue_what_.store(rank0_only ? kIssueModelRank0 : kIssueModel, std::memory_order_release);
         step_batch_.store(b, std::memory_order_release);
         barrier_->arrive_and_wait();
         barrier_->arrive_and_wait();
@@ -360,8 +388,9 @@ int Engine::run_encodes() {
             /* Never release a request's destinations or tp_lock while GPU work from this pass can
              * still be running, even after an error. */
             int fence_error = RAD_OK;
-            for (auto& rk : ranks_) {
-                const int status = rad_stream_sync(rk->ctx.stream());
+            const size_t n_sync = rank0_only ? std::min<size_t>(1, ranks_.size()) : ranks_.size();
+            for (size_t ri = 0; ri < n_sync; ++ri) {
+                const int status = rad_stream_sync(ranks_[ri]->ctx.stream());
                 if (status < 0 && fence_error == RAD_OK) fence_error = status;
             }
             if (fence_error < 0) fatal("encoder readback did not drain; request storage is still owned");

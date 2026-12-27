@@ -10800,3 +10800,285 @@ TEST(default_per_card_budget_off_leaves_unequal_cards_on_the_common_split) {
     CHECK_EQ(def.vram_kv_mib, off.vram_kv_mib);
 }
 
+/* Fix 4 (v3.3.0): Gemma-4 / Hybrid SWA+Global KV pool-splitter fix.
+ * Reproduces Gemma-4-31B-it's exact TP=2 geometry (50 SWA layers @ 400 KiB/tok, window=1024;
+ * 10 global layers @ 40 KiB/tok; 19.67 GiB/card KV budget). Previously, default --max-num-seqs 256
+ * handed 90.9% (17.88 GiB) to kv_sliding and starved kv_global to just 46,880 tokens!
+ * Verifies: (1) >7.5x global context recovery at max_seqs=256 (fitting full 262K+ context),
+ * (2) exact window_pool_cap preservation at max_seqs=8 and max_seqs=4, (3) strict monotonicity
+ * of paged_tokens(budget) & exact pool_mib_for_tokens() inversion, and (4) uneven TP rank
+ * block-count parity (dear vs cheap vs zero global rank). */
+TEST(v330_gemma4_hybrid_swa_global_pool_splitter_prevents_global_starvation) {
+    constexpr int64_t MiB = 1ll << 20;
+    constexpr int64_t GiB = 1ll << 30;
+    auto make_gemma4_groups = [&](int64_t swa_heads, int64_t glob_heads, bool glob_zero = false) {
+        std::vector<KVGroupInfo> g;
+        g.push_back(null_group());
+        std::vector<int32_t> swa_layers, glob_layers;
+        for (int32_t l = 0; l < 60; ++l) {
+            if ((l + 1) % 6 == 0) glob_layers.push_back(l);
+            else                  swa_layers.push_back(l);
+        }
+        /* 50 SWA layers: n_head_kv=8/card (TP=2), head_dim=256, bf16 -> 50*2*8*256*2 = 400 KiB/tok */
+        KVGroupInfo swa = paged_group("kv_sliding", RAD_KV_WINDOW, swa_heads, 16, swa_layers, 1024);
+        swa.decl.head_dim = 256;
+        g.push_back(std::move(swa));
+        /* 10 Global layers: n_head_kv=2/card (TP=2), head_dim=512, bf16 -> 10*2*2*512*2 = 40 KiB/tok */
+        KVGroupInfo glob = paged_group("kv_global", RAD_KV_FULL, glob_heads, 16, glob_layers, 0);
+        glob.decl.head_dim = 512;
+        glob.zero = glob_zero;
+        g.push_back(std::move(glob));
+        return g;
+    };
+
+    const int64_t budget_tp2 = (int64_t)(19.67 * (double)GiB);
+
+    /* 1. Default --max-num-seqs 256 on 19.67 GiB/card (TP=2):
+     *    Old splitter gave kv_global only 46,880 tokens (1.79 GiB, 9.1%).
+     *    Fixed splitter unlocks > 350,000 global tokens (> 7.5x) while holding 12+ concurrent SWA windows! */
+    {
+        Config c = small_config();
+        c.max_seqs = 256;
+        c.max_ctx  = 262144;
+        c.max_tok  = 2048;
+        c.checkpoint_slots = 0;
+        KVManager kv;
+        CHECK_OK(kv.plan_groups(make_gemma4_groups(8, 2), c));
+        const int64_t tok = kv.paged_tokens(budget_tp2);
+        CHECK(tok >= 350000);   /* > 7.5x old 46,880; fits full 262K + prefix cache! */
+
+        /* Verify strict monotonicity across 100 budget steps from 0 to 24 GiB. */
+        int64_t prev = 0;
+        for (int s = 0; s <= 100; ++s) {
+            const int64_t b = (int64_t)s * (240 * MiB);
+            const int64_t t = kv.paged_tokens(b);
+            CHECK(t >= prev);
+            prev = t;
+        }
+        /* Exact MiB inverse check at 262,144 tokens (must fit well inside 19.67 GiB!). */
+        const int64_t need_262k = kv.pool_mib_for_tokens(262144, 20142);
+        CHECK(need_262k > 0 && need_262k < 16000);
+        CHECK(kv.paged_tokens(need_262k * MiB) >= 262144);
+        CHECK(kv.paged_tokens((need_262k - 1) * MiB) < 262144);
+    }
+
+    /* 2. Bounded max_seqs=8 and max_seqs=4 hit exact window_pool_cap and yield > 400K / 450K tokens. */
+    {
+        for (auto [seqs, min_tok] : std::vector<std::pair<int64_t, int64_t>>{ {8, 405000}, {4, 450000} }) {
+            Config c = small_config();
+            c.max_seqs = seqs;
+            c.max_ctx  = 262144;
+            c.max_tok  = 2048;
+            c.checkpoint_slots = 0;
+            KVManager kv;
+            CHECK_OK(kv.plan_groups(make_gemma4_groups(8, 2), c));
+            const int64_t tok = kv.paged_tokens(budget_tp2);
+            CHECK(tok >= min_tok);
+        }
+    }
+
+    /* 3. TP=1 32 GB (12.8 GiB KV, 800 KiB/tok SWA + 80 KiB/tok global) @ max_seqs=256:
+     *    Old splitter starved global to 15,248 tokens; fixed splitter unlocks > 95,000 tokens (> 6.2x). */
+    {
+        Config c = small_config();
+        c.max_seqs = 256;
+        c.max_ctx  = 262144;
+        c.max_tok  = 2048;
+        c.checkpoint_slots = 0;
+        KVManager kv;
+        CHECK_OK(kv.plan_groups(make_gemma4_groups(16, 4), c));
+        const int64_t tok = kv.paged_tokens((int64_t)(12.8 * (double)GiB));
+        CHECK(tok >= 95000);
+    }
+
+    /* 4. Uneven TP rank parity: dear vs cheap vs zero-global rank carve identical block counts
+     *    for BOTH kv_sliding and kv_global once capped to the least rank's paged_tokens! */
+    {
+        std::vector<KVGroupInfo> dear_g  = make_gemma4_groups(4, 2, false);
+        std::vector<KVGroupInfo> cheap_g = make_gemma4_groups(2, 1, false);
+        std::vector<KVGroupInfo> zero_g  = make_gemma4_groups(4, 2, true);
+        /* Scale down head_dim so the test carves real host pools in a few MiB under ASan. */
+        for (auto* vec : { &dear_g, &cheap_g, &zero_g }) {
+            (*vec)[1].decl.head_dim = 16;
+            (*vec)[2].decl.head_dim = 32;
+        }
+        (void)check_inverse_and_carve(dear_g, cheap_g, 64);
+
+        /* Also verify a rank where kv_global is zero (only kv_sliding open) carves identical blocks. */
+        Fixture dear, zero;
+        dear.cfg.max_seqs = zero.cfg.max_seqs = 64;
+        dear.cfg.max_tok  = zero.cfg.max_tok  = 128;
+        dear.cfg.checkpoint_slots = zero.cfg.checkpoint_slots = 0;
+        dear.cfg.vram_kv_mib = 32;
+        CHECK_OK(dear.kv.plan_groups(dear_g, dear.cfg));
+        CHECK_OK(zero.kv.plan_groups(zero_g, zero.cfg));
+        const int64_t T = dear.kv.paged_tokens(32 * MiB);
+        CHECK(T > 0);
+        const int64_t z_need = zero.kv.pool_mib_for_tokens(T, 32);
+        CHECK(z_need > 0 && z_need <= 32);
+        zero.cfg.vram_kv_mib = z_need;
+        CHECK_OK(configure_pools(dear.pools, dear.cfg));
+        CHECK_OK(configure_pools(zero.pools, zero.cfg));
+        dear.kv.cap_paged_tokens(T);
+        zero.kv.cap_paged_tokens(T);
+        CHECK_OK(dear.kv.carve(dear.pools.kv()));
+        CHECK_OK(zero.kv.carve(zero.pools.kv()));
+        CHECK_EQ(zero.kv.plan(1)->n_blocks, dear.kv.plan(1)->n_blocks);
+        CHECK_EQ(zero.kv.plan(2)->n_blocks, dear.kv.plan(2)->n_blocks);
+    }
+
+    /* 5 (P0-4 & Ergo P2): Heterogeneous block_sizes (bs_full=64 > bs_win=16 AND non-dividing
+     *    bs_full=24, bs_win=16) find the exact maximum token count without min_bs truncation,
+     *    and pool_mib_for_tokens() round-trips cleanly! */
+    {
+        auto make_mixed_bs = [](int64_t bs_win, int64_t bs_full) {
+            std::vector<KVGroupInfo> g;
+            g.push_back(null_group());
+            KVGroupInfo w = paged_group("kv_win", RAD_KV_WINDOW, 4, bs_win, { 0, 1, 2, 3 }, 1024);
+            w.decl.head_dim = 64;
+            g.push_back(std::move(w));
+            KVGroupInfo f = paged_group("kv_full", RAD_KV_FULL, 4, bs_full, { 4, 5 }, 0);
+            f.decl.head_dim = 64;
+            g.push_back(std::move(f));
+            return g;
+        };
+        for (auto [bs_w, bs_f] : std::vector<std::pair<int64_t, int64_t>>{ {16, 64}, {16, 24} }) {
+            Config c = small_config();
+            c.max_seqs = 128;
+            c.max_ctx  = 262144;
+            c.max_tok  = 2048;
+            c.checkpoint_slots = 0;
+            KVManager kv;
+            CHECK_OK(kv.plan_groups(make_mixed_bs(bs_w, bs_f), c));
+            const int64_t budget = 512 * MiB;
+            const int64_t tok = kv.paged_tokens(budget);
+            const int64_t n_f = tok / bs_f;
+            CHECK(n_f > 0);
+            const int64_t need_mib = kv.pool_mib_for_tokens(tok, 512);
+            CHECK(need_mib > 0 && need_mib <= 512);
+            CHECK(kv.paged_tokens(need_mib * MiB) >= tok);
+        }
+    }
+
+    /* 6 (P0-4): runtime_win (RAD_KV_RING) group beside zeroed RAD_KV_FULL + open fixed
+     *    RAD_KV_WINDOW MUST be treated as unbounded (never priced at window_pool_cap and never
+     *    causing carve_into() RAD_E_NOMEM!). */
+    {
+        std::vector<KVGroupInfo> g;
+        g.push_back(null_group());
+        KVGroupInfo w = paged_group("kv_win", RAD_KV_WINDOW, 2, 16, { 0, 1 }, 256);
+        w.decl.head_dim = 16;
+        g.push_back(std::move(w));
+        KVGroupInfo f = paged_group("kv_full_zero", RAD_KV_FULL, 2, 16, { 2 }, 0);
+        f.decl.head_dim = 16;
+        f.zero = true;
+        g.push_back(std::move(f));
+        KVGroupInfo r = paged_group("kv_ring", RAD_KV_RING, 2, 16, { 3 }, 256);
+        r.decl.head_dim = 16;
+        g.push_back(std::move(r));
+
+        Fixture fx;
+        fx.cfg.max_seqs = 64;
+        fx.cfg.max_ctx  = 65536;
+        fx.cfg.max_tok  = 128;
+        fx.cfg.checkpoint_slots = 0;
+        fx.cfg.vram_kv_mib = 16;
+        CHECK_OK(fx.kv.declare_runtime_window(3, 256));
+        CHECK_OK(fx.kv.plan_groups(g, fx.cfg));
+        const int64_t tok = fx.kv.paged_tokens(16 * MiB);
+        CHECK(tok > 0 && tok != KVManager::kUnboundedTokens);
+        CHECK_OK(configure_pools(fx.pools, fx.cfg));
+        CHECK_OK(fx.kv.carve(fx.pools.kv()));
+        CHECK(fx.kv.plan(3)->n_blocks > 0);
+        CHECK(fx.kv.plan(1)->n_blocks > 0);
+    }
+
+    /* 7 (P0-3): kvstream on RAD_KV_FULL + zeroed RAD_KV_WINDOW rank carves identical n_blocks
+     *    across dear vs zero ranks (zero_blocks respects kvstream exclusions!). */
+    {
+        auto make_stream_g = [](bool zero_win) {
+            std::vector<KVGroupInfo> g;
+            g.push_back(null_group());
+            KVGroupInfo w = paged_group("kv_win", RAD_KV_WINDOW, 2, 16, { 0, 1 }, 256);
+            w.decl.head_dim = 16;
+            w.zero = zero_win;
+            g.push_back(std::move(w));
+            KVGroupInfo f = paged_group("kv_full", RAD_KV_FULL, 2, 16, { 2 }, 0);
+            f.decl.head_dim = 16;
+            g.push_back(std::move(f));
+            return g;
+        };
+        Fixture dear, zero;
+        dear.cfg.max_seqs = zero.cfg.max_seqs = 64;
+        dear.cfg.max_ctx  = zero.cfg.max_ctx  = 65536;
+        dear.cfg.max_tok  = zero.cfg.max_tok  = 128;
+        dear.cfg.checkpoint_slots = zero.cfg.checkpoint_slots = 0;
+        dear.cfg.kv_resident = zero.cfg.kv_resident = 2048;
+        dear.cfg.kv_streams  = zero.cfg.kv_streams  = true;
+        dear.cfg.vram_kv_mib = zero.cfg.vram_kv_mib = 32;
+        CHECK_OK(dear.kv.plan_groups(make_stream_g(false), dear.cfg));
+        CHECK_OK(zero.kv.plan_groups(make_stream_g(true), zero.cfg));
+        const int64_t t_dear = dear.kv.paged_tokens(32 * MiB);
+        const int64_t t_zero = zero.kv.paged_tokens(32 * MiB);
+        const int64_t T = (t_dear == KVManager::kUnboundedTokens) ? t_zero
+                        : (t_zero == KVManager::kUnboundedTokens) ? t_dear
+                        : std::min(t_dear, t_zero);
+        CHECK(T > 0 && T != KVManager::kUnboundedTokens);
+        CHECK_OK(configure_pools(dear.pools, dear.cfg));
+        CHECK_OK(configure_pools(zero.pools, zero.cfg));
+        dear.kv.cap_paged_tokens(T);
+        zero.kv.cap_paged_tokens(T);
+        CHECK_OK(dear.kv.carve(dear.pools.kv()));
+        CHECK_OK(zero.kv.carve(zero.pools.kv()));
+        CHECK_EQ(zero.kv.plan(1)->n_blocks, dear.kv.plan(1)->n_blocks);
+    }
+
+    /* 8 (P1-2): Sub-step tokens_cap_ (0 < tokens_cap_ < step, cap_units == 0) MUST NEVER return
+     *    tokens > tokens_cap_ (prevents cross-rank block-table desync on uneven TP). */
+    {
+        std::vector<KVGroupInfo> g;
+        g.push_back(null_group());
+        KVGroupInfo w = paged_group("kv_win", RAD_KV_WINDOW, 2, 16, { 0, 1 }, 256);
+        w.decl.head_dim = 16;
+        w.zero = true;
+        g.push_back(std::move(w));
+        KVGroupInfo f = paged_group("kv_full", RAD_KV_FULL, 2, 64, { 2 }, 0);
+        f.decl.head_dim = 16;
+        g.push_back(std::move(f));
+
+        Config c = small_config();
+        c.max_seqs = 64;
+        c.max_ctx  = 65536;
+        c.max_tok  = 128;
+        c.checkpoint_slots = 0;
+        KVManager kv;
+        CHECK_OK(kv.plan_groups(g, c));
+        kv.cap_paged_tokens(48); /* 0 < 48 < step(64) -> cap_units == 0! */
+        const int64_t tok = kv.paged_tokens(32 * MiB);
+        CHECK(tok <= 48);
+    }
+
+    /* 9 (Bug 2 — live R9700 Gate 4B): Gemma-4 TP=2 WITH 5-layer full DFlash drafter
+     *    (50L SWA w=1024 @ 400 KiB/tok + 10L global h512 @ 40 KiB/tok + 5L draft @ 10 KiB/tok)
+     *    at --max-num-seqs 256 and omni-auto max_ctx=131072 MUST yield kv_global >= 250,000
+     *    tokens (and NOT 42K!). */
+    {
+        std::vector<KVGroupInfo> g = make_gemma4_groups(8, 2, false);
+        KVGroupInfo draft = paged_group("kv_draft", RAD_KV_FULL, 2, 16, { 60, 61, 62, 63, 64 }, 0);
+        draft.decl.head_dim = 256; /* 5 * 2 * 2 * 256 * 2 = 10 KiB/tok (25% of kv_global) */
+        draft.drafter = true;
+        g.push_back(std::move(draft));
+
+        Config c = small_config();
+        c.max_seqs = 256;
+        c.max_ctx  = 131072; /* omni-defaults 32 GB tier cap (no longer clamped to 8192!) */
+        c.max_tok  = 2048;
+        c.checkpoint_slots = 0;
+        KVManager kv;
+        CHECK_OK(kv.plan_groups(g, c));
+        /* Live Gemma-4 TP=2 KV pool is ~17.6-18.5 GiB/card */
+        const int64_t tok = kv.paged_tokens((int64_t)(18.0 * (double)GiB));
+        CHECK(tok >= 250000);
+    }
+}
+

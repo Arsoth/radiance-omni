@@ -301,6 +301,10 @@ struct OpInfo {
     int64_t               range_lo = 0, range_hi = 0;
     std::vector<Band>     bands;
     std::vector<rad_weight> weights;
+    /* Declared buffer operands (Builder::op_reads / Builder::op_writes), used for exact
+     * encoder-subgraph dataflow analysis (encoder_supports_rank0_only / omit_peer_towers). */
+    std::vector<rad_buf>  reads;
+    std::vector<rad_buf>  writes;
     /* The schema operand position each declared weight belongs to, parallel to `weights`. Not the
      * index: RAD_OPD_WTAB lets one operand consume a run of declared weights (a MoE layer's
      * experts), so the mapping is many-to-one. Recorded once at declare so call sites cannot
