@@ -36925,6 +36925,7 @@ static void dense_prefill_bench(const Plugin& pl, int iters) {
 
 #include "r4d_selftest_hy4.h"
 #include "r4d_selftest_npack.h"
+#include "r4d_selftest_prokv.h"
 
 static void device_phase(const Plugin& pl) {
     int n = 0;
@@ -36969,6 +36970,9 @@ static void device_phase(const Plugin& pl) {
         { "hc_npack_socket_inject_bf16", npackst::socket_inject_case },
         { "hc_npack_cast_gate_bf16", npackst::cast_gate_case },
     });
+#ifdef RAD_OMNI_ONLY
+    prokvst::dispatch_all(pl);
+#endif
     if (sel("attn_dense_h640_bf16") || sel("attn_dense_h1024_bf16")) g3::attn_wide_cases(pl, {640, 1024});
     if (sel("conv3d_ndhwc_rgb")) {
         ups::conv3d_plain_case(pl, true, 1);
