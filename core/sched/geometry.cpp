@@ -151,8 +151,9 @@ int chunk_geometry_resolve(const Program& prog, const Config& cfg, ChunkGeometry
         g.checkpoint_interval = 0;
     g.window_ckpt = !has_linear && g.checkpoint_interval > 0;
     g.window_periodic = g.window_ckpt && cfg.checkpoint_policy != "tip-only";
-    /* Window checkpoints do not support skipping snapshots inside a prefill span. */
-    g.span = (g.checkpoint_interval > 0 && !g.window_ckpt && cfg.prefill_span > 1)
+    /* Window checkpoints do not support skipping snapshots inside a prefill span (even when
+     * accompanied by a linear metadata group such as Gemma-4 PRO-KV). */
+    g.span = (g.checkpoint_interval > 0 && !g.window_ckpt && !has_window && cfg.prefill_span > 1)
            ? cfg.prefill_span : 1;
     g.shared_tok = prefill_shared_tok(cfg);
 

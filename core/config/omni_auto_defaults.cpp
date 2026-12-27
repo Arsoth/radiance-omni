@@ -1079,7 +1079,14 @@ void resolve_vision_tower_placement(const AutoPolicyContext& ctx,
         }
         const std::string eff_kv_dt = cfg->kv_cache_dtype.empty() ? "bf16" : cfg->kv_cache_dtype;
         const int64_t kv_bpt        = scaled_kv_bytes_per_tok(ctx.kv_bytes_per_tok_bf16, eff_kv_dt);
+#ifdef RAD_OMNI_ONLY
+        const bool swa_bf16         = cfg->kv_sliding_bf16 && ctx.model_arch == "gemma4";
+        const int64_t kv_win_seq    = swa_bf16
+                                          ? ctx.kv_window_bytes_per_seq_bf16
+                                          : scaled_kv_bytes_per_tok(ctx.kv_window_bytes_per_seq_bf16, eff_kv_dt);
+#else
         const int64_t kv_win_seq    = scaled_kv_bytes_per_tok(ctx.kv_window_bytes_per_seq_bf16, eff_kv_dt);
+#endif
         int64_t vis_tier_cap = kMaxCtx32GbCap;
         if      (eff_vram <= kVram16GbTierBytes)    vis_tier_cap = kMaxCtx16GbCap;
         else if (eff_vram <  kVram32GbTierMinBytes) vis_tier_cap = kMaxCtx24GbCap;
@@ -1508,7 +1515,14 @@ void resolve_live_tiering_guard(const AutoPolicyContext& ctx,
         const int64_t dense_overhead = estimate_dense_vram_overhead(ctx, *cfg, eff_vram);
         const std::string eff_kv_dt  = cfg->kv_cache_dtype.empty() ? "bf16" : cfg->kv_cache_dtype;
         const int64_t kv_bpt         = scaled_kv_bytes_per_tok(ctx.kv_bytes_per_tok_bf16, eff_kv_dt);
+#ifdef RAD_OMNI_ONLY
+        const bool swa_bf16          = cfg->kv_sliding_bf16 && ctx.model_arch == "gemma4";
+        const int64_t kv_win_seq     = swa_bf16
+                                           ? ctx.kv_window_bytes_per_seq_bf16
+                                           : scaled_kv_bytes_per_tok(ctx.kv_window_bytes_per_seq_bf16, eff_kv_dt);
+#else
         const int64_t kv_win_seq     = scaled_kv_bytes_per_tok(ctx.kv_window_bytes_per_seq_bf16, eff_kv_dt);
+#endif
         const int64_t min_ctx        = (ctx.model_n_ctx_train > 0)
                                            ? std::min<int64_t>(ctx.model_n_ctx_train, kMaxCtxStepFloor)
                                            : kMaxCtxStepFloor;
@@ -1654,7 +1668,14 @@ void resolve_host_pool_mib(const AutoPolicyContext& ctx,
 
         const std::string eff_kv_dt = cfg->kv_cache_dtype.empty() ? "bf16" : cfg->kv_cache_dtype;
         const int64_t kv_bpt = scaled_kv_bytes_per_tok(ctx.kv_bytes_per_tok_bf16, eff_kv_dt);
+#ifdef RAD_OMNI_ONLY
+        const bool swa_bf16 = cfg->kv_sliding_bf16 && ctx.model_arch == "gemma4";
+        const int64_t kv_win_seq = swa_bf16
+                                       ? ctx.kv_window_bytes_per_seq_bf16
+                                       : scaled_kv_bytes_per_tok(ctx.kv_window_bytes_per_seq_bf16, eff_kv_dt);
+#else
         const int64_t kv_win_seq = scaled_kv_bytes_per_tok(ctx.kv_window_bytes_per_seq_bf16, eff_kv_dt);
+#endif
         const int64_t eff_seqs = std::max<int64_t>(1, cfg->max_seqs);
         const int64_t min_ctx = (ctx.model_n_ctx_train > 0)
                                     ? std::min<int64_t>(ctx.model_n_ctx_train, kMaxCtxStepFloor)
@@ -1911,7 +1932,14 @@ void resolve_max_model_len(const AutoPolicyContext& ctx,
 
         const std::string eff_kv_dt = cfg->kv_cache_dtype.empty() ? "bf16" : cfg->kv_cache_dtype;
         const int64_t kv_bpt        = scaled_kv_bytes_per_tok(ctx.kv_bytes_per_tok_bf16, eff_kv_dt);
+#ifdef RAD_OMNI_ONLY
+        const bool swa_bf16         = cfg->kv_sliding_bf16 && ctx.model_arch == "gemma4";
+        const int64_t kv_win_seq    = swa_bf16
+                                          ? ctx.kv_window_bytes_per_seq_bf16
+                                          : scaled_kv_bytes_per_tok(ctx.kv_window_bytes_per_seq_bf16, eff_kv_dt);
+#else
         const int64_t kv_win_seq    = scaled_kv_bytes_per_tok(ctx.kv_window_bytes_per_seq_bf16, eff_kv_dt);
+#endif
         const int64_t eff_seqs      = std::max<int64_t>(1, cfg->max_seqs);
         const __int128 kv_fixed_rec =
             (__int128)std::max<int64_t>(0, ctx.kv_fixed_bytes_per_seq) * (__int128)eff_seqs;

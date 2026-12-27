@@ -1609,6 +1609,71 @@ SHAPE_FN(attn_paged_tree) {
     return o.idx_c({ M }, -2).finish("attn_paged_tree", operand, out);
 }
 
+#ifdef RAD_OMNI_ONLY
+SHAPE_FN(attn_paged_prokv) {
+    if (operand < 8) return ref_attn_paged_shape(p, n_p, operand, out);
+    RadOpdDesc probe{};
+    const int prc = ref_attn_paged_shape(p, n_p, 0, &probe);
+    if (prc != RAD_OK) return prc;
+    const int64_t hd = G("head_dim"), gqa = GD("gqa", 1);
+    const int64_t nh = GD("n_head", gqa);
+    const int64_t kvh = gqa > 0 ? nh / gqa : 0;
+    if (hd <= 0 || kvh <= 0) return RAD_E_UNSUPPORTED;
+    if (operand == 8) return Opd().skip(8).idx_c({ 1, 1 }, 0).skip(1).finish("attn_paged_prokv", operand, out);
+    if (operand == 9) return Opd().skip(9).idx_c({ 1, kvh, RAD_PROKV_STATE_ROWS, hd }, 0).finish("attn_paged_prokv", operand, out);
+    return RAD_E_SHAPE;
+}
+SHAPE_FN(attn_paged_prokv_tree) {
+    if (operand < 9) return ref_attn_paged_tree_shape(p, n_p, operand, out);
+    RadOpdDesc probe{};
+    const int prc = ref_attn_paged_tree_shape(p, n_p, 0, &probe);
+    if (prc != RAD_OK) return prc;
+    const int64_t hd = G("head_dim"), gqa = GD("gqa", 1);
+    const int64_t nh = GD("n_head", gqa);
+    const int64_t kvh = gqa > 0 ? nh / gqa : 0;
+    if (hd <= 0 || kvh <= 0) return RAD_E_UNSUPPORTED;
+    if (operand == 9) return Opd().skip(9).idx_c({ 1, 1 }, 0).skip(1).finish("attn_paged_prokv_tree", operand, out);
+    if (operand == 10) return Opd().skip(10).idx_c({ 1, kvh, RAD_PROKV_STATE_ROWS, hd }, 0).finish("attn_paged_prokv_tree", operand, out);
+    return RAD_E_SHAPE;
+}
+SHAPE_FN(gemma4_prokv_update) {
+    const int64_t M = G("M"), hd = G("head_dim"), nkv = G("n_head_kv");
+    const uint32_t dt = act_dt(p, n_p);
+    if (M <= 0 || hd <= 0 || nkv <= 0) return RAD_E_UNSUPPORTED;
+    return Opd()
+        .t(dt, { M, nkv * hd })
+        .t(dt, { hd })
+        .idx({ M }, M)
+        .t_idx({ 2 }, M, -1, (uint32_t)RAD_OPD_F_IDX_CU)
+        .idx_c({ 1, 1 }, 0)
+        .idx_c({ 1, nkv, RAD_PROKV_STATE_ROWS, hd }, 0)
+        .finish("gemma4_prokv_update", operand, out);
+}
+SHAPE_FN(gemma4_prokv_qnr_store) {
+    const int64_t M = G("M"), hd = G("head_dim"), nq = G("n_head"), nkv = G("n_head_kv");
+    const int64_t bs = GD("block_size", 16);
+    const uint32_t dt = act_dt(p, n_p);
+    const uint32_t kvd = dt_parse(gs(p, n_p, "kv_dtype"));
+    const uint32_t kvdt = kvd == (uint32_t)RAD_DT_INVALID ? (uint32_t)RAD_BF16 : kvd;
+    if (M <= 0 || hd <= 0 || nq < 0 || nkv <= 0 || bs <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t nblk = (M + bs - 1) / bs + 1;
+    return Opd()
+        .t(dt, { M, std::max<int64_t>(1, nq) * hd })
+        .t(dt, { M, nkv * hd })
+        .t(dt, { M, nkv * hd })
+        .idx({ M }, M)
+        .t(dt, { hd })
+        .t(dt, { hd })
+        .idx_u({ M }, nblk * bs)
+        .t(kvdt, { nblk, nkv, bs, rad_kv_row_elems(kvdt, hd) })
+        .t_idx({ 2 }, M, -1, (uint32_t)RAD_OPD_F_IDX_CU)
+        .idx_c({ 1 }, M)
+        .idx_c({ 1, 1 }, 0)
+        .idx_c({ 1, nkv, RAD_PROKV_STATE_ROWS, hd }, 0)
+        .finish("gemma4_prokv_qnr_store", operand, out);
+}
+#endif
+
 /* attn_paged's operands with the sinks before `out`: a learned logit a query head. */
 SHAPE_FN(attn_paged_sink) {
     if (operand < 7) return ref_attn_paged_shape(p, n_p, operand, out);

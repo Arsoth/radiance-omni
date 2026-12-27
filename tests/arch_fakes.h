@@ -117,6 +117,11 @@ struct RadBuilder {
         return vocab ? vocab->count(op) != 0 : undeclared.count(op) == 0;
     }
     int64_t kv_block = 16;
+#ifdef RAD_OMNI_ONLY
+    int kv_sliding_bf16 = 0;
+    int kv_sink_tokens  = 0;
+    int kv_prokv        = 0;
+#endif
 
     /* The buffer the plugin named as this step's logits (rad_declare_logits), or as its pooled
      * output (rad_declare_pooled). */
@@ -593,6 +598,11 @@ extern "C" int rad_kv_group_dense_read(RadBuilder* b, rad_kvgroup g) {
     b->kv_groups[g - 1].dense = true;
     return RAD_OK;
 }
+#ifdef RAD_OMNI_ONLY
+extern "C" int rad_kv_sliding_bf16(RadBuilder* b) { return b ? b->kv_sliding_bf16 : 0; }
+extern "C" int rad_kv_sink_tokens(RadBuilder* b)  { return b ? b->kv_sink_tokens : 0; }
+extern "C" int rad_kv_prokv(RadBuilder* b)        { return b ? b->kv_prokv : 0; }
+#endif
 /* Recorded like zero, and like the real builder refused on a zero or unpaged group. Not part of
  * graph_hash(): the flag changes what a host tier slot holds, not the graph, so the pinned
  * graphs stand. */

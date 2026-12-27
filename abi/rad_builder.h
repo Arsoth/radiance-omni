@@ -742,6 +742,31 @@ int rad_weight_row_order(RadBuilder* b, rad_weight w, const int32_t* order, int6
  * Additive export; RAD_ABI_VERSION does not move. */
 int rad_expert_profile(RadBuilder* b, int layer, float* share, int64_t n);
 
+#ifdef RAD_OMNI_ONLY
+/* OMNI-ONLY -- per-group SWA bf16 split, lossless <bos> sink tokens, and PRO-KV centering
+ * (--kv-sliding-bf16, --kv-sink-tokens, --kv-prokv). Additive exports; RAD_ABI_VERSION stays 53u
+ * and no ABI struct layout changes.
+ *
+ * Per-(slot, kv_head) state layout in the RAD_KV_LINEAR group `kv_global_prokv` (dtype RAD_I32,
+ * state_dim = { RAD_PROKV_STATE_ROWS, head_dim }, 7 * head_dim * 4 bytes per head):
+ *   row 0      [0 .. HD)         : float mu_k[HD]        (frozen pre-RoPE K mean = mu_v * w_kn)
+ *   row 1      [0 .. HD)         : float mu_v[HD]        (frozen V mean)
+ *   rows 2..3  [0 .. 4*HD bf16)  : uint16_t sink_k[4][HD] (lossless bf16 post-RoPE K, pos 0..3)
+ *   rows 4..5  [0 .. 4*HD bf16)  : uint16_t sink_v[4][HD] (lossless bf16 V_norm, pos 0..3)
+ *   row 6      word 0            : int32_t flags (bit 0: mu_frozen, bit 1: mu_active,
+ *                                                 bits 4..7: sink_valid_mask)
+ */
+enum {
+    RAD_PROKV_MAX_SINK   = 4,
+    RAD_PROKV_STATE_ROWS = 7,
+    RAD_PROKV_F_FROZEN   = 1,
+    RAD_PROKV_F_ACTIVE   = 2
+};
+int rad_kv_sliding_bf16(RadBuilder* b);
+int rad_kv_sink_tokens(RadBuilder* b);
+int rad_kv_prokv(RadBuilder* b);
+#endif
+
 /* This rank keeps no cache for the group. The group is still declared as on every other rank (the
  * scheduler indexes groups by position and one block table serves every rank, so it must exist
  * with the same block size and layers), but no pool is carved for it. For a rank the geometry

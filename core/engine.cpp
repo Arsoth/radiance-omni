@@ -6570,6 +6570,12 @@ std::string Engine::prefix_file_identity() const {
               (long long)geo_.checkpoint_interval,
               cfg_.prefix_exact ? "exact" : "nearest",
               (long long)geo_.grid, ck_store_.disk_mode() ? 1 : 0);
+#ifdef RAD_OMNI_ONLY
+    if (cfg_.kv_sliding_bf16 || cfg_.kv_sink_tokens > 0 || cfg_.kv_prokv) {
+        id += fmt("; kv_swa_bf16 %d kv_sink %d kv_prokv %d",
+                  (int)cfg_.kv_sliding_bf16, cfg_.kv_sink_tokens, (int)cfg_.kv_prokv);
+    }
+#endif
 
     /* Rotary / YaRN identity: both CLI override string and effective post-override KV keys. */
     id += "; rope_cli " + (cfg_.rope_scaling.empty() ? std::string("container") : cfg_.rope_scaling);

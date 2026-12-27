@@ -862,6 +862,9 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--omni-lua-timeout-ms", { "5000" } },
         { "--omni-lua-workers", { "2" } },
         { "--omni-cos-cli", { "/opt/radiance/bin/cos_exec_cli" } },
+        { "--kv-sliding-bf16", { "on" } },
+        { "--kv-sink-tokens", { "4" } },
+        { "--kv-prokv", { "on" } },
 #endif
         { "--lpm-sibling-window", { "16" } },
         { "--msg-boundary-ckpt", { "on" } },

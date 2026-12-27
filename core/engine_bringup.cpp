@@ -3028,6 +3028,25 @@ int Engine::declare() {
                     sw_per_seq > (__int128)INT64_MAX ? INT64_MAX : (int64_t)sw_per_seq;
                 actx.kv_window_tokens = sw_win;
             }
+            /* Inside outer #ifdef RAD_OMNI_ONLY (line 2156). */
+            if (actx.model_arch == "gemma4" && (cfg_.kv_sink_tokens > 0 || cfg_.kv_prokv) &&
+                n_full > 0) {
+                const int64_t kv_g_all = meta_first({ "num_global_key_value_heads",
+                                                      "text_config.num_global_key_value_heads",
+                                                      "gemma4.attention.head_count_kv_full",
+                                                      "attention.head_count_kv_full" },
+                                                    meta_.n_head_kv > 0 ? meta_.n_head_kv : 4);
+                const int64_t hd_g = meta_first({ "global_head_dim",
+                                                  "text_config.global_head_dim",
+                                                  "gemma4.attention.key_length_full",
+                                                  "attention.key_length_full" }, 512);
+                const int64_t kv_g_rank = std::max<int64_t>(1, ceil_div_pos(kv_g_all, tp_i));
+                const __int128 prokv_seq =
+                    (__int128)n_full * kv_g_rank * RAD_PROKV_STATE_ROWS * hd_g * 4;
+                const __int128 tot_fixed = (__int128)actx.kv_fixed_bytes_per_seq + prokv_seq;
+                actx.kv_fixed_bytes_per_seq =
+                    tot_fixed > (__int128)INT64_MAX ? INT64_MAX : (int64_t)tot_fixed;
+            }
         }
         actx.is_omni_container = (omni_ != nullptr);
         actx.omni_has_default_hats = (omni_ && omni_->default_hats_section() != nullptr);
@@ -4265,13 +4284,21 @@ int Engine::declare() {
                 ld.cfg = &cfg_.lora;
                 ld.targets = lora_targets_;
                 ld.sites_out = &r->lora_sites;
+#ifdef RAD_OMNI_ONLY
+                KvProkvDeclareOpts kv_prokv_opts{ cfg_.kv_sliding_bf16, cfg_.kv_sink_tokens,
+                                                  cfg_.kv_prokv };
+#endif
                 st[(size_t)ri] = rad_tools_declare(plugins_, meta_, bc, &r->program,
                                                    [this, ri](RadBuilder* bb, int64_t lw) {
                                                        return declare_sampler(ri, bb, lw);
                                                    },
                                                    nullptr, sources(), true,
                                                    cfg_.lora.enabled() ? &ld : nullptr,
-                                                   &expert_profile_);
+                                                   &expert_profile_
+#ifdef RAD_OMNI_ONLY
+                                                   , &kv_prokv_opts
+#endif
+                                                   );
             });
         }
         /* A message is a step's bf16 residual rows, so the floor is a row count: a decode step has
@@ -4508,6 +4535,25 @@ int Engine::declare() {
             run_declare_pass(false);
         }
     }
+
+#ifdef RAD_OMNI_ONLY
+    /* Runs once after the final run_declare_pass has joined all rank threads cleanly. */
+    if (!ranks_.empty() && ranks_[0] &&
+        (cfg_.kv_sliding_bf16 || cfg_.kv_sink_tokens > 0 || cfg_.kv_prokv)) {
+        bool has_prokv_grp = false, has_swa_bf16 = false;
+        for (const KVGroupInfo& kg : ranks_[0]->program.kv_groups) {
+            if (kg.name == "kv_global_prokv") has_prokv_grp = true;
+            if (kg.decl.kind == RAD_KV_WINDOW && kg.decl.dtype == RAD_BF16 && !kg.drafter)
+                has_swa_bf16 = true;
+        }
+        if ((cfg_.kv_sink_tokens > 0 || cfg_.kv_prokv) && !has_prokv_grp)
+            RAD_WARN("--kv-sink-tokens / --kv-prokv had no effect on this architecture plugin "
+                     "(supported on Gemma-4 dense global v_from_k=1 layers in gemma4_bf16)");
+        if (cfg_.kv_sliding_bf16 && cfg_.kv_cache_dtype != "bf16" && !has_swa_bf16)
+            RAD_WARN("--kv-sliding-bf16 had no effect on this architecture plugin "
+                     "(no bf16 sliding-window group declared)");
+    }
+#endif
 
     /* Declare always completes and reports the full miss list (spec §1 step 4), after the join and
      * in rank order so lists do not interleave. Printed once when all ranks agree (the normal
@@ -4861,6 +4907,10 @@ void Engine::probe_arena_levels() {
                     LoraDeclare ld;
                     ld.cfg = &cfg_.lora;
                     ld.targets = lora_targets_;
+#ifdef RAD_OMNI_ONLY
+                    KvProkvDeclareOpts kv_prokv_opts{ cfg_.kv_sliding_bf16, cfg_.kv_sink_tokens,
+                                                      cfg_.kv_prokv };
+#endif
                     const int st = rad_tools_declare(plugins_, meta_, bc, &probe,
                                                      [this, &r](RadBuilder* bb, int64_t lw) {
                                                          return declare_sampler(r.index, bb, lw,
@@ -4868,7 +4918,11 @@ void Engine::probe_arena_levels() {
                                                      },
                                                      &r.program, sources(), true,
                                                      cfg_.lora.enabled() ? &ld : nullptr,
-                                                     &expert_profile_);
+                                                     &expert_profile_
+#ifdef RAD_OMNI_ONLY
+                                                     , &kv_prokv_opts
+#endif
+                                                     );
                     if (st < 0) why[k] = fmt("the sizing declare failed: %s", rad_strerror(st));
                     else if (plan_level(r.program, probe, want[l], &got[k], &why[k]) >= 0)
                         ok[k] = 1;

@@ -171,6 +171,16 @@ public:
     /* --expert-profile's entries (layer, model-wide expert, share), which rad_expert_profile hands
      * the plugin. Set before the plugin declares; the caller keeps them alive. Null: none. */
     void set_expert_profile(const RadFileProfile* p, int64_t n) { profile_ = p; n_profile_ = n; }
+#ifdef RAD_OMNI_ONLY
+    void set_kv_prokv_opts(bool sliding_bf16, int sink_tokens, bool prokv) {
+        kv_sliding_bf16_ = sliding_bf16 ? 1 : 0;
+        kv_sink_tokens_  = sink_tokens;
+        kv_prokv_        = prokv ? 1 : 0;
+    }
+    int kv_sliding_bf16() const { return kv_sliding_bf16_; }
+    int kv_sink_tokens()  const { return kv_sink_tokens_; }
+    int kv_prokv()        const { return kv_prokv_; }
+#endif
     int kv_group_zero(rad_kvgroup g);
     int kv_group_dense_read(rad_kvgroup g);
     int kv_group_replicated(rad_kvgroup g);
@@ -290,6 +300,11 @@ private:
     WeightSourceFn sources_;
     const RadFileProfile* profile_ = nullptr;
     int64_t n_profile_ = 0;
+#ifdef RAD_OMNI_ONLY
+    int kv_sliding_bf16_ = 0;
+    int kv_sink_tokens_  = 0;
+    int kv_prokv_        = 0;
+#endif
     std::unordered_map<std::string, std::pair<int, WeightSource>> source_cache_;
     int lookup_source(const std::string& name, WeightSource* out);
 

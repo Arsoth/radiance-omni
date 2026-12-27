@@ -210,6 +210,12 @@ REF_OP_DECL(ref_attn_paged_anchor_window);
 REF_OP_DECL(ref_attn_paged_tree);
 REF_OP_DECL(ref_attn_paged_sink);
 REF_OP_DECL(ref_attn_paged_rel);
+#ifdef RAD_OMNI_ONLY
+REF_OP_DECL(ref_attn_paged_prokv);
+REF_OP_DECL(ref_attn_paged_prokv_tree);
+REF_OP_DECL(ref_gemma4_prokv_update);
+REF_OP_DECL(ref_gemma4_prokv_qnr_store);
+#endif
 REF_OP_DECL(ref_dfly2_init_block);
 REF_OP_DECL(ref_dfly2_intra_merge);
 REF_OP_DECL(ref_dfly2_block_gated_attn);

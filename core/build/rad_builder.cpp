@@ -3669,6 +3669,12 @@ int rad_expert_profile(RadBuilder* b, int layer, float* share, int64_t n) {
     return B(b)->expert_profile(layer, share, n);
 }
 
+#ifdef RAD_OMNI_ONLY
+int rad_kv_sliding_bf16(RadBuilder* b) { return b ? B(b)->kv_sliding_bf16() : 0; }
+int rad_kv_sink_tokens(RadBuilder* b)  { return b ? B(b)->kv_sink_tokens()  : 0; }
+int rad_kv_prokv(RadBuilder* b)        { return b ? B(b)->kv_prokv()        : 0; }
+#endif
+
 int rad_kv_group_zero(RadBuilder* b, rad_kvgroup g) {
     if (!b) return RAD_E_INVAL;
     return B(b)->kv_group_zero(g);
