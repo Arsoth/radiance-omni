@@ -15,7 +15,7 @@
 
 ## Executive Highlights
 
-1. **All-Time `NemoChonk-Nano-95B` Sealed-Vault QualityBench Record (`N = 1,324`, `TP=2`, Zero-Flag Boot):** **`78.51%` Macro-5** (`+4.31 pp` vs Stock `74.20%`, `+2.85 pp` vs `v3.1.0`), **`83.16%` Micro-5 (`1,101 / 1,324`)**, **`98.33%` AIME (`59/60`, all-time record)**, **`82.86%` LiveCodeBench v6 (`145/175`, `+18.29 pp`)**, **`92.05%` IFEval Strict**, **`88.25%` BFCL**, **`0 / 1,324` empty visible answers** (down from Stock `58`), **`1` truncation** (down from Stock `59`, `-98.3%`), and **`720.4 tok/s`** sustained (`+62.8%` vs Stock, `1.87×` faster wall time `62.5m` vs `117.0m`), with `0` errors, `0` crashes, and `0` log warnings.
+1. **All-Time `NemoChonk-Nano-95B` Sealed-Vault QualityBench Record (`N = 1,324`, `TP=2`, Zero-Flag Boot):** **`78.51%` Macro-5** (`+4.31 pp` vs Stock `74.20%`, `+0.72 pp` vs shipped `v3.1.0` `77.79%`), **`83.16%` Micro-5 (`1,101 / 1,324`)**, **`98.33%` AIME (`59/60`, all-time record)**, **`82.86%` LiveCodeBench v6 (`145/175`, `+18.29 pp` vs Stock / `+3.43 pp` vs shipped `v3.1.0`)**, **`92.05%` IFEval Strict**, **`88.25%` BFCL**, **`0 / 1,324` empty visible answers** (down from Stock `58`), **`1` truncation** (down from Stock `59`, `-98.3%`), and **`720.4 tok/s`** sustained (`+62.8%` vs Stock, `+6.4%` vs shipped `v3.1.0` `677.1 tok/s`; `1.87×` faster wall time `62.5m` vs Stock `117.0m`), with `0` errors, `0` crashes, and `0` log warnings.
 2. **Data-Driven Workload Profiles (`--profile balanced|quality|multi-agent|long-context`) + Non-Blocking Auto-Update & Atomic Rollback (`PR #142`, `OMNI-ONLY`):** Declarative `manifest_schema_version: 2`, cached remote refresh (`6h` TTL, strict safe-flag allowlist), 24h background SHA-256 staging, atomic `current.next → current` swap, 1-command `radiance-omni rollback`, and `min_engine_version` hard gating (`54/54` CLI tests PASS).
 3. **Multi-Agent Vision-Tower Engine Isolation, Rank-0-Only TP ViT & Gemma-4 Hybrid KV Pool Fix (`PR #145`, `OMNI-ONLY`):** Headroom-gated `--vision-tower-placement auto` + `--mm-max-patches 4096/2048` guardrail (`1× 32 GB` Muse 1.5 `7T+1V`: **`+84.3%` tok/s**, **`4.06×` lower stall**, **`7.01×` faster 1080p TTFT**, `0` KV lost; `16 GB` safety: zero OOM / zero KV starvation on Muse 16 GB & Qwen3.8-27B); `TP=2` Rank-0-only ViT saves `852 MiB` on Qwen4 and **`3.24 GiB`** on Muse 1.5 rank 1, cutting Qwen4 stall **`9.33×`** to `96.8 ms` and boosting Muse `TP=2` **`+133.8%`**; Gemma-4 hybrid SWA+Global pool splitter unlocks **`6.99×` global `bf16` KV (`46.9K → 327.8K` tok)** and **`5.96×` at `--max-num-seqs 256`** with `0` preemptions.
 4. **Native C++ `Arm B2-Net` Thinking-Only Loop Breaker & Universal Safety Net (`PR #146`, `OMNI-ONLY`):** Default-ON `--think-loop-breaker on` + `--think-safety-net on` + opt-in `--think-soft-ceiling 0` across all 4 model families (`Qwen`, `NemoChonk`, `Muse 1.5`, `Gemma 4`), `0` KV rewind, `10/10` bit-identical untouched outputs, `-0.10%` `c=4` overhead, **`0/180` FPR** on `dev_hard_if_60`, **`0/24` `vis_empty`** across all 4 families, and **`0/2` false-positive regressions** on `N=1,324` NemoChonk Sealed Vault.
@@ -30,22 +30,22 @@
 
 Strict one-shot locked Release-Candidate gate on `2× AMD Radeon AI PRO R9700 (gfx1201, TP=2, P2P=on, tp-wire=exact)` launched with **zero tuning flags** (`radiance nemochonk-nano-95b-a7b-iq8r-df2-v2.omni --tp 2 --port 18033`; `seed=42`, `max_tokens=16384`, `c=8`, official sampling `T=1.0, top_p=1.0, min_p=0.005`, `--hats-tools-neutral off`, `0` retries, `0` parameter edits):
 
-| Metric / Suite | **`NemoChonk` Stock** (`TP=2`, MTP `d=3`) | **`NemoChonk` `v3.1.0` Omni** (`TP=2`, MTP `d=3`) | **`NemoChonk` `v3.3.0`** (`TP=2`, DFlash2 EWMA + B2-Net) | **Δ vs Stock** | **Δ vs `v3.1.0`** |
+| Metric / Suite | **`NemoChonk` Stock** (`TP=2`, MTP `d=3`) | **Shipped `v3.1.0` Omni** (`B3`, `TP=2`, MTP `d=3`) | **`NemoChonk` `v3.3.0`** (`TP=2`, DFlash2 EWMA + B2-Net) | **Δ vs Stock** | **Δ vs Shipped `v3.1.0`** |
 |---|---:|---:|---:|---:|---:|
 | **AIME 2024+2025 (`60`)** | `55/60` (`91.67%`) | `58/60` (`96.67%`) | **`59/60` (`98.33%`)** 🏆 | **`+6.66 pp`** (`+4/-0`) | **`+1.66 pp`** (`+1/-0`) |
-| **BFCL (`400`)** | `351/400` (`87.75%`) | `351/400` (`87.75%`) | **`353/400` (`88.25%`)** | **`+0.50 pp`** | **`+0.50 pp`** |
-| **IFEval Strict (`541`)** | `497/541` (`91.87%`) | `436/541` (`80.59%`) | **`498/541` (`92.05%`)** *(loose `94.27%`)* | **`+0.18 pp`** | **`+11.46 pp`** |
-| **BigCodeBench-Hard (`148`)** | `52/148` (`35.14%`) | `51/148` (`34.46%`) | `46/148` (`31.08%`)\* | `-4.06 pp` | `-3.38 pp` |
-| **LiveCodeBench v6 (`175`)** | `113/175` (`64.57%`) | `138/175` (`78.86%`) | **`145/175` (`82.86%`)** 🏆 | **`+18.29 pp`** (`+26` Hard) | **`+4.00 pp`** |
-| **5-Benchmark Macro Avg** | `74.20%` | `75.66%` | **`78.51%`** 🏆 | **`+4.31 pp`** | **`+2.85 pp`** |
-| **Total Micro Pass (`N=1,324`)** | `1,068/1,324` (`80.66%`) | `1,034/1,324` (`78.10%`) | **`1,101/1,324` (`83.16%`)** 🏆 | **`+2.50 pp` (`+33`)** | **`+5.06 pp` (`+67`)** |
-| **`16K` Truncations (`length`)** | `59` | `0` | **`1`** (`lcb6/arc196_d`, non-empty) | **`-98.3%` (`-58`)** | `+1` |
-| **Empty Visible (`vis_empty`)** | `58` | `8` | **`0`** 🏆 | **`-100.0%` (`-58`)** | **`-100.0%` (`-8`)** |
-| **Wall Makespan (`TP=2`)** | `117.0 m` (`7,018 s`) | `49.7 m` (`2,982 s`) | **`62.5 m` (`3,751 s`)** | **`1.87×` faster** | `0.79×` *(IFEval restored)* |
-| **Aggregate Throughput (`tok/s`)** | `442.6 tok/s` | `650.2 tok/s` | **`720.4 tok/s`** 🏆 | **`+62.8%`** | **`+10.8%`** |
+| **BFCL (`400`)** | `351/400` (`87.75%`) | `344/400` (`86.00%`) | **`353/400` (`88.25%`)** | **`+0.50 pp`** | **`+2.25 pp`** |
+| **IFEval Strict (`541`)** | `497/541` (`91.87%`) | **`507/541` (`93.72%`)** *(loose `95.38%`)* | `498/541` (`92.05%`) *(loose `94.27%`)* | **`+0.18 pp`** | `-1.67 pp` |
+| **BigCodeBench-Hard (`148`)** | `52/148` (`35.14%`) | `49/148` (`33.11%`) | `46/148` (`31.08%`)\* | `-4.06 pp` (`p=0.308`) | `-2.03 pp` (`p=0.629`) |
+| **LiveCodeBench v6 (`175`)** | `113/175` (`64.57%`) | `139/175` (`79.43%`) | **`145/175` (`82.86%`)** 🏆 | **`+18.29 pp`** (`+26` Hard) | **`+3.43 pp`** |
+| **5-Benchmark Macro Avg** | `74.20%` | `77.79%` | **`78.51%`** 🏆 | **`+4.31 pp`** | **`+0.72 pp`** |
+| **Total Micro Pass (`N=1,324`)** | `1,068/1,324` (`80.66%`) | `1,097/1,324` (`82.85%`) | **`1,101/1,324` (`83.16%`)** 🏆 | **`+2.50 pp` (`+33`)** | **`+0.30 pp` (`+4`)** |
+| **`16K` Truncations (`length`)** | `59` | **`1`** | **`1`** (`lcb6/arc196_d`, non-empty) | **`-98.3%` (`-58`)** | `0` (tie) |
+| **Empty Visible (`vis_empty`)** | `58` | **`0`** | **`0`** 🏆 | **`-100.0%` (`-58`)** | `0` (tie) |
+| **Wall Makespan (`TP=2`)** | `117.0 m` (`7,018 s`) | `65.7 m` (`3,944 s`) | **`62.5 m` (`3,751 s`)** | **`1.87×` faster** | **`1.05×` faster (`-3.2 m`)** |
+| **Aggregate Throughput (`tok/s`)** | `442.6 tok/s` | `677.1 tok/s` | **`720.4 tok/s`** 🏆 | **`+62.8%`** | **`+6.4%`** |
 | **Errors / Crashes / Warnings** | `0 / 0 / 0` | `0 / 0 / 0` | **`0 / 0 / 0`** | Clean | Clean |
 
-*\*Matches `Qwen3.8-Flash-Next` Omni (`31.08%`) and `Qwen3.8-27B` Omni (`31.08%`) with `0` truncations and `0` empty outputs (within symmetric `T=1.0` binomial 1σ ≈ `±3.9 pp`).*
+*\*On `BigCodeBench-Hard` (`N = 148`, `T = 1.0`), `46/148` vs shipped `v3.1.0`'s `49/148` is `+7/-10` (exact paired McNemar `p = 0.629`, non-significant `T = 1.0` sampling variance; vs Stock `52/148`: `+9/-15`, `p = 0.308`), with `0` truncations, `0` empty outputs, and `0` loop-breaker triggers on BCB-Hard — matching `Qwen3.8-Flash-Next` Omni (`31.08%`) and `Qwen3.8-27B` Omni (`31.08%`).*
 
 **Live `v3.3.0` Telemetry Highlights on `N = 1,324`:**
 - **`B2-Net` Loop Breaker & Safety Net:** Triggered `2` real verbatim thinking loop breaks on `ifeval` (**`0 / 2` false-positive regressions** — `ifeval/2118` passed `strict=True` after breaking its loop, `ifeval/1498` saved ~12K wasted loop tokens with identical outcome to Stock); `0` safety-net closes needed (`vis_empty`: `58 → 0`).
