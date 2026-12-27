@@ -4954,7 +4954,7 @@ static bool fv_takes_kv(const Model& m, const RadBatch* batch) {
 }
 
 static bool fv_takes_rows(const Model& m, const RadBatch* batch) {
-    if (!m.fv_on || fv_test_off()) return false;
+    if (!m.fv_on || fv_test_off() || batch->lora_slot != nullptr) return false;
     const int64_t T = batch->n_tok, R = batch->n_out;
     return R > 0 && R < T && R <= m.g.max_logit_rows && batch->out_ids != nullptr;
 }
