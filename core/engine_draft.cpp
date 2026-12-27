@@ -267,22 +267,14 @@ int Engine::step_state_init() {
                 if (depth_log_) std::setvbuf(depth_log_, nullptr, _IOFBF, 1 << 20);
             }
         }
-        depth_rb_ = static_cast<RadMtpCoupleState*>(rad_dev_alloc(
-            (int64_t)RAD_MTP_COUPLE_MAX_ROUNDS * couple_rows_ * (int64_t)sizeof(RadMtpCoupleState),
-            RAD_MEM_HOST_PINNED));
-        if (!depth_rb_) return RAD_E_NOMEM;
-        for (RadEvent& e : depth_ev_)
-            RAD_TRY(rad_event_create_as(&e, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
-        depth_row_.assign((size_t)n_slot, DraftDepthRow{});
-        depth_of_.assign((size_t)n_slot, 0);
-        depth_greedy_.assign((size_t)n_slot, DraftDepthGreedy{});
-        depth_greedy_ptrs_.assign((size_t)n_slot, nullptr);
 #ifdef RAD_OMNI_ONLY
         /* OMNI-ONLY — DO NOT UPSTREAM: online EWMA E[tokens(d)]/step_ms(d) depth selector
          * (d in {3, 5, 7}) for causal DFlash2 block drafters (is_causal=1). Disabled under
-         * --deterministic, --no-omni-defaults, tree verify, or explicit fixed --draft-depth. */
+         * --deterministic, --no-omni-defaults, tree verify, or explicit fixed --draft-depth.
+         * Evaluated before allocating depth_rb_/depth_ev_ so rejecting invalid --draft-verify block
+         * combinations returns cleanly without leaking device/event handles. */
         if (drafter_.kind == RAD_DRAFT_BLOCK && !tree_ && cfg_.omni_defaults &&
-            !cfg_.deterministic) {
+            !cfg_.deterministic && !cfg_.draft_depth_load) {
             const long long nc = rad_meta_geti(&meta_, "draft.sliding_window_non_causal", -1);
             bool df_causal = false;
             if (nc >= 0) {
@@ -309,15 +301,37 @@ int Engine::step_state_init() {
                     std::string clist;
                     for (int ci = 0; ci < causal_ewma_.n_cands; ++ci)
                         clist += fmt("%s%d", ci ? "," : "", causal_ewma_.cands[ci]);
+                    const char* vmode = cfg_.draft_verify_block ? "block"
+                                      : (cfg_.draft_verify_traversal ? "traversal" : "token");
                     RAD_INFO("causal DFlash2 EWMA adaptive depth LIVE: candidates=[%s] start=%d "
-                             "(max=%d, %s, expert_tiered=%s; 100%% lossless between-step selector)",
+                             "(max=%d, %s, verify=%s, expert_tiered=%s; 100%% lossless between-step selector)",
                              clist.c_str(), causal_ewma_.current_depth, causal_ewma_.max_depth,
-                             causal_ewma_.is_moe ? "MoE" : "dense",
+                             causal_ewma_.is_moe ? "MoE" : "dense", vmode,
                              causal_ewma_.expert_tiered ? "on" : "off");
                 }
             }
         }
 #endif
+        if (cfg_.draft_depth_adaptive && cfg_.draft_verify_block
+#ifdef RAD_OMNI_ONLY
+            && (!causal_ewma_on_ || cfg_.draft_depth_load)
+#endif
+        ) {
+            RAD_ERR("--draft-depth adaptive with --draft-verify block requires a causal DFlash2 "
+                    "drafter with between-step EWMA depth (non-deterministic, non-tree, "
+                    "--draft-depth-load off); use --draft-verify token | traversal");
+            return RAD_E_INVAL;
+        }
+        depth_rb_ = static_cast<RadMtpCoupleState*>(rad_dev_alloc(
+            (int64_t)RAD_MTP_COUPLE_MAX_ROUNDS * couple_rows_ * (int64_t)sizeof(RadMtpCoupleState),
+            RAD_MEM_HOST_PINNED));
+        if (!depth_rb_) return RAD_E_NOMEM;
+        for (RadEvent& e : depth_ev_)
+            RAD_TRY(rad_event_create_as(&e, RAD_EVENT_LOCAL | RAD_EVENT_HOST_WAIT));
+        depth_row_.assign((size_t)n_slot, DraftDepthRow{});
+        depth_of_.assign((size_t)n_slot, 0);
+        depth_greedy_.assign((size_t)n_slot, DraftDepthGreedy{});
+        depth_greedy_ptrs_.assign((size_t)n_slot, nullptr);
         if (drafter_.kind == RAD_DRAFT_BLOCK) {
             RAD_INFO("draft depth adaptive: 1..%d draft(s) a step, stochastic rows go on while the "
                      "product of the head's %s probabilities is >= %.3f (%d round(s) always run); "

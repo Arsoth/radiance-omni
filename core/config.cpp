@@ -2965,9 +2965,22 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
             return RAD_E_INVAL;
         }
         if (c->draft_verify_block) {
+#ifdef RAD_OMNI_ONLY
+            /* OMNI-ONLY — DO NOT UPSTREAM: between-step CausalDflashEwma chooses a uniform
+             * d in {3, 5, 7} strictly from F_{t-1}, so exact joint Block Verification
+             * (--draft-verify block) is mathematically lossless. Engine::step_state_init()
+             * enforces that --draft-depth adaptive + --draft-verify block is active ONLY on
+             * causal DFlash2 EWMA (and refuses it on serial/non-causal/deterministic/tree). */
+            if (c->draft_depth_load) {
+                RAD_ERR("--draft-depth adaptive --draft-depth-load on cannot be combined with "
+                        "--draft-verify block; use --draft-verify token | traversal");
+                return RAD_E_INVAL;
+            }
+#else
             RAD_ERR("--draft-depth adaptive is verified token by token or by traversal "
                     "(--draft-verify token | traversal), not as a fixed block");
             return RAD_E_INVAL;
+#endif
         }
         if (c->draft_depth_min > 1 && c->draft_depth_max > 0 && c->draft_depth_min > c->draft_depth_max) {
             RAD_ERR("--draft-depth-min is above --draft-depth-max");

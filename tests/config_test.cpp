@@ -1465,7 +1465,22 @@ TEST(draft_depth_adaptive_parses_and_needs_a_coupled_chain) {
     CHECK_EQ(parse_fresh({ "--draft-depth", "adaptive", "--draft-coupling", "off" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--draft-depth", "adaptive", "--draft-window", "adaptive" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--draft-depth", "adaptive", "--draft-window", "fixed" }), RAD_OK);
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY: --draft-depth adaptive + --draft-verify block parses cleanly (validated at engine
+     * bringup to require between-step CausalDflashEwma), while --draft-depth-load on + block is
+     * refused immediately at CLI parse time. */
+    {
+        Config ad_blk;
+        CHECK_EQ(parse({ "--draft-depth", "adaptive", "--draft-verify", "block" }, &ad_blk), RAD_OK);
+        CHECK(ad_blk.draft_depth_adaptive);
+        CHECK(ad_blk.draft_verify_block);
+        CHECK(ad_blk.draft_coupling);
+        CHECK_EQ(parse_fresh({ "--draft-depth", "adaptive", "--draft-verify", "block",
+                               "--draft-depth-load", "on" }), RAD_E_INVAL);
+    }
+#else
     CHECK_EQ(parse_fresh({ "--draft-depth", "adaptive", "--draft-verify", "block" }), RAD_E_INVAL);
+#endif
     CHECK_EQ(parse_fresh({ "--draft-depth", "adaptive", "--draft-depth-min", "4", "--draft-depth-max", "3" }),
              RAD_E_INVAL);
 #ifdef RAD_OMNI_ONLY

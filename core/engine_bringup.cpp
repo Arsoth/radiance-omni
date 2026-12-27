@@ -2947,7 +2947,7 @@ int Engine::declare() {
                 int64_t eff_spec = cfg_.n_spec >= 0 ? cfg_.n_spec : arch_probe_.draft_depth;
                 if (cfg_.n_spec < 0 && cfg_.omni_defaults &&
                     !cfg_.deterministic && !cfg_.kld() && !cfg_.calib() &&
-                    cfg_.spec_ngram <= 0 && !cfg_.draft_depth_adaptive &&
+                    cfg_.spec_ngram <= 0 &&
                     cfg_.draft_window == DraftWindow::Fixed && arch_probe_.tree_pays == 0) {
                     const char* da_est = rad_meta_gets(&meta_, "draft.architectures", "");
                     const bool has_df2_est = (da_est && std::strstr(da_est, "DFlash2") != nullptr);
@@ -2958,9 +2958,12 @@ int Engine::declare() {
                             ? rad::omni::match_model_profile(arch_s, meta_.name ? meta_.name : "",
                                                              actx.model_gqa)
                             : nullptr;
-                    if (prof_est && prof_est->dflash2_causal_default_depth > 0 &&
-                        eff_spec > prof_est->dflash2_causal_default_depth) {
-                        eff_spec = prof_est->dflash2_causal_default_depth;
+                    if (prof_est && prof_est->dflash2_causal_default_depth > 0) {
+                        /* Conservative upper bound of causal DFlash2 auto-defaults: d=7 (all-VRAM
+                         * EWMA) vs d=3 (ExpertTiered); both yield gdp_copies=2 on NemoChonk while
+                         * avoiding under-estimating on future models with smaller rec_max. */
+                        const int64_t est_cap = std::max<int64_t>(7, prof_est->dflash2_causal_default_depth);
+                        if (eff_spec > est_cap) eff_spec = est_cap;
                     }
                 }
                 const int64_t state_copies = (eff_spec > 0) ? 2 : 1;
