@@ -641,7 +641,16 @@ int Ctx::issue_lora(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
                               fmt("LoRA site: declared for activation %s / output %s, issued with "
                                   "%s / %s", rad_dtype_name(s.a_dtype), rad_dtype_name(s.y_dtype),
                                   rad_dtype_name(xd.dtype), rad_dtype_name(yd.dtype)));
-    const int64_t yw = yd.rank >= 2 ? yd.shape[yd.rank - 1] : 0;
+    auto buf_row_elems = [](const RadBufDecl& d) -> int64_t {
+        if (d.rank < 2) return 0;
+        int64_t w = 1;
+        for (uint32_t i = 1; i < d.rank; ++i) {
+            if (d.shape[i] <= 0 || w > INT64_MAX / d.shape[i]) return 0;
+            w *= d.shape[i];
+        }
+        return w;
+    };
+    const int64_t yw = buf_row_elems(yd);
     if (yw <= 0) return abort_step_msg(h, RAD_E_STATE, "LoRA site: the gemm's output has no width");
     /* A token step reads each row's slot at the row the gemm wrote, so the views must name token
      * rows; a generator pass's one slot holds for any rows. */
@@ -651,8 +660,13 @@ int Ctx::issue_lora(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
     const int64_t r0 = gen ? 0 : ya.offset / yw;
     /* The activation must start at the same row: shrink reads x's row m and expand writes y's row
      * m with one slot. */
+    const int64_t xw = buf_row_elems(xd);
+    const int64_t x_eff_cols = xa.cols > 0 ? xa.cols : xw;
+    if (s.K > 0 && x_eff_cols != s.K)
+        return abort_step_msg(h, RAD_E_STATE,
+                              fmt("LoRA site: declared for K=%lld, issued activation view has %lld "
+                                  "columns", (long long)s.K, (long long)x_eff_cols));
     if (!gen) {
-        const int64_t xw = xd.rank >= 2 ? xd.shape[xd.rank - 1] : 0;
         if (xw <= 0 || (xa.cols == 0 && xa.offset % xw != 0) || xa.offset / xw != r0)
             return abort_step_msg(h, RAD_E_STATE, "LoRA site: the gemm's activation and output "
                                                   "views do not start at the same token row");
@@ -698,9 +712,8 @@ int Ctx::issue_lora(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
                                                         "scale is not a declared buffer, so its "
                                                         "rows cannot be chunked");
         const RadBufDecl& sd = program_->buffers[xs.handle].decl;
-        sw = sd.rank >= 2 ? sd.shape[sd.rank - 1] : 1;
+        sw = sd.rank >= 2 ? buf_row_elems(sd) : 1;
     }
-    const int64_t xw = xd.rank >= 2 ? xd.shape[xd.rank - 1] : 0;
     for (int64_t c = 0; c < n; c += step) {
         const int64_t nc = std::min(step, n - c);
         RadOperand x = xa, y = ya, a_s = xs;

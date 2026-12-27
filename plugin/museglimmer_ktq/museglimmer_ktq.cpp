@@ -1629,7 +1629,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     const bool fv_kv   = m.fv_kv_only && batch->n_out == 0 && T > 0;
     const bool fv_rows = m.fv_on && batch->n_out > 0 && batch->n_out < T &&
                          batch->n_out <= m.g.max_logit_rows && batch->out_ids != nullptr &&
-                         !batch->spec_parent;
+                         !batch->spec_parent && batch->lora_slot == nullptr;
     const bool fv      = fv_kv || fv_rows;
 
     const int64_t cut = (m.overlap && !batch->spec_parent && T >= 2 * kMusePipeMinSlice)

@@ -868,13 +868,20 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
 
     /* Runtime LoRA: a fused GEMM over a targeted weight is declined. Every `gemm_*` op other than
      * the four an adapter delta can follow (lora::op_is_site) fuses something into its epilogue
-     * (the gated fold quantises the SiLU product in place), so the delta has no y to land in. The
-     * op is recorded unresolved, as a library without the kernel would leave it, and the plugin
-     * runs its unfused chain. The decision reads only the weight's own declaration and name map,
-     * so the sizing declare makes the same one. */
+     * (the gated fold quantises the SiLU product in place), so the delta has no y to land in.
+     * Similarly, `ktqi_actq` / `exl3i_actq` fold a producer stage (rmsnorm / silu_mul / gelu_mul /
+     * sigmoid_mul) directly into packed quantized planes and leave the plain activation buffer `a`
+     * stale; declining them for targeted weights makes the plugin emit the plain activation before
+     * `ktqi_dense` / `exl3i_dense` so `lora_shrink` reads exact plain BF16/F16 activations. The op
+     * is recorded unresolved, as a library without the kernel would leave it, and the plugin runs
+     * its unfused chain. The decision reads only the weight's own declaration and name map, so the
+     * sizing declare makes the same one. */
     bool lora_declined = false;
-    if (lora_targets_ && n_w > 0 && oi.op.rfind("gemm_", 0) == 0 && oi.op != "gemm_nt" &&
-        oi.op != "gemm_nt_bias" && oi.op != "gemm_nt_q" && oi.op != "gemm_nt_q_bias") {
+    const bool is_fused_gemm = oi.op.rfind("gemm_", 0) == 0 && oi.op != "gemm_nt" &&
+                               oi.op != "gemm_nt_bias" && oi.op != "gemm_nt_q" &&
+                               oi.op != "gemm_nt_q_bias";
+    const bool is_ktq_actq = (oi.op == "ktqi_actq" || oi.op == "exl3i_actq");
+    if (lora_targets_ && n_w > 0 && (is_fused_gemm || is_ktq_actq)) {
         for (int i = 0; i < n_w && !lora_declined; ++i)
             if (w[i] > 0 && w[i] < prog_.weights.size() &&
                 lora::weight_targeted(prog_, w[i], *lora_targets_))
@@ -885,8 +892,11 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
         Band none;
         none.hi = oi.ranged_key.empty() ? INT64_MAX : oi.range_hi;
         for (int d = 0; d < RAD_N_DOMAINS; ++d)
-            none.miss[d] = "declined: its weight is a runtime-LoRA target, and a fused GEMM has no "
-                           "output for the adapter's delta (the plugin runs the unfused chain)";
+            none.miss[d] = is_ktq_actq
+                ? "declined: its weight is a runtime-LoRA target, and ktqi_actq/exl3i_actq leave "
+                  "the plain activation buffer stale (the plugin emits plain activations)"
+                : "declined: its weight is a runtime-LoRA target, and a fused GEMM has no "
+                  "output for the adapter's delta (the plugin runs the unfused chain)";
         oi.bands.assign(1, none);
         oi.lora_declined = true;
         /* It owns no weight: the planner reads an op's weights, and an op with no kernel anywhere
