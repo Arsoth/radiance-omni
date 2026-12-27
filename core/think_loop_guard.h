@@ -14,11 +14,12 @@
  *      BPE sequences) and cooperates seamlessly with HATS `think_exit=1` (zero duplicate close).
  *   3. Strictly O(1) amortized CPU (< 5 us/tok), 0 B VRAM, zero decode-hot-path heap allocs:
  *      - Pure Loop Detector (`--think-loop-breaker`, default ON):
- *          (a) Verbatim span cycle (active once think_tokens >= 1536 to prevent false triggers
- *              on early draft self-checks): rolling 64-bit Rabin-Karp hash over trailing
- *              W = 4096 thinking tokens detecting either L >= 48 tokens repeating >= 3
- *              non-overlapping times OR L >= 32 tokens repeating >= 4 non-overlapping times,
- *              verified by exact token-ID `std::memcmp`.
+ *          (a) Verbatim span cycle (active once think_tokens >= 1536 and trailing 512-token
+ *              unique 4-gram ratio < 0.60 to prevent false triggers on high-novelty working-draft
+ *              re-reads): rolling 64-bit Rabin-Karp hash over trailing W_verbatim = 1536 thinking
+ *              tokens with max consecutive repeat gap <= 512 detecting either L >= 48 tokens
+ *              repeating >= 3 non-overlapping times OR L >= 32 tokens repeating >= 4
+ *              non-overlapping times, verified by exact token-ID `std::memcmp`.
  *          (b) Sustained low-novelty 4-gram check: exact O(1) incremental 512-token sliding
  *              window of 4-grams (backward-shift open-addressed table, exact 4-token keys):
  *              triggers if unique 4-gram ratio < 0.28 once think_tokens >= 2048, or < 0.25
@@ -93,16 +94,20 @@ struct ThinkLoopGuardConfig {
 
     /* Locked empirical defaults (V330_B2_SMART_TRIGGER_REPORT.md, Section 5 + live R9700
      * Gate 4 calibration):
-     *   - Verbatim loop detector requires `total_think >= verbatim_min_think_tok` (1536) so
-     *     normal draft re-quotes during early constraint verification never false-trigger.
-     *   - Inside trailing W = 4096 thinking tokens, triggers on either:
+     *   - Verbatim loop detector requires `total_think >= verbatim_min_think_tok` (1536) AND
+     *     trailing 512-token unique 4-gram ratio `< verbatim_max_novelty` (0.60) so high-novelty
+     *     working-draft revisions/re-reads (0.78-0.97) never false-trigger.
+     *   - Inside trailing W_verbatim = 1536 thinking tokens with max consecutive repeat gap
+     *     `<= verbatim_max_gap` (512), triggers on either:
      *       * L >= 48 tokens repeating >= `verbatim_min_repeats` (3) non-overlapping times, OR
      *       * L >= 32 tokens repeating >= `verbatim_min_repeats_l32` (4) non-overlapping times,
      *     both verified by exact token-ID `std::memcmp`. */
-    uint32_t verbatim_window          = 4096u;
+    uint32_t verbatim_window          = 1536u;
     uint32_t verbatim_min_think_tok   = 1536u;
     uint32_t verbatim_min_repeats     = 3u;
     uint32_t verbatim_min_repeats_l32 = 4u;
+    uint32_t verbatim_max_gap         = 512u;
+    float    verbatim_max_novelty     = 0.60f;
 
     uint32_t novelty_window          = 512u;
     uint32_t novelty_early_min_tok   = 1024u;
@@ -258,9 +263,11 @@ struct ThinkLoopGuardDetector {
     /* Exact `std::memcmp`-backed equality of two length-`len` spans in `ring_`. */
     bool ring_spans_equal(uint32_t a_start, uint32_t b_start, uint32_t len) const;
 
-    /* Detector (a): Active once `total_think_ >= cfg.verbatim_min_think_tok` (default 1536).
+    /* Detector (a): Active once `total_think_ >= cfg.verbatim_min_think_tok` (default 1536) and
+     * trailing 512-token unique 4-gram ratio < `cfg.verbatim_max_novelty` (default 0.60).
      * Triggers when either L >= 48 repeats >= 3 non-overlapping times OR L >= 32 repeats >= 4
-     * non-overlapping times inside trailing W = 4096 thinking tokens, verified by exact
+     * non-overlapping times inside trailing W_verbatim = 1536 thinking tokens with max
+     * consecutive occurrence gap <= `cfg.verbatim_max_gap` (default 512), verified by exact
      * token-ID `std::memcmp`. */
     bool check_verbatim(const ThinkLoopGuardConfig& cfg,
                         uint32_t* out_span = nullptr,

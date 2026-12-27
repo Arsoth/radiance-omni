@@ -357,6 +357,12 @@ bool ThinkLoopGuardDetector::check_verbatim(const ThinkLoopGuardConfig& cfg,
     if (out_repeats) *out_repeats = 0u;
 
     if (total_think_ < cfg.verbatim_min_think_tok) return false;
+    if (std::isfinite(cfg.verbatim_max_novelty) && cfg.verbatim_max_novelty > 0.0f) {
+        if (win_count_ < kNovWin) return false;
+        const float nov_ratio =
+            static_cast<float>(unique_4grams_) / static_cast<float>(kNovFourGrams);
+        if (nov_ratio >= cfg.verbatim_max_novelty) return false;
+    }
 
     const uint32_t S   = kIndexSpan;
     const uint32_t L48 = kLongSpan;
@@ -364,13 +370,15 @@ bool ThinkLoopGuardDetector::check_verbatim(const ThinkLoopGuardConfig& cfg,
     const uint32_t R32 = std::clamp<uint32_t>(cfg.verbatim_min_repeats_l32, 2u, 8u);
     const uint32_t min_need = std::min<uint32_t>(S * R32, L48 * R48);
     const uint32_t W   = std::clamp<uint32_t>(cfg.verbatim_window, min_need, kRingCap);
+    const uint32_t max_gap = cfg.verbatim_max_gap;
     if (win_count_ < min_need) return false;
 
     const uint32_t avail     = std::min<uint32_t>(win_count_, W);
     const uint32_t max_age32 = (avail >= S)   ? (avail - S)   : 0u;
     const uint32_t max_age48 = (avail >= L48) ? (avail - L48) : 0u;
-    const bool     can_32    = (avail >= S * R32);
-    const bool     can_48    = (avail >= L48 * R48);
+    bool           can_32    = (avail >= S * R32) && (max_gap == 0u || max_gap >= S);
+    bool           can_48    = (avail >= L48 * R48) && (max_gap == 0u || max_gap >= L48);
+    if (!can_32 && !can_48) return false;
     const uint16_t s         = static_cast<uint16_t>((ring_pos_ - 1u) & kRingMask);
     const uint64_t h         = span_hash_[s];
     const uint32_t s_start32 = (static_cast<uint32_t>(s) - (S - 1u)) & kRingMask;
@@ -414,11 +422,16 @@ bool ThinkLoopGuardDetector::check_verbatim(const ThinkLoopGuardConfig& cfg,
         return true;
     };
 
-    /* Bucket chains are strictly newest-first (increasing age); break as soon as age > max_age32. */
+    /* Bucket chains are strictly newest-first (increasing age); break once outside window/gap. */
     uint16_t u = next_[s];
     for (uint32_t guard = 0u; u != kEmpty && guard < kRingCap; ++guard, u = next_[u]) {
         const uint32_t age = (static_cast<uint32_t>(s) - static_cast<uint32_t>(u)) & kRingMask;
         if (age == 0u || age > max_age32) break;
+        if (max_gap > 0u) {
+            if (can_32 && age - last_match_age32 > max_gap) can_32 = false;
+            if (can_48 && age - last_match_age48 > max_gap) can_48 = false;
+            if (!can_32 && !can_48) break;
+        }
         const bool want32 = can_32 && (age - last_match_age32 >= S);
         const bool want48 = can_48 && (age <= max_age48) && (age - last_match_age48 >= L48);
         if (!want32 && !want48) continue;
@@ -486,6 +499,7 @@ ThinkGuardTrigger ThinkLoopGuardDetector::probe_draft_chain(const int32_t* anc, 
     const uint32_t R32        = std::clamp<uint32_t>(cfg.verbatim_min_repeats_l32, 2u, 8u);
     const uint32_t min_need   = std::min<uint32_t>(S * R32, L48 * R48);
     const uint32_t W          = std::clamp<uint32_t>(cfg.verbatim_window, min_need, kRingCap);
+    const uint32_t max_gap    = cfg.verbatim_max_gap;
 
     /* Virtual token accessor: age = 0 is anc[dk - 1], age = dk - 1 is anc[0],
      * age = dk is ring_[(ring_pos_ - 1) & kRingMask], etc. */
@@ -495,102 +509,152 @@ ThinkGuardTrigger ThinkLoopGuardDetector::probe_draft_chain(const int32_t* anc, 
         return ring_[(ring_pos_ - 1u - r_age) & kRingMask];
     };
 
-    /* 1. Verbatim cycle probe over virtual stream `ring_ + anc[0..dk-1]`. */
-    if (virt_total >= cfg.verbatim_min_think_tok && virt_win >= min_need) {
+    /* 0. Compute exact speculative trailing 512-token unique 4-gram count ONCE (O(dk), zero heap
+     *    alloc, zero mutation) whenever needed by either the verbatim novelty co-gate or the
+     *    low-novelty loop detector. */
+    const bool need_verb_nov = std::isfinite(cfg.verbatim_max_novelty) && cfg.verbatim_max_novelty > 0.0f;
+    const bool want_eff_u    = (virt_win >= kNovWin) &&
+                               (virt_total >= cfg.novelty_early_min_tok ||
+                                (need_verb_nov && virt_total >= cfg.verbatim_min_think_tok));
+    bool     has_eff_u  = false;
+    uint32_t eff_u      = unique_4grams_;
+    float    eff_ratio  = 1.0f;
+
+    if (want_eff_u) {
+        struct DeltaEntry {
+            int32_t t[4];
+            int16_t delta;
+        };
+        constexpr int kMaxDeltas = kThinkGuardMaxPos * 2;
+        DeltaEntry deltas[kMaxDeltas];
+        int n_deltas = 0;
+
+        auto add_delta = [&](const int32_t g[4], int16_t d) {
+            for (int i = 0; i < n_deltas; ++i) {
+                if (std::memcmp(deltas[i].t, g, sizeof(deltas[i].t)) == 0) {
+                    deltas[i].delta = static_cast<int16_t>(deltas[i].delta + d);
+                    return;
+                }
+            }
+            if (n_deltas < kMaxDeltas) {
+                std::memcpy(deltas[n_deltas].t, g, sizeof(deltas[n_deltas].t));
+                deltas[n_deltas].delta = d;
+                ++n_deltas;
+            }
+        };
+
+        const int lim = std::min<int>(dk, kThinkGuardMaxPos - 1);
+        for (int j = 0; j < lim; ++j) {
+            const uint32_t cur_win = win_count_ + static_cast<uint32_t>(j);
+            if (cur_win >= kNovWin) {
+                const uint32_t age0 = (udk - 1u - static_cast<uint32_t>(j)) + kNovWin;
+                const int32_t old_g[4] = {
+                    tok_at_age(age0),
+                    tok_at_age(age0 - 1u),
+                    tok_at_age(age0 - 2u),
+                    tok_at_age(age0 - 3u),
+                };
+                add_delta(old_g, -1);
+            }
+            if (cur_win + 1u >= 4u) {
+                const uint32_t a = udk - 1u - static_cast<uint32_t>(j);
+                const int32_t new_g[4] = {
+                    tok_at_age(a + 3u),
+                    tok_at_age(a + 2u),
+                    tok_at_age(a + 1u),
+                    tok_at_age(a),
+                };
+                add_delta(new_g, +1);
+            }
+        }
+
+        int32_t u = static_cast<int32_t>(unique_4grams_);
+        for (int i = 0; i < n_deltas; ++i) {
+            if (deltas[i].delta == 0) continue;
+            const int32_t c0 = static_cast<int32_t>(nov_lookup(deltas[i].t));
+            const int32_t c1 = c0 + static_cast<int32_t>(deltas[i].delta);
+            if (c0 == 0 && c1 > 0) ++u;
+            else if (c0 > 0 && c1 <= 0) --u;
+        }
+        eff_u     = static_cast<uint32_t>(std::max<int32_t>(0, u));
+        eff_ratio = static_cast<float>(eff_u) / static_cast<float>(kNovFourGrams);
+        has_eff_u = true;
+        if (out_unique) *out_unique = eff_u;
+    }
+
+    /* 1. Verbatim cycle probe over virtual stream `ring_ + anc[0..dk-1]` (exact parity with
+     *    check_verbatim(): min floor + active novelty co-gate + tight consecutive gap). */
+    const bool verb_nov_ok = !need_verb_nov || (has_eff_u && eff_ratio < cfg.verbatim_max_novelty);
+    if (verb_nov_ok && virt_total >= cfg.verbatim_min_think_tok && virt_win >= min_need) {
         const uint32_t avail     = std::min<uint32_t>(virt_win, W);
         const uint32_t max_age32 = (avail >= S)   ? (avail - S)   : 0u;
         const uint32_t max_age48 = (avail >= L48) ? (avail - L48) : 0u;
-        const bool     can_32    = (avail >= S * R32);
-        const bool     can_48    = (avail >= L48 * R48);
+        bool           can_32    = (avail >= S * R32) && (max_gap == 0u || max_gap >= S);
+        bool           can_48    = (avail >= L48 * R48) && (max_gap == 0u || max_gap >= L48);
 
-        /* Compute 64-bit Rabin-Karp hash of the trailing S tokens (ages S-1 down to 0). */
-        uint64_t h_cand = 0ull;
-        for (uint32_t i = S; i-- > 0u;) {
-            h_cand = h_cand * kHashBase + mix_tok(tok_at_age(i));
-        }
-
-        auto virt_spans_eq_range = [&](uint32_t age_b, uint32_t k0, uint32_t k1) -> bool {
-            for (uint32_t k = k0; k < k1; ++k) {
-                if (tok_at_age(k) != tok_at_age(age_b + k)) return false;
+        if (can_32 || can_48) {
+            /* Compute 64-bit Rabin-Karp hash of the trailing S tokens (ages S-1 down to 0). */
+            uint64_t h_cand = 0ull;
+            for (uint32_t i = S; i-- > 0u;) {
+                h_cand = h_cand * kHashBase + mix_tok(tok_at_age(i));
             }
-            return true;
-        };
 
-        uint32_t ages32[8];
-        ages32[0] = 0u;
-        uint32_t matches32        = 1u;
-        uint32_t last_match_age32 = 0u;
-
-        uint32_t ages48[8];
-        ages48[0] = 0u;
-        uint32_t matches48        = 1u;
-        uint32_t last_match_age48 = 0u;
-
-        auto finish_probe_hit = [&](const uint32_t* ages, uint32_t count,
-                                    uint32_t base_span) -> ThinkGuardTrigger {
-            uint32_t max_l = kMaxMatchLen;
-            for (uint32_t m = 1u; m < count; ++m) {
-                const uint32_t gap = ages[m] - ages[m - 1u];
-                if (gap < max_l) max_l = gap;
-            }
-            const uint32_t oldest_avail = avail - ages[count - 1u];
-            if (oldest_avail < max_l) max_l = oldest_avail;
-
-            uint32_t matched_l = base_span;
-            while (matched_l < max_l) {
-                const int32_t ref_tok = tok_at_age(matched_l);
-                bool all_eq = true;
-                for (uint32_t m = 1u; m < count; ++m) {
-                    if (tok_at_age(ages[m] + matched_l) != ref_tok) {
-                        all_eq = false;
-                        break;
-                    }
+            auto virt_spans_eq_range = [&](uint32_t age_b, uint32_t k0, uint32_t k1) -> bool {
+                for (uint32_t k = k0; k < k1; ++k) {
+                    if (tok_at_age(k) != tok_at_age(age_b + k)) return false;
                 }
-                if (!all_eq) break;
-                ++matched_l;
-            }
-            if (out_span) *out_span = matched_l;
-            if (out_repeats) *out_repeats = count;
-            return ThinkGuardTrigger::VerbatimLoop;
-        };
+                return true;
+            };
 
-        /* Check earlier spans ending inside `anc` itself if `dk >= S + 1` (rare, e.g. big trees). */
-        for (uint32_t age = S; age < udk && age <= max_age32; ++age) {
-            const bool want32 = can_32 && (age - last_match_age32 >= S);
-            const bool want48 = can_48 && (age <= max_age48) && (age - last_match_age48 >= L48);
-            if (!want32 && !want48) continue;
-            if (!virt_spans_eq_range(age, 0u, S)) continue;
-            if (want48 && virt_spans_eq_range(age, S, L48)) {
-                ages48[matches48++] = age;
-                last_match_age48 = age;
-                if (matches48 >= R48) return finish_probe_hit(ages48, matches48, L48);
-            }
-            if (want32) {
-                ages32[matches32++] = age;
-                last_match_age32 = age;
-                if (matches32 >= R32) return finish_probe_hit(ages32, matches32, S);
-            }
-        }
+            uint32_t ages32[8];
+            ages32[0] = 0u;
+            uint32_t matches32        = 1u;
+            uint32_t last_match_age32 = 0u;
 
-        /* Probe committed Rabin-Karp bucket for matches ending inside `ring_`. */
-        if (win_count_ >= S) {
-            const uint16_t b = static_cast<uint16_t>((h_cand ^ (h_cand >> 32)) & kBucketMask);
-            const uint16_t s_newest = static_cast<uint16_t>((ring_pos_ - 1u) & kRingMask);
-            const uint32_t ring_avail = std::min<uint32_t>(win_count_, kRingCap);
-            const uint32_t ring_max_r_age = (ring_avail >= S) ? (ring_avail - S) : 0u;
+            uint32_t ages48[8];
+            ages48[0] = 0u;
+            uint32_t matches48        = 1u;
+            uint32_t last_match_age48 = 0u;
 
-            uint16_t u = head_[b];
-            for (uint32_t guard = 0u; u != kEmpty && guard < kRingCap; ++guard, u = next_[u]) {
-                const uint32_t r_age = (static_cast<uint32_t>(s_newest) - static_cast<uint32_t>(u)) & kRingMask;
-                if (r_age > ring_max_r_age) break;
-                const uint32_t age = udk + r_age;
-                if (age > max_age32) break;
+            auto finish_probe_hit = [&](const uint32_t* ages, uint32_t count,
+                                        uint32_t base_span) -> ThinkGuardTrigger {
+                uint32_t max_l = kMaxMatchLen;
+                for (uint32_t m = 1u; m < count; ++m) {
+                    const uint32_t gap = ages[m] - ages[m - 1u];
+                    if (gap < max_l) max_l = gap;
+                }
+                const uint32_t oldest_avail = avail - ages[count - 1u];
+                if (oldest_avail < max_l) max_l = oldest_avail;
+
+                uint32_t matched_l = base_span;
+                while (matched_l < max_l) {
+                    const int32_t ref_tok = tok_at_age(matched_l);
+                    bool all_eq = true;
+                    for (uint32_t m = 1u; m < count; ++m) {
+                        if (tok_at_age(ages[m] + matched_l) != ref_tok) {
+                            all_eq = false;
+                            break;
+                        }
+                    }
+                    if (!all_eq) break;
+                    ++matched_l;
+                }
+                if (out_span) *out_span = matched_l;
+                if (out_repeats) *out_repeats = count;
+                return ThinkGuardTrigger::VerbatimLoop;
+            };
+
+            /* Check earlier spans ending inside `anc` itself if `dk >= S + 1` (rare, e.g. big trees). */
+            for (uint32_t age = S; age < udk && age <= max_age32; ++age) {
+                if (max_gap > 0u) {
+                    if (can_32 && age - last_match_age32 > max_gap) can_32 = false;
+                    if (can_48 && age - last_match_age48 > max_gap) can_48 = false;
+                    if (!can_32 && !can_48) break;
+                }
                 const bool want32 = can_32 && (age - last_match_age32 >= S);
                 const bool want48 = can_48 && (age <= max_age48) && (age - last_match_age48 >= L48);
                 if (!want32 && !want48) continue;
-                if (span_hash_[u] != h_cand) continue;
                 if (!virt_spans_eq_range(age, 0u, S)) continue;
-
                 if (want48 && virt_spans_eq_range(age, S, L48)) {
                     ages48[matches48++] = age;
                     last_match_age48 = age;
@@ -602,79 +666,53 @@ ThinkGuardTrigger ThinkLoopGuardDetector::probe_draft_chain(const int32_t* anc, 
                     if (matches32 >= R32) return finish_probe_hit(ages32, matches32, S);
                 }
             }
+
+            /* Probe committed Rabin-Karp bucket for matches ending inside `ring_`. */
+            if ((can_32 || can_48) && win_count_ >= S) {
+                const uint16_t b = static_cast<uint16_t>((h_cand ^ (h_cand >> 32)) & kBucketMask);
+                const uint16_t s_newest = static_cast<uint16_t>((ring_pos_ - 1u) & kRingMask);
+                const uint32_t ring_avail = std::min<uint32_t>(win_count_, kRingCap);
+                const uint32_t ring_max_r_age = (ring_avail >= S) ? (ring_avail - S) : 0u;
+
+                uint16_t u = head_[b];
+                for (uint32_t guard = 0u; u != kEmpty && guard < kRingCap; ++guard, u = next_[u]) {
+                    const uint32_t r_age = (static_cast<uint32_t>(s_newest) - static_cast<uint32_t>(u)) & kRingMask;
+                    if (r_age > ring_max_r_age) break;
+                    const uint32_t age = udk + r_age;
+                    if (age > max_age32) break;
+                    if (max_gap > 0u) {
+                        if (can_32 && age - last_match_age32 > max_gap) can_32 = false;
+                        if (can_48 && age - last_match_age48 > max_gap) can_48 = false;
+                        if (!can_32 && !can_48) break;
+                    }
+                    const bool want32 = can_32 && (age - last_match_age32 >= S);
+                    const bool want48 = can_48 && (age <= max_age48) && (age - last_match_age48 >= L48);
+                    if (!want32 && !want48) continue;
+                    if (span_hash_[u] != h_cand) continue;
+                    if (!virt_spans_eq_range(age, 0u, S)) continue;
+
+                    if (want48 && virt_spans_eq_range(age, S, L48)) {
+                        ages48[matches48++] = age;
+                        last_match_age48 = age;
+                        if (matches48 >= R48) return finish_probe_hit(ages48, matches48, L48);
+                    }
+                    if (want32) {
+                        ages32[matches32++] = age;
+                        last_match_age32 = age;
+                        if (matches32 >= R32) return finish_probe_hit(ages32, matches32, S);
+                    }
+                }
+            }
         }
     }
 
-    /* 2. Exact O(dk) 4-gram novelty delta probe (zero heap alloc, zero mutation). */
-    if (virt_win >= kNovWin && virt_total >= cfg.novelty_early_min_tok) {
+    /* 2. Low-novelty 4-gram check (reusing exact `eff_ratio` computed in Step 0). */
+    if (has_eff_u && virt_total >= cfg.novelty_early_min_tok) {
         const float thresh = (virt_total >= cfg.novelty_main_min_tok)
                                  ? cfg.novelty_main_thresh
                                  : cfg.novelty_early_thresh;
-        if (std::isfinite(thresh) && thresh > 0.0f) {
-            struct DeltaEntry {
-                int32_t t[4];
-                int16_t delta;
-            };
-            constexpr int kMaxDeltas = kThinkGuardMaxPos * 2;
-            DeltaEntry deltas[kMaxDeltas];
-            int n_deltas = 0;
-
-            auto add_delta = [&](const int32_t g[4], int16_t d) {
-                for (int i = 0; i < n_deltas; ++i) {
-                    if (std::memcmp(deltas[i].t, g, sizeof(deltas[i].t)) == 0) {
-                        deltas[i].delta = static_cast<int16_t>(deltas[i].delta + d);
-                        return;
-                    }
-                }
-                if (n_deltas < kMaxDeltas) {
-                    std::memcpy(deltas[n_deltas].t, g, sizeof(deltas[n_deltas].t));
-                    deltas[n_deltas].delta = d;
-                    ++n_deltas;
-                }
-            };
-
-            /* Simulate exact evictions & insertions for steps j = 0 .. dk - 1. */
-            const int lim = std::min<int>(dk, kThinkGuardMaxPos - 1);
-            for (int j = 0; j < lim; ++j) {
-                const uint32_t cur_win = win_count_ + static_cast<uint32_t>(j);
-                /* Eviction before pushing anc[j]: 4-gram starting at virtual offset (cur_win - 512).
-                 * Relative to the final end (virt_win), its starting token has age:
-                 * (virt_win - 1) - (cur_win - 512) = (udk - 1 - j) + 512. */
-                if (cur_win >= kNovWin) {
-                    const uint32_t age0 = (udk - 1u - static_cast<uint32_t>(j)) + kNovWin;
-                    const int32_t old_g[4] = {
-                        tok_at_age(age0),
-                        tok_at_age(age0 - 1u),
-                        tok_at_age(age0 - 2u),
-                        tok_at_age(age0 - 3u),
-                    };
-                    add_delta(old_g, -1);
-                }
-                /* Insertion after pushing anc[j]: 4-gram ending at anc[j] (ages a+3, a+2, a+1, a). */
-                if (cur_win + 1u >= 4u) {
-                    const uint32_t a = udk - 1u - static_cast<uint32_t>(j);
-                    const int32_t new_g[4] = {
-                        tok_at_age(a + 3u),
-                        tok_at_age(a + 2u),
-                        tok_at_age(a + 1u),
-                        tok_at_age(a),
-                    };
-                    add_delta(new_g, +1);
-                }
-            }
-
-            int32_t u = static_cast<int32_t>(unique_4grams_);
-            for (int i = 0; i < n_deltas; ++i) {
-                if (deltas[i].delta == 0) continue;
-                const int32_t c0 = static_cast<int32_t>(nov_lookup(deltas[i].t));
-                const int32_t c1 = c0 + static_cast<int32_t>(deltas[i].delta);
-                if (c0 == 0 && c1 > 0) ++u;
-                else if (c0 > 0 && c1 <= 0) --u;
-            }
-            const uint32_t eff_u = static_cast<uint32_t>(std::max<int32_t>(0, u));
-            if (out_unique) *out_unique = eff_u;
-            const float ratio = static_cast<float>(eff_u) / static_cast<float>(kNovFourGrams);
-            if (ratio < thresh) return ThinkGuardTrigger::LowNoveltyLoop;
+        if (std::isfinite(thresh) && thresh > 0.0f && eff_ratio < thresh) {
+            return ThinkGuardTrigger::LowNoveltyLoop;
         }
     }
 

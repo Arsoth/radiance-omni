@@ -118,27 +118,44 @@ std::vector<int32_t> make_controlled_novelty_stream(int n, int pool_blocks, int3
     return out;
 }
 
+/* Build a thinking prefix of length `n` (>= 1536) whose trailing 512 tokens sit in the
+ * active-degradation novelty band [0.30, 0.50) — above LowNoveltyLoop (< 0.28) and below
+ * VerbatimLoop's active novelty co-gate (< 0.60) — with zero 32-token verbatim repeats. */
+std::vector<int32_t> make_active_loop_prefix(int n, int32_t base = 50000) {
+    std::vector<int32_t> out;
+    out.reserve(static_cast<size_t>(n));
+    const int head = std::max(0, n - 512);
+    for (int i = 0; i < head; ++i) out.push_back(base + i);
+    const std::vector<int32_t> tail = make_controlled_novelty_stream(n - head, 12, base + 200000);
+    out.insert(out.end(), tail.begin(), tail.end());
+    return out;
+}
+
 #endif /* RAD_OMNI_ONLY */
 
 } /* namespace */
 
 #ifdef RAD_OMNI_ONLY
 
-/* 1. Verbatim span L=48 x 3 & L=32 x 4 non-overlapping triggers (at >= 1536 think tokens) +
- *    negative tests (early < 1536 floor / hif_mc_01 regression, 3x non-contiguous 35-tok re-quotes
- *    at ~2000 tokens, overlapping repeats, distant repeats > W=4096 apart, wrap-around, dual
- *    L=48/L=32 non-shadowing, and hash collision). */
+/* 1. Verbatim span L=48 x 3 & L=32 x 4 non-overlapping triggers (at >= 1536 think tokens,
+ *    trailing 512-tok unique 4-gram ratio < 0.60, W_verbatim = 1536, max consecutive gap <= 512) +
+ *    negative tests (early < 1536 floor / hif_mc_01 regression, high-novelty working-draft re-reads
+ *    hif_mc_07/hif_lk_01/hif_lk_02/hif_wc_02, distant gap > 512, overlapping repeats, wrap-around,
+ *    dual L=48/L=32 non-shadowing, and hash collision). */
 TEST(think_loop_guard_verbatim_positive_and_negative_cases) {
     ThinkLoopGuardConfig cfg{};
+    CHECK_EQ(cfg.verbatim_window, 1536u);
     CHECK_EQ(cfg.verbatim_min_think_tok, 1536u);
     CHECK_EQ(cfg.verbatim_min_repeats, 3u);
     CHECK_EQ(cfg.verbatim_min_repeats_l32, 4u);
+    CHECK_EQ(cfg.verbatim_max_gap, 512u);
+    CHECK(std::fabs(cfg.verbatim_max_novelty - 0.60f) < 1e-6f);
 
-    /* 1a. L = 32 repeating 4 non-overlapping times (once >= 1536 think tokens) triggers;
-     *     3 repeats of L = 32 MUST NOT trigger! */
+    /* 1a. L = 32 repeating 4 non-overlapping times (once >= 1536 think tokens & novelty < 0.60)
+     *     triggers; 3 repeats of L = 32 MUST NOT trigger! */
     {
         ThinkLoopGuardDetector det;
-        for (int i = 0; i < 1536; ++i) det.push(50000 + i);
+        for (int32_t t : make_active_loop_prefix(1536, 50000)) det.push(t);
         std::vector<int32_t> pat(32);
         for (int i = 0; i < 32; ++i) pat[i] = 1000 + i;
 
@@ -149,23 +166,26 @@ TEST(think_loop_guard_verbatim_positive_and_negative_cases) {
                 CHECK(!det.check_verbatim(cfg));
             }
         }
-        /* 4th repeat -> triggers on exact last token of 4th copy */
+        /* 4th repeat -> triggers on exact last token of 4th copy (novelty in [0.28, 0.60)) */
         uint32_t span = 0, reps = 0;
         for (int i = 0; i < 31; ++i) {
             det.push(pat[i]);
             CHECK(!det.check_verbatim(cfg));
         }
         det.push(pat[31]);
+        const float nov = static_cast<float>(det.unique_4grams()) / 509.0f;
+        CHECK(nov >= 0.28f && nov < 0.60f);
+        CHECK(!det.check_novelty(cfg));
         CHECK(det.check_verbatim(cfg, &span, &reps));
         CHECK_EQ(span, 32u);
         CHECK_EQ(reps, 4u);
     }
 
-    /* 1b. L = 48 repeating 3 non-overlapping times (once >= 1536 think tokens) triggers on exact
-     *     last token of 3rd copy (i = 47), NOT prematurely at i = 31! */
+    /* 1b. L = 48 repeating 3 non-overlapping times (once >= 1536 think tokens & novelty < 0.60)
+     *     triggers on exact last token of 3rd copy (i = 47), NOT prematurely at i = 31! */
     {
         ThinkLoopGuardDetector det;
-        for (int i = 0; i < 1536; ++i) det.push(60000 + i);
+        for (int32_t t : make_active_loop_prefix(1536, 60000)) det.push(t);
         std::vector<int32_t> pat48(48);
         for (int i = 0; i < 48; ++i) pat48[i] = 2000 + i;
 
@@ -180,6 +200,8 @@ TEST(think_loop_guard_verbatim_positive_and_negative_cases) {
             CHECK(!det.check_verbatim(cfg));
         }
         det.push(pat48[47]);
+        const float nov = static_cast<float>(det.unique_4grams()) / 509.0f;
+        CHECK(nov >= 0.28f && nov < 0.60f);
         uint32_t span = 0, reps = 0;
         CHECK(det.check_verbatim(cfg, &span, &reps));
         CHECK(span >= 48u);
@@ -187,12 +209,12 @@ TEST(think_loop_guard_verbatim_positive_and_negative_cases) {
     }
 
     /* 1c. Overlapping repeats must NOT falsely double-count:
-     *     With floor satisfied, 127 identical tokens have 3 non-overlapping 32-tok spans and
-     *     2 non-overlapping 48-tok spans -> MUST NOT trigger; 128th token forms 4 non-overlapping
+     *     With floor + novelty satisfied, 127 identical tokens have 3 non-overlapping 32-tok spans
+     *     and 2 non-overlapping 48-tok spans -> MUST NOT trigger; 128th token forms 4 non-overlapping
      *     32-tok spans -> triggers! */
     {
         ThinkLoopGuardDetector det;
-        for (int i = 0; i < 1536; ++i) det.push(70000 + i);
+        for (int32_t t : make_active_loop_prefix(1536, 70000)) det.push(t);
         for (int i = 0; i < 127; ++i) {
             det.push(777);
             CHECK(!det.check_verbatim(cfg));
@@ -203,18 +225,20 @@ TEST(think_loop_guard_verbatim_positive_and_negative_cases) {
         CHECK_EQ(reps, 4u);
     }
 
-    /* 1d. Distant repeats > W = 4096 tokens apart (cf_1096_E multi-draft regression guard):
-     *     Occurrence 1 of an L = 48 block at [0..47], followed by 4100 unique tokens, then
-     *     Occurrence 2 and 3 -> Occurrence 1 has left the trailing 4096-token window -> MUST NOT
-     *     trigger! A 3rd occurrence INSIDE the 4096 window DOES trigger (exercises wrap-around). */
+    /* 1d. Ring wrap-around (> 4096 tokens) + max consecutive gap (> 512) rejection:
+     *     Occurrence 1 of an L = 48 block, followed by a 600-token gap (> verbatim_max_gap=512,
+     *     still low novelty!), then Occurrence 2 and 3 -> MUST NOT trigger! A 3rd tight occurrence
+     *     within gap <= 512 (after ring wrap-around > 4096) DOES trigger! */
     {
         ThinkLoopGuardDetector det;
         std::vector<int32_t> pat48(48);
         for (int i = 0; i < 48; ++i) pat48[i] = 3000 + i;
 
+        for (int32_t t : make_active_loop_prefix(4100, 50000)) det.push(t);
         for (int32_t t : pat48) det.push(t);
-        for (int i = 0; i < 4100; ++i) {
-            det.push(50000 + i);
+        /* 600-token low-novelty gap (> 512 max_gap) between copy 1 and copy 2 */
+        for (int32_t t : make_controlled_novelty_stream(600, 12, 310000)) {
+            det.push(t);
             CHECK(!det.check_verbatim(cfg));
         }
         for (int rep = 0; rep < 2; ++rep) {
@@ -223,6 +247,7 @@ TEST(think_loop_guard_verbatim_positive_and_negative_cases) {
                 CHECK(!det.check_verbatim(cfg));
             }
         }
+        /* Now a 3rd consecutive copy within gap <= 512 DOES trigger! */
         for (int i = 0; i < 47; ++i) {
             det.push(pat48[i]);
             CHECK(!det.check_verbatim(cfg));
@@ -234,12 +259,12 @@ TEST(think_loop_guard_verbatim_positive_and_negative_cases) {
         CHECK_EQ(reps, 3u);
     }
 
-    /* 1e. Hash-collision negative test (above 1536 floor): force identical 64-bit span_hash_ and
-     *     bucket linkage across 4 non-overlapping slots holding DIFFERENT token IDs -> exact
-     *     memcmp MUST reject! */
+    /* 1e. Hash-collision negative test (above 1536 floor & low novelty): force identical 64-bit
+     *     span_hash_ and bucket linkage across 4 non-overlapping slots holding DIFFERENT token IDs
+     *     -> exact memcmp MUST reject! */
     {
         ThinkLoopGuardDetector det;
-        for (int i = 0; i < 1700; ++i) det.push(80000 + i);
+        for (int32_t t : make_active_loop_prefix(1700, 80000)) det.push(t);
         const uint16_t s0 = static_cast<uint16_t>((det.ring_pos_ - 1u) & ThinkLoopGuardDetector::kRingMask);
         const uint16_t s1 = static_cast<uint16_t>((s0 - 60u) & ThinkLoopGuardDetector::kRingMask);
         const uint16_t s2 = static_cast<uint16_t>((s0 - 120u) & ThinkLoopGuardDetector::kRingMask);
@@ -255,10 +280,11 @@ TEST(think_loop_guard_verbatim_positive_and_negative_cases) {
         CHECK(!det.check_verbatim(cfg));
     }
 
-    /* 1f. Live R9700 Gate 4 regression (`hif_mc_01`):
+    /* 1f. Live R9700 Gate 4 regressions (`hif_mc_01` + Re-Gate #1 `hif_mc_07`/`hif_lk_01`/`hif_lk_02`/`hif_wc_02`):
      *     - 3x re-quote of a 35-token draft paragraph at ~500 think tokens -> MUST NOT trigger!
      *     - Even 3x 48-token or 4x 32-token repeats at ~500 think tokens (< 1536 floor) -> MUST NOT trigger!
-     *     - 3x non-contiguous 35-token re-quotes at ~2000 think tokens -> MUST NOT trigger!
+     *     - High-novelty (>= 0.78) working-draft re-reads: 3x 48-token draft quotes separated by
+     *       fresh reasoning at 1,600-3,500 think tokens -> MUST NOT trigger (committed OR speculative)!
      *     - Dual-tracker independence: an intervening 32-tok suffix match at gap 32 must NOT
      *       shadow an L = 48 match at gap 48. */
     {
@@ -279,7 +305,7 @@ TEST(think_loop_guard_verbatim_positive_and_negative_cases) {
         }
         CHECK(det.total_think() > 500u && det.total_think() < 1536u);
 
-        /* (ii) Early < 1536 floor protects even 3x 48-token or 4x 32-token blocks */
+        /* (ii) Early < 1536 floor protects even 4x 48-token tight blocks */
         ThinkLoopGuardDetector det_early;
         for (int i = 0; i < 400; ++i) det_early.push(95000 + i);
         for (int rep = 0; rep < 4; ++rep) {
@@ -289,25 +315,58 @@ TEST(think_loop_guard_verbatim_positive_and_negative_cases) {
             }
         }
 
-        /* (iii) 3x non-contiguous 35-token re-quotes at ~2000 think tokens -> MUST NOT trigger! */
-        ThinkLoopGuardDetector det_2k;
-        for (int i = 0; i < 1600; ++i) det_2k.push(100000 + i);
-        for (int rep = 0; rep < 3; ++rep) {
-            for (int32_t t : draft35) {
-                det_2k.push(t);
-                CHECK(!det_2k.check_verbatim(cfg));
-            }
-            for (int i = 0; i < 150; ++i) {
-                det_2k.push(110000 + rep * 200 + i);
-                CHECK(!det_2k.check_verbatim(cfg));
-            }
+        /* (iii) Re-Gate #1 working-draft re-reads (hif_mc_07 / hif_lk_01 / hif_lk_02 / hif_wc_02):
+         *       3x 48-token draft paragraph re-quotes separated by 200-400 tokens of fresh reasoning
+         *       at ~2,200 think tokens (trailing 512-tok unique 4-gram ratio >= 0.78) -> MUST NOT trigger
+         *       on EITHER committed check_verbatim() OR speculative probe_draft_chain()! */
+        ThinkLoopGuardDetector det_hi_nov;
+        std::vector<int32_t> draft48(48);
+        for (int i = 0; i < 48; ++i) draft48[i] = 4400 + i;
+        for (int i = 0; i < 1600; ++i) det_hi_nov.push(100000 + i);
+        for (int rep = 0; rep < 2; ++rep) {
+            for (int32_t t : draft48) det_hi_nov.push(t);
+            for (int i = 0; i < 250; ++i) det_hi_nov.push(110000 + rep * 300 + i);
         }
-        CHECK(det_2k.total_think() > 2000u);
+        for (int i = 0; i < 46; ++i) det_hi_nov.push(draft48[i]);
+        const int32_t tail48[2] = { draft48[46], draft48[47] };
+        uint32_t u_probe = 0;
+        CHECK_EQ(det_hi_nov.probe_draft_chain(tail48, 2, cfg, nullptr, nullptr, &u_probe),
+                 ThinkGuardTrigger::None);
+        CHECK(static_cast<float>(u_probe) / 509.0f >= 0.78f);
+        det_hi_nov.push(draft48[46]);
+        det_hi_nov.push(draft48[47]);
+        CHECK_EQ(det_hi_nov.unique_4grams(), u_probe);
+        CHECK(!det_hi_nov.check_verbatim(cfg));
 
-        /* (iv) Non-shadowing: copy 1 of pat48, copy 2 of pat48, a 32-tok suffix only,
-         *      then copy 3 of pat48 -> L=48 tracker still finds all 3 copies of pat48! */
+        /* (iv) Genuine active cyclic verbatim loop (period 160 <= 512, 3x copies at >= 1536 tokens,
+         *      natural novelty ~0.38 < 0.60 and >= 0.28) -> MUST trigger VerbatimLoop identically on
+         *      BOTH speculative probe_draft_chain() AND committed check_verbatim()! */
+        ThinkLoopGuardDetector det_cyc;
+        for (int i = 0; i < 1536; ++i) det_cyc.push(130000 + i);
+        std::vector<int32_t> cyc160(160);
+        for (int i = 0; i < 160; ++i) cyc160[i] = 4600 + i;
+        for (int rep = 0; rep < 2; ++rep)
+            for (int32_t t : cyc160) det_cyc.push(t);
+        for (int i = 0; i < 158; ++i) det_cyc.push(cyc160[i]);
+        const int32_t tail160[2] = { cyc160[158], cyc160[159] };
+        uint32_t sp_p = 0, rp_p = 0, u_p = 0;
+        CHECK_EQ(det_cyc.probe_draft_chain(tail160, 2, cfg, &sp_p, &rp_p, &u_p),
+                 ThinkGuardTrigger::VerbatimLoop);
+        CHECK(sp_p >= 48u);
+        CHECK_EQ(rp_p, 3u);
+        CHECK(static_cast<float>(u_p) / 509.0f >= 0.28f && static_cast<float>(u_p) / 509.0f < 0.60f);
+        det_cyc.push(cyc160[158]);
+        det_cyc.push(cyc160[159]);
+        CHECK_EQ(det_cyc.unique_4grams(), u_p);
+        uint32_t sp_c = 0, rp_c = 0;
+        CHECK(det_cyc.check_verbatim(cfg, &sp_c, &rp_c));
+        CHECK_EQ(sp_c, sp_p);
+        CHECK_EQ(rp_c, rp_p);
+
+        /* (v) Non-shadowing: copy 1 of pat48, copy 2 of pat48, a 32-tok suffix only,
+         *     then copy 3 of pat48 -> L=48 tracker still finds all 3 copies of pat48! */
         ThinkLoopGuardDetector det_ns;
-        for (int i = 0; i < 1536; ++i) det_ns.push(120000 + i);
+        for (int32_t t : make_active_loop_prefix(1536, 120000)) det_ns.push(t);
         std::vector<int32_t> pat48(48);
         for (int i = 0; i < 48; ++i) pat48[i] = 4300 + i;
         for (int32_t t : pat48) det_ns.push(t);
@@ -686,14 +745,12 @@ TEST(think_loop_guard_speculative_dflash2_mtp_and_tree_safety) {
     ThinkLoopGuardConfig cfg{};
     const ReasoningSpan qspan = make_qwen_span(/*starts_open=*/true);
 
-    /* Build a sequence past the 1536-token verbatim floor that has committed 2 copies of a 48-tok
-     * pattern + 46 tokens of the 3rd copy (1536 unique + 142 = 1678 tokens committed). */
+    /* Build a sequence past the 1536-token verbatim floor (with active-loop novelty in [0.30, 0.50))
+     * that has committed 2 copies of a 48-tok pattern + 46 tokens of the 3rd copy. */
     std::vector<int32_t> pat(48);
     for (int i = 0; i < 48; ++i) pat[i] = 6000 + i;
 
-    std::vector<int32_t> prefix;
-    prefix.reserve(1536 + 142);
-    for (int i = 0; i < 1536; ++i) prefix.push_back(70000 + i);
+    std::vector<int32_t> prefix = make_active_loop_prefix(1536, 70000);
     for (int rep = 0; rep < 2; ++rep)
         prefix.insert(prefix.end(), pat.begin(), pat.end());
     prefix.insert(prefix.end(), pat.begin(), pat.begin() + 46); /* 1678 tokens committed */
@@ -811,7 +868,7 @@ TEST(think_loop_guard_speculative_dflash2_mtp_and_tree_safety) {
         CHECK_EQ(det_early.probe_draft_chain(tail2, 2, cfg), ThinkGuardTrigger::None);
 
         ThinkLoopGuardDetector det_32;
-        for (int i = 0; i < 1536; ++i) det_32.push(85000 + i);
+        for (int32_t t : make_active_loop_prefix(1536, 85000)) det_32.push(t);
         std::vector<int32_t> pat35(35);
         for (int i = 0; i < 35; ++i) pat35[i] = 6500 + i;
         for (int rep = 0; rep < 2; ++rep)
