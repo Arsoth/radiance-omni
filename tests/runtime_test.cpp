@@ -1404,6 +1404,143 @@ TEST(adapter_ops_follow_a_lora_site_only_on_a_step_with_an_adapter_row) {
     f.batch.gen = 0;
 }
 
+/* Ctx::issue_lora over rank-3 activations ([M, H, D] as in qwen35_ktq ssm_out) at r0 > 0, and
+ * over column-sliced wide-parent fwht128 activations (as in mistrallarge5 / NemoChonk TP=2
+ * ffn_latent_out), plus fast-fail when an arch omits `cols` on a wider activation buffer. */
+TEST(issue_lora_rank3_and_column_sliced_views) {
+    /* 1. Rank-3 activation [16, 4, 4] (row width 16) at r0 = 2, n = 3. */
+    {
+        Fixture f;
+        f.P.arena_bytes = 16384;
+        const rad_weight w = f.add_weight("blk.0.w", RAD_BF16, 8, 16, g_weight_bytes);
+        rad::BufferInfo x3;
+        x3.name = "x3";
+        x3.decl.dtype = RAD_BF16; x3.decl.rank = 3;
+        x3.decl.shape[0] = 16; x3.decl.shape[1] = 4; x3.decl.shape[2] = 4;
+        x3.decl.domain = RAD_DOMAIN_DEVICE;
+        x3.bytes = rad_dtype_bytes(RAD_BF16, 16 * 4 * 4);
+        x3.arena_offset = 0;
+        f.P.buffers.push_back(x3);
+        const rad_buf x = (rad_buf)(f.P.buffers.size() - 1);
+        const rad_buf y  = f.add_buffer("y", RAD_BF16, 16, 8, 1024);
+        const rad_buf pa = f.add_buffer("lora.a", RAD_BF16, 2, 64, 2048);
+        const rad_buf pb = f.add_buffer("lora.b", RAD_BF16, 2, 32, 3072);
+        const rad_buf ps = f.add_buffer("lora.scale", RAD_F32, 2, 8, 4096);
+        const rad_buf t0 = f.add_buffer("lora.t0", RAD_F32, 16, 4, 5120);
+        const rad_buf t1 = f.add_buffer("lora.t1", RAD_F32, 16, 4, 6144);
+        const rad_op g  = f.add_op("gemm_nt", "M", { 64 }, { k_gemm }, { "gemm" }, &g_gemm_schema, { w });
+        const rad_op sh = f.add_op("lora_shrink", "M", { 64 }, { k_shrink }, { "shrink" }, nullptr, {});
+        const rad_op ex = f.add_op("lora_expand", "M", { 64 }, { k_expand }, { "expand" }, nullptr, {});
+        f.P.ops[g].lora_site = 0;
+        f.P.ops[sh].anchor = (int32_t)g;
+        f.P.ops[ex].anchor = (int32_t)g;
+        rad::LoraIssueSite site;
+        site.gemm = g; site.shrink = sh; site.expand = ex;
+        site.opd_a = 0; site.opd_y = 2;
+        site.a_dtype = RAD_BF16; site.y_dtype = RAD_BF16;
+        site.pool = 0; site.t = 0; site.R = 4; site.K = 16; site.N = 8;
+        f.P.lora_sites.push_back(site);
+        rad::LoraPool pool;
+        pool.weight = "blk.0.w"; pool.a = pa; pool.b = pb; pool.scale = ps;
+        pool.R = 4; pool.K = 16; pool.N = 8; pool.S = 2;
+        f.P.lora_pools.push_back(pool);
+        rad::LoraScratch scr; scr.R = 4; scr.lane[0] = t0; scr.lane[1] = t1;
+        f.P.lora_t.push_back(scr);
+        CHECK_OK(f.start());
+
+        int32_t slots[6] = { -1, -1, 0, 1, -1, 0 };
+        f.batch.lora_slot = slots;
+        g_rec.clear();
+        CHECK_OK(f.step(6, 0, [&](Ctx& c) {
+            RadOperand xv = RAD_B_N(x, 2 * 16, 3);
+            RadOperand yv = RAD_B_N(y, 2 * 8, 3);
+            RadOperand opd[3] = { xv, RAD_W(w), yv };
+            CHECK_OK(c.issue(g, opd, 3, 3));
+        }));
+        REQUIRE_EQ(g_rec.size(), (size_t)3);
+        CHECK(g_rec[1].t[0].data == (void*)((char*)f.ctx.buf_ptr(x) + 2 * 16 * 2));
+        CHECK_EQ(g_rec[1].t[0].rank, 3u);
+        CHECK_EQ(g_rec[1].t[0].shape[0], (int64_t)3);
+        CHECK_EQ(g_rec[1].t[0].stride[0], (int64_t)16);
+        CHECK(g_rec[1].t[2].data == (void*)(slots + 2));
+        CHECK_EQ(g_rec[1].t[2].shape[0], (int64_t)3);
+        CHECK(g_rec[2].t[4].data == (void*)((char*)f.ctx.buf_ptr(y) + 2 * 8 * 2));
+    }
+
+    /* 2. Column-sliced wide parent ([8, 512] i8 + [8, 4] f32 scales, s.K = 256, r0 = 1, n = 2)
+     *    and refusal when xa.cols is omitted (0) on the 512-wide buffer. */
+    {
+        static const RadOperandSpec kGemmQOpds[] = {
+            { "a", RAD_OPD_IN, 0 }, { "a_scale", RAD_OPD_IN, 0 },
+            { "b", RAD_OPD_WEIGHT, 0 }, { "y", RAD_OPD_OUT, 0 },
+        };
+        static const RadOpSchema kGemmQSchema = {
+            "gemm_nt_q", g_gemm_params, 4, kGemmQOpds, 4, "quant GEMM"
+        };
+        Fixture f;
+        f.P.arena_bytes = 32768;
+        const rad_weight w = f.add_weight("blk.0.fc2", RAD_I8, 8, 256, g_weight_bytes);
+        const rad_buf x  = f.add_buffer("x_wide", RAD_I8, 8, 512, 0);
+        const rad_buf xs = f.add_buffer("xs_wide", RAD_F32, 8, 4, 4096);
+        const rad_buf y  = f.add_buffer("y", RAD_BF16, 8, 8, 8192);
+        const rad_buf pa = f.add_buffer("lora.a", RAD_BF16, 2, 1024, 12288);
+        const rad_buf pb = f.add_buffer("lora.b", RAD_BF16, 2, 32, 16384);
+        const rad_buf ps = f.add_buffer("lora.scale", RAD_F32, 2, 8, 20480);
+        const rad_buf t0 = f.add_buffer("lora.t0", RAD_F32, 8, 4, 24576);
+        const rad_buf t1 = f.add_buffer("lora.t1", RAD_F32, 8, 4, 28672);
+        const rad_op g  = f.add_op("gemm_nt_q", "M", { 64 }, { k_gemm }, { "gemm" }, &kGemmQSchema, { w });
+        const rad_op sh = f.add_op("lora_shrink", "M", { 64 }, { k_shrink }, { "shrink" }, nullptr, {});
+        const rad_op ex = f.add_op("lora_expand", "M", { 64 }, { k_expand }, { "expand" }, nullptr, {});
+        f.P.ops[g].lora_site = 0;
+        f.P.ops[sh].anchor = (int32_t)g;
+        f.P.ops[ex].anchor = (int32_t)g;
+        rad::LoraIssueSite site;
+        site.gemm = g; site.shrink = sh; site.expand = ex;
+        site.opd_a = 0; site.opd_a_scale = 1; site.opd_y = 3;
+        site.a_dtype = RAD_I8; site.y_dtype = RAD_BF16;
+        site.pool = 0; site.t = 0; site.R = 4; site.K = 256; site.N = 8;
+        f.P.lora_sites.push_back(site);
+        rad::LoraPool pool;
+        pool.weight = "blk.0.fc2"; pool.a = pa; pool.b = pb; pool.scale = ps;
+        pool.R = 4; pool.K = 256; pool.N = 8; pool.S = 2;
+        f.P.lora_pools.push_back(pool);
+        rad::LoraScratch scr; scr.R = 4; scr.lane[0] = t0; scr.lane[1] = t1;
+        f.P.lora_t.push_back(scr);
+        CHECK_OK(f.start());
+
+        int32_t slots[4] = { -1, 1, 0, -1 };
+        f.batch.lora_slot = slots;
+        g_rec.clear();
+        CHECK_OK(f.step(4, 0, [&](Ctx& c) {
+            RadOperand xv = RAD_B(x);  xv.offset = 1 * 512 + 256; xv.rows = 2; xv.cols = 256;
+            RadOperand sv = RAD_B(xs); sv.offset = 1 * 4 + 2;     sv.rows = 2; sv.cols = 2;
+            RadOperand yv = RAD_B_N(y, 1 * 8, 2);
+            RadOperand opd[4] = { xv, sv, RAD_W(w), yv };
+            CHECK_OK(c.issue(g, opd, 4, 2));
+        }));
+        REQUIRE_EQ(g_rec.size(), (size_t)3);
+        CHECK(g_rec[1].t[0].data == (void*)((char*)f.ctx.buf_ptr(x) + 1 * 512 + 256));
+        CHECK_EQ(g_rec[1].t[0].shape[0], (int64_t)2);
+        CHECK_EQ(g_rec[1].t[0].shape[1], (int64_t)256);
+        CHECK_EQ(g_rec[1].t[0].stride[0], (int64_t)512);
+        CHECK(g_rec[1].t[1].data == (void*)((char*)f.ctx.buf_ptr(xs) + (1 * 4 + 2) * 4));
+        CHECK_EQ(g_rec[1].t[1].shape[1], (int64_t)2);
+        CHECK_EQ(g_rec[1].t[1].stride[0], (int64_t)4);
+        CHECK(g_rec[1].t[2].data == (void*)(slots + 1));
+
+        /* Omitting `cols` on a 512-wide buffer when s.K == 256 fails fast. */
+        const int rc = f.step(4, 1, [&](Ctx& c) {
+            RadOperand xv = RAD_B_N(x, 1 * 512, 2);
+            RadOperand sv = RAD_B_N(xs, 1 * 4, 2);
+            RadOperand yv = RAD_B_N(y, 1 * 8, 2);
+            RadOperand opd[4] = { xv, sv, RAD_W(w), yv };
+            c.issue(g, opd, 4, 2);
+        });
+        CHECK_EQ(rc, RAD_E_STATE);
+        CHECK(std::strstr(f.ctx.step_error(), "declared for K=256") != nullptr);
+    }
+}
+
 /* Site is a property of the weights (spec §5.1). A domain with no kernel in some band is refused,
  * naming the op and band: the planner was told at declare which sites are unavailable, so asking
  * anyway is a planner bug. */

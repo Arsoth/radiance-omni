@@ -42,6 +42,17 @@ int64_t grid_block(int64_t ext, int64_t blocks) {
     return (ext + b - 1) / b == blocks ? b : lo;
 }
 
+/* Flattened elements per row of a rank >= 2 buffer (e.g. [M, K] -> K, [M, H, D] -> H * D). */
+int64_t buf_row_elems(const RadBufDecl& d) {
+    if (d.rank < 2) return 0;
+    int64_t w = 1;
+    for (uint32_t i = 1; i < d.rank; ++i) {
+        if (d.shape[i] <= 0 || w > INT64_MAX / d.shape[i]) return 0;
+        w *= d.shape[i];
+    }
+    return w;
+}
+
 /* The scale grid of a coded activation the GEMM `reads`: the read set's one f32 buffer beside
  * the codes (reads[0]), [rows, groups] or one scale a row, over the codes' full width. The
  * GEMM's own `group` is the weight's (an MXFP4 weight's 32-wide exponent block reads an
@@ -57,9 +68,9 @@ int64_t activation_grid(const Program& P, const std::vector<rad_buf>& reads) {
         s = &d;
     }
     if (!s || a.rank < 1 || s->rank < 1) return 0;
-    const int64_t width = a.shape[a.rank - 1];
-    const int64_t groups = s->rank >= 2 ? s->shape[s->rank - 1] : 1;
-    return groups > 0 ? grid_block(width, groups) : 0;
+    const int64_t width = a.rank >= 2 ? buf_row_elems(a) : a.shape[0];
+    const int64_t groups = s->rank >= 2 ? buf_row_elems(*s) : 1;
+    return width > 0 && groups > 0 ? grid_block(width, groups) : 0;
 }
 
 rad_buf decl_persist(Builder& b, const std::string& name, uint32_t dtype, uint32_t rank,
@@ -309,18 +320,51 @@ int lora_declare(Builder& b, const LoraDeclare& d) {
         const bool coded = is_coded(a_dt);
         if (coded && oas < 0) { refuse("a coded activation and no `a_scale` operand"); continue; }
         const int64_t a_grid = coded ? activation_grid(P, reads) : 0;
+        const int64_t a_row_w = buf_row_elems(a);
         if (x.fwht128_input) {
             long long group = 0;
-            if (a_dt != RAD_I8 || a.rank != 2 || a.shape[1] != x.K_r ||
-                reads.size() != 2 || !g.base.get_i("group", &group) || group <= 0 ||
-                x.K_r % group != 0) {
-                refuse("Hadamard LoRA requires a full row of int8 activation codes");
+            const bool span_ok = (a_row_w == x.K_r) ||
+                                 (x.k_lo >= 0 && x.k_lo <= a_row_w - x.K_r);
+            if (a_dt != RAD_I8 || a_row_w < x.K_r || !span_ok || reads.size() != 2 ||
+                !g.base.get_i("group", &group) || group <= 0 ||
+                a_row_w % group != 0 || x.K_r % group != 0 || x.k_lo % group != 0) {
+                refuse("Hadamard LoRA requires int8 activation codes aligned to its scale group");
                 continue;
             }
             const RadBufDecl& scales = P.buffers[reads[1]].decl;
             if (scales.dtype != RAD_F32 || scales.rank != 2 || scales.shape[0] != a.shape[0] ||
-                scales.shape[1] != x.K_r / group) {
+                scales.shape[1] != a_row_w / group) {
                 refuse("Hadamard LoRA requires one f32 activation scale per code group");
+                continue;
+            }
+        }
+        if (x.i8_step_input) {
+            if (a_dt != RAD_I8 || a_row_w != x.K_r || (x.K_r % 16) != 0 ||
+                reads.size() != 2) {
+                refuse("step-order int8 LoRA requires a full 16-aligned row of int8 activation codes");
+                continue;
+            }
+            const RadBufDecl& scales = P.buffers[reads[1]].decl;
+            if (scales.dtype != RAD_F32 || scales.rank != 2 || scales.shape[0] != a.shape[0] ||
+                scales.shape[1] != 1) {
+                refuse("step-order int8 LoRA requires one f32 activation scale per row");
+                continue;
+            }
+        }
+        if (gop == "ktqi_dense" || gop == "exl3i_dense") {
+            const bool span_ok = (a_row_w == x.K_r) ||
+                                 (x.k_lo >= 0 && x.k_lo <= a_row_w - x.K_r);
+            if ((a_dt != RAD_BF16 && a_dt != RAD_F16 && a_dt != RAD_F32) ||
+                a_row_w < x.K_r || !span_ok) {
+                refuse("KTQ / EXL3 LoRA requires a full row of plain floating-point activations");
+                continue;
+            }
+            bool has_u8_aq = false;
+            for (size_t ri = 1; ri < reads.size(); ++ri)
+                if (P.buffers[reads[ri]].decl.dtype == RAD_U8) has_u8_aq = true;
+            if (has_u8_aq) {
+                refuse("KTQ / EXL3 LoRA requires plain activations (ktqi_actq / exl3i_actq must be "
+                       "declined for targeted weights)");
                 continue;
             }
         }

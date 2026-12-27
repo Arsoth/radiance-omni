@@ -4358,6 +4358,129 @@ void resolve_auto_defaults(const AutoPolicyContext& ctx,
     resolve_omni_tools_policy(profile, out->ctx, out->master_disabled, cvec_capture, cfg, out);
     resolve_lossy_and_optin_guardrails(out->ctx, *cfg, env_fn, out);
 
+    /* v3.3.0 Arm B2-Net Thinking-Only Loop Breaker, Universal Remaining-Budget Safety Net,
+     * and Opt-In Soft Think Ceiling (OMNI-ONLY — DO NOT UPSTREAM). */
+    {
+        const bool mode_blocks =
+            cfg->deterministic || cfg->kld() || cfg->calib() || cvec_capture;
+        const bool policy_active = !out->master_disabled && !mode_blocks;
+
+        auto parse_env_bool = [&](const char* name, bool* val_out) -> bool {
+            const char* raw = get_env_raw(env_fn, name);
+            if (!raw || !*raw) return false;
+            std::string lo = raw;
+            for (char& ch : lo) ch = (char)std::tolower((unsigned char)ch);
+            if (lo == "1" || lo == "on" || lo == "true" || lo == "yes") {
+                *val_out = true;
+                return true;
+            }
+            if (lo == "0" || lo == "off" || lo == "false" || lo == "no") {
+                *val_out = false;
+                return true;
+            }
+            return false;
+        };
+
+        auto resolve_bool_guard = [&](const char* key, const char* flag, const char* env_name,
+                                      bool* field, const char* active_reason,
+                                      const char* opt_out_hint) {
+            bool user_given = has_user_flag(*cfg, flag);
+            if (!user_given) {
+                bool ev = false;
+                if (parse_env_bool(env_name, &ev)) {
+                    *field = ev;
+                    cfg->given[flag] = std::string("environment (") + env_name + ")";
+                    user_given = true;
+                }
+            }
+            if (!user_given) {
+                if (policy_active) {
+                    *field = true;
+                    cfg->given[flag] = "omni-auto";
+                } else {
+                    *field = false;
+                    if (cfg->given.count(flag) &&
+                        cfg->given.at(flag).rfind("omni-auto", 0) == 0) {
+                        cfg->given.erase(flag);
+                    }
+                }
+            }
+
+            ResolvedDefault e;
+            e.key               = key;
+            e.base_value        = "off";
+            e.opt_out_hint      = opt_out_hint;
+            e.value             = *field ? "on" : "off";
+            e.changed_from_base = *field;
+            if (user_given) {
+                if (!*field) {
+                    e.source = DefaultSource::OptOut;
+                    e.reason = std::string("explicitly disabled (") + flag + " off)";
+                } else if (policy_active) {
+                    e.source = DefaultSource::LegacyOptinIgnored;
+                    e.reason = std::string(flag) + " on matches Omni default-on policy";
+                } else {
+                    e.source = DefaultSource::UserOverride;
+                    e.reason = std::string("explicitly enabled via ") + flag + " on";
+                }
+            } else if (policy_active) {
+                e.source = DefaultSource::DefaultOn;
+                e.reason = active_reason;
+            } else if (out->master_disabled) {
+                e.source = DefaultSource::OptOut;
+                e.reason = "disabled via --no-omni-defaults";
+            } else {
+                e.source = DefaultSource::BaseDefault;
+                e.reason = "disabled in deterministic/KLD/calib/capture mode";
+            }
+            out->entries.push_back(std::move(e));
+        };
+
+        resolve_bool_guard(
+            "think-loop-breaker", "--think-loop-breaker", "RADIANCE_THINK_LOOP_BREAKER",
+            &cfg->think_loop_breaker,
+            "v3.3.0 Arm B2-Net thinking-only pure loop breaker (L in {48,32} x3 in W=4096 or 512-tok 4-gram novelty <28%/<25%, 0% touch on visible output)",
+            "--think-loop-breaker off");
+
+        resolve_bool_guard(
+            "think-safety-net", "--think-safety-net", "RADIANCE_THINK_SAFETY_NET",
+            &cfg->think_safety_net,
+            "v3.3.0 universal remaining-budget thinking close reserve (rem <= min(2048, 0.15*max_tokens) when max_tokens >= 1024)",
+            "--think-safety-net off");
+
+        /* Strictly opt-in soft ceiling (--think-soft-ceiling N; default 0 = OFF). */
+        bool ceil_given = has_user_flag(*cfg, "--think-soft-ceiling");
+        if (!ceil_given) {
+            const char* raw = get_env_raw(env_fn, "RADIANCE_THINK_SOFT_CEILING");
+            if (raw && *raw) {
+                char* endp = nullptr;
+                const long long v = std::strtoll(raw, &endp, 10);
+                if (endp && *endp == '\0' && v >= 0 && v <= 1048576) {
+                    cfg->think_soft_ceiling = static_cast<int32_t>(v);
+                    cfg->given["--think-soft-ceiling"] = "environment (RADIANCE_THINK_SOFT_CEILING)";
+                    ceil_given = true;
+                }
+            }
+        }
+        ResolvedDefault ce;
+        ce.key               = "think-soft-ceiling";
+        ce.base_value        = "0";
+        ce.opt_out_hint      = "--think-soft-ceiling 0";
+        ce.value             = std::to_string(std::max<int32_t>(0, cfg->think_soft_ceiling));
+        ce.changed_from_base = (cfg->think_soft_ceiling > 0);
+        if (cfg->think_soft_ceiling > 0) {
+            ce.source = DefaultSource::UserOverride;
+            ce.reason = "opt-in exact thinking token cap before forced close";
+        } else if (ceil_given) {
+            ce.source = DefaultSource::OptOut;
+            ce.reason = "explicitly disabled (--think-soft-ceiling 0)";
+        } else {
+            ce.source = DefaultSource::BaseDefault;
+            ce.reason = "strictly opt-in exact thinking token ceiling (0 = off; pass --think-soft-ceiling N to cap)";
+        }
+        out->entries.push_back(std::move(ce));
+    }
+
     out->model_profile.kv_cache_dtype = cfg->kv_cache_dtype.empty() ? "bf16" : cfg->kv_cache_dtype;
     out->effective_n_spec = (cfg->kld() || cfg->calib() || cvec_capture)
                                 ? 0
@@ -4420,6 +4543,20 @@ bool hats_tools_neutral_effective(const Config& cfg) {
     /* Strictly opt-in: canonical default is "off", and "auto" resolves to "off" as well so
      * real-world agent harnesses always keep full HATS CAST steering alongside client tools. */
     return cfg.hats_tools_neutral == "on";
+}
+
+bool think_loop_breaker_effective(const Config& cfg, bool cvec_capture) {
+    if (has_user_flag(cfg, "--think-loop-breaker")) return cfg.think_loop_breaker;
+    if (!cfg.omni_defaults || cfg.deterministic || cfg.kld() || cfg.calib() || cvec_capture)
+        return false;
+    return cfg.think_loop_breaker;
+}
+
+bool think_safety_net_effective(const Config& cfg, bool cvec_capture) {
+    if (has_user_flag(cfg, "--think-safety-net")) return cfg.think_safety_net;
+    if (!cfg.omni_defaults || cfg.deterministic || cfg.kld() || cfg.calib() || cvec_capture)
+        return false;
+    return cfg.think_safety_net;
 }
 
 void refresh_post_declare_defaults(const Config& cfg,

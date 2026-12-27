@@ -23,6 +23,9 @@
 #include "cpu_loop_breaker.h"
 #include "cvec.h"
 #include "think_loop_breaker.h"
+#ifdef RAD_OMNI_ONLY
+#include "think_loop_guard.h"
+#endif
 #include "cvec_softshield.h"
 #include "npack_runtime.h"
 #include "coproc_runtime.h"
@@ -342,9 +345,21 @@ public:
         int64_t     c2_nudge            = 0;
         int64_t     c2_stage2           = 0;
         /* OMNI-ONLY — DO NOT UPSTREAM: Thinking-Only Soft Loop Breaker telemetry. */
-        bool        think_loop_enabled  = false;
-        int64_t     think_loop_triggers = 0;
-        int64_t     think_loop_exits    = 0;
+        bool        think_loop_enabled         = false;
+        int64_t     think_loop_triggers        = 0;
+        int64_t     think_loop_exits           = 0;
+        /* OMNI-ONLY — DO NOT UPSTREAM: v3.3.0 Arm B2-Net Thinking-Only Loop Guard telemetry. */
+        bool                 think_loop_breaker_enabled = false;
+        bool                 think_safety_net_enabled   = false;
+        int32_t              think_soft_ceiling         = 0;
+        int64_t              think_loop_breaks          = 0;
+        int64_t              think_safety_net_closes    = 0;
+        int64_t              think_ceiling_closes       = 0;
+#ifdef RAD_OMNI_ONLY
+        std::vector<int32_t> think_guard_open_tokens;
+        std::vector<int32_t> think_guard_close_tokens;
+        bool                 think_guard_starts_open    = false;
+#endif
     };
     LoopBreakerStats loop_breaker_stats() const;
 
@@ -1479,6 +1494,38 @@ private:
     int  issue_think_loop_route_writes();
     void think_loop_commit_step(const StepPlan& plan, const StepOut& so,
                                 const Scheduler::StepResult& res);
+
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream)):
+     * v3.3.0 Arm B2-Net Thinking-Only Loop Breaker & Universal Remaining-Budget Safety Net
+     * (`core/think_loop_guard.{h,cpp}`). Universal across all thinking models (independent of
+     * HATS/.hats); 0% overhead on non-thinking models and after EXITED_THINK. */
+    struct ThinkLoopGuardPending {
+        uint64_t            seq                   = 0;
+        size_t              plan_idx              = 0;
+        size_t              base_out_len          = 0;
+        bool                is_muse               = false;
+        bool                host_drafts_available = false;
+        int                 n_draft               = 0;
+        int32_t             draft[RAD_SCHED_MAX_SPEC] = {};
+        ThinkGuardStepPlan  step_plan{};
+    };
+    ThinkLoopGuardConfig                                 think_loop_guard_cfg_{};
+    ReasoningSpan                                        think_loop_guard_default_span_{};
+    std::string                                          think_loop_guard_open_tag_;
+    std::string                                          think_loop_guard_close_tag_;
+    std::unordered_map<uint64_t, ThinkLoopGuardSeq>      think_loop_guard_states_;
+    std::vector<ThinkLoopGuardPending>                   think_loop_guard_pending_;
+    std::vector<int32_t>                                 think_loop_guard_tail_buf_;
+    bool                                                 think_loop_guard_any_active_ = false;
+    std::atomic<int64_t>                                 think_loop_breaks_{0};
+    std::atomic<int64_t>                                 think_safety_net_closes_{0};
+    std::atomic<int64_t>                                 think_ceiling_closes_{0};
+    void stage_think_loop_guard_rows(const StepPlan& plan, const StepOut& so);
+    void think_loop_guard_pre_commit(const StepPlan& plan, const StepOut& so);
+    void think_loop_guard_commit_step(const StepPlan& plan, const StepOut& so,
+                                      const Scheduler::StepResult& res);
+#endif
 
     /* Opt-in HATS v3 Zero-KL Gated Rank-2 Margin Multilingual Vocab Guard
      * (`--multilingual-guard <path>`, default OFF = 0% overhead).

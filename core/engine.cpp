@@ -2072,6 +2072,9 @@ int Engine::issue_ahead(const RadBatch** out) {
     if (cvec_.has_cast_gates() || cvec_.has_think_exit() || effective_think_loop_enabled() ||
         think_exit_any_active_ || !think_exit_pending_.empty() || !think_exit_force_pos_.empty() ||
         think_loop_any_active_ || !think_loop_pending_.empty() || !think_loop_route_writes_.empty() ||
+#ifdef RAD_OMNI_ONLY
+        think_loop_guard_any_active_ ||
+#endif
         (mguard_.loaded() && !mguard_gpu_active_) ||
         loop_breaker_any_active_) return RAD_OK;
     if (softshield_.loaded() && softshield_tap_rt_[kSoftShieldTapRtBound] != 0) {
@@ -2353,6 +2356,9 @@ int Engine::step_loop() {
         so.n_rows = logit_row;
         if (const int ss = stage_scored_rows(plan, so, cancel); ss < 0) return fail_loop(ss);
         stage_think_exit_rows(plan, so);
+#ifdef RAD_OMNI_ONLY
+        stage_think_loop_guard_rows(plan, so);
+#endif
         /* Arm CPU-fallback TP rendezvous before releasing rank threads so any rank failing
          * run_step() can abort peers cleanly before build_cv_ opens. */
         if (mguard_.loaded() && !mguard_gpu_active_ && so.n_rows > 0 && !score_only_ && !embedding_)
@@ -2798,11 +2804,17 @@ int Engine::step_loop() {
 #ifdef RAD_ENABLE_KV_ROLLBACK_TEST_HOOK
         kv_test_before_commit(plan, so, b->step, ranks_);
 #endif
+#ifdef RAD_OMNI_ONLY
+        think_loop_guard_pre_commit(plan, so);
+#endif
         st = sched_.commit(res);
         if (t_on) phase_mark(PH_COMMIT);
         if (st < 0) { RAD_ERR("commit: %s", rad_strerror(st)); return fail_loop(st); }
         think_exit_commit_step(plan, so, res);
         think_loop_commit_step(plan, so, res);
+#ifdef RAD_OMNI_ONLY
+        think_loop_guard_commit_step(plan, so, res);
+#endif
         multilingual_guard_commit_step(plan, so, res);
         loop_breaker_commit_step(plan, so, res);
 
@@ -3910,6 +3922,349 @@ void Engine::think_exit_commit_step(const StepPlan& plan, const StepOut& so,
         }
     }
 }
+
+#ifdef RAD_OMNI_ONLY
+/* OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream)):
+ * v3.3.0 Arm B2-Net Thinking-Only Loop Breaker & Universal Remaining-Budget Safety Net.
+ * Runs right after stage_think_exit_rows() so any row already forced by HATS think_exit=1
+ * is respected without duplication or double-counting. */
+void Engine::stage_think_loop_guard_rows(const StepPlan& plan, const StepOut& so) {
+    think_loop_guard_pending_.clear();
+    if (!think_loop_guard_cfg_.any_enabled() || score_only_ || embedding_) {
+        think_loop_guard_any_active_ = false;
+        return;
+    }
+    if (so.n_rows <= 0) {
+        bool any_sync = false;
+        for (const auto& kv : think_loop_guard_states_) {
+            if (kv.second.needs_sync_step()) { any_sync = true; break; }
+        }
+        think_loop_guard_any_active_ = any_sync;
+        return;
+    }
+
+    const int64_t pipe_lead = 3 * (int64_t)RAD_SCHED_MAX_SPEC + 16;
+    const bool is_muse_model = (is_muse_chat_fmt_ || muse_think_channel_.valid());
+    bool any_active = false;
+    std::vector<ThinkGuardRowAction> actions;
+
+    for (size_t i = 0; i < plan.e.size(); ++i) {
+        const StepEntry& e = plan.e[i];
+        if (!e.produces_token || i >= so.first_row.size() || so.first_row[i] < 0) continue;
+        const Request* r = e.req;
+        if (!r || r->state != ReqState::Running) continue;
+
+        ThinkLoopGuardSeq& guard = think_loop_guard_states_[e.seq];
+        if (!guard.initialized()) {
+            const bool effort_off = think_guard_effort_is_off(r->reasoning_effort);
+            if (is_muse_model) {
+                guard.init_muse(muse_think_channel_, r->prompt, effort_off,
+                                think_loop_guard_cfg_.loop_breaker_enabled);
+            } else {
+                ReasoningSpan span = think_guard_resolve_span(
+                    r->sp.reasoning, think_loop_guard_default_span_, meta_.n_vocab);
+                /* Always allow prompt-open probing (not gated on `!has_close_seq()`) so both
+                 * normal chat templates and assistant `<think>\n...` prefills enter `InThink`
+                 * cleanly while closed `<think>...</think>` prompts stay `Disabled`.
+                 * For assistant prefills (`add_generation_prompt == false`), do not inherit a
+                 * fallback `default_span_.starts_open = true` when an explicit opener exists; let
+                 * `continued_text` + prompt scan decide authoritatively. */
+                const bool is_prefill = r->is_assistant_prefill || !r->cast_continued_text.empty();
+                if (is_prefill && !r->sp.reasoning.starts_open && span.effective_open_len() > 0) {
+                    span.starts_open = false;
+                }
+                const bool probe_prompt_open = true;
+                const bool deep_prompt_scan  = !r->sp.reasoning.has_close_seq() || is_prefill;
+                guard.init_span(span, r->prompt, probe_prompt_open, effort_off,
+                                think_loop_guard_cfg_.loop_breaker_enabled,
+                                deep_prompt_scan,
+                                r->cast_continued_text,
+                                think_loop_guard_open_tag_,
+                                think_loop_guard_close_tag_);
+            }
+        }
+        guard.set_last_max_tokens((int64_t)r->max_tokens);
+        if (guard.phase() == ThinkGuardPhase::Disabled ||
+            guard.phase() == ThinkGuardPhase::ExitedThink) {
+            continue;
+        }
+
+        const CastMuseChannelInfo* muse_ptr = is_muse_model ? &muse_think_channel_ : nullptr;
+        guard.sync_committed(r->output, think_loop_guard_cfg_, muse_ptr);
+        if (guard.phase() == ThinkGuardPhase::ExitedThink) continue;
+
+        const int n_pos = 1 + std::max<int>(0, e.n_spec);
+        const int32_t* raw_draft = e.draft ? e.draft : r->draft;
+        const int raw_ndraft     = (int)(e.draft ? e.n_draft : r->n_draft);
+        const bool host_drafts_available = !e.dev && raw_draft != nullptr && raw_ndraft > 0;
+        const int32_t* draft_toks = host_drafts_available ? raw_draft : nullptr;
+        const int n_draft = host_drafts_available
+                                ? std::min<int>(raw_ndraft, RAD_SCHED_MAX_SPEC)
+                                : 0;
+        const int32_t* draft_par = (host_drafts_available && plan.spec_is_tree)
+                                       ? (e.draft ? e.draft_parent : r->draft_parent)
+                                       : nullptr;
+
+        actions.clear();
+        ThinkGuardStepPlan sp{};
+        const bool forced_here = guard.plan_step(
+            think_loop_guard_cfg_, muse_ptr,
+            (int64_t)r->output.size(), (int64_t)r->max_tokens,
+            so.first_row[i], n_pos,
+            draft_toks, n_draft, draft_par,
+            plan.spec_is_tree, host_drafts_available,
+            &actions, &sp);
+
+        bool any_emitted = false;
+        bool deduped = false;
+        for (const ThinkGuardRowAction& act : actions) {
+            bool already_forced = false;
+            for (const Sampler::ForcedRow& fr : think_exit_forced_) {
+                if (fr.row == act.row) { already_forced = true; break; }
+            }
+            const int local_k = act.row - so.first_row[i];
+            if (already_forced) {
+                /* HATS think_exit=1 already owns this forced close row -> zero double-count. */
+                if (local_k >= 0 && local_k < kThinkGuardMaxPos) {
+                    sp.row_forced[local_k] = false;
+                    sp.row_final[local_k]  = false;
+                    deduped = true;
+                }
+                continue;
+            }
+            think_exit_forced_.push_back(Sampler::ForcedRow{ act.row, act.tok });
+            any_emitted = true;
+        }
+        if (deduped) sp.recompute_flags();
+
+        const bool near = guard.near_trigger_boundary(
+            (int64_t)r->output.size(), (int64_t)r->max_tokens, pipe_lead, think_loop_guard_cfg_);
+        guard.set_near_boundary(near);
+        if (forced_here || any_emitted || guard.needs_sync_step()) {
+            any_active = true;
+        }
+
+        ThinkLoopGuardPending pend{};
+        pend.seq                   = e.seq;
+        pend.plan_idx              = i;
+        pend.base_out_len          = r->output.size();
+        pend.is_muse               = is_muse_model;
+        pend.host_drafts_available = host_drafts_available;
+        pend.n_draft               = n_draft;
+        for (int d = 0; d < n_draft; ++d) pend.draft[d] = draft_toks[d];
+        pend.step_plan             = sp;
+        think_loop_guard_pending_.push_back(pend);
+    }
+
+    if (!any_active) {
+        for (const auto& kv : think_loop_guard_states_) {
+            if (kv.second.needs_sync_step()) { any_active = true; break; }
+        }
+    }
+    think_loop_guard_any_active_ = any_active;
+}
+
+void Engine::think_loop_guard_pre_commit(const StepPlan& plan, const StepOut& so) {
+    if (think_loop_guard_pending_.empty()) return;
+    for (const ThinkLoopGuardPending& pend : think_loop_guard_pending_) {
+        if (!pend.step_plan.any_final) continue;
+        const size_t i = pend.plan_idx;
+        if (i >= plan.e.size()) continue;
+        const StepEntry& e = plan.e[i];
+        if (!e.req || !e.req->sink) continue;
+
+        const int32_t acc = (i < so.accepted.size())
+                                ? std::clamp<int32_t>(so.accepted[i], 0, RAD_SCHED_MAX_SPEC)
+                                : 0;
+        const int32_t* path =
+            (!so.path.empty() && plan.spec_is_tree &&
+             (i + 1u) * (size_t)RAD_SCHED_MAX_SPEC <= so.path.size())
+                ? so.path.data() + i * RAD_SCHED_MAX_SPEC
+                : nullptr;
+        bool marked = false;
+        for (int32_t j = 0; j < acc; ++j) {
+            const int32_t ridx = path ? (j == 0 ? 0 : path[j - 1]) : j;
+            if (ridx < 0 || ridx >= kThinkGuardMaxPos) continue;
+            if (!pend.step_plan.row_final[ridx]) continue;
+            bool tok_ok = false;
+            if (pend.host_drafts_available) {
+                const int32_t d = path ? (path[j] - 1) : j;
+                if (d >= 0 && d < pend.n_draft)
+                    tok_ok = (pend.draft[d] == pend.step_plan.row_forced_tok[ridx]);
+            } else if (ridx == 0) {
+                /* On-device draft 0 was accepted against forced row 0 (Server also verifies
+                 * `!g.think.inside()` before bypassing Layer-2 code-fence lookahead). */
+                tok_ok = true;
+            }
+            if (tok_ok) {
+                server::sink_forced_think_close_pos(
+                    e.req->sink, static_cast<int64_t>(pend.base_out_len + (size_t)j + 1u));
+                marked = true;
+                break;
+            }
+        }
+        if (!marked && i < so.token.size()) {
+            const int32_t bonus_ridx = (path && acc > 0) ? path[acc - 1] : acc;
+            if (bonus_ridx >= 0 && bonus_ridx < kThinkGuardMaxPos &&
+                pend.step_plan.row_final[bonus_ridx] &&
+                so.token[i] == pend.step_plan.row_forced_tok[bonus_ridx]) {
+                server::sink_forced_think_close_pos(
+                    e.req->sink, static_cast<int64_t>(pend.base_out_len + (size_t)acc + 1u));
+            }
+        }
+    }
+}
+
+void Engine::think_loop_guard_commit_step(const StepPlan& plan, const StepOut& so,
+                                          const Scheduler::StepResult& /*res*/) {
+    if (!think_loop_guard_cfg_.any_enabled() || score_only_ || embedding_) {
+        think_loop_guard_pending_.clear();
+        think_loop_guard_any_active_ = false;
+        return;
+    }
+
+    const int64_t pipe_lead = 3 * (int64_t)RAD_SCHED_MAX_SPEC + 16;
+    const bool is_muse_model = (is_muse_chat_fmt_ || muse_think_channel_.valid());
+    const CastMuseChannelInfo* default_muse_ptr = is_muse_model ? &muse_think_channel_ : nullptr;
+
+    auto record_event = [&](uint64_t seq, const ThinkGuardCommitEvent& ev) {
+        if (ev.closed_by != ThinkGuardTrigger::None) {
+            switch (ev.closed_by) {
+                case ThinkGuardTrigger::VerbatimLoop:
+                case ThinkGuardTrigger::LowNoveltyLoop:
+                    think_loop_breaks_.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                case ThinkGuardTrigger::SafetyNet:
+                    think_safety_net_closes_.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                case ThinkGuardTrigger::SoftCeiling:
+                    think_ceiling_closes_.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                case ThinkGuardTrigger::None:
+                    break;
+            }
+            RAD_INFO("think_loop_guard: seq=%llu forced_close reason=%s think_tok=%lld",
+                     (unsigned long long)seq,
+                     think_guard_trigger_name(ev.closed_by),
+                     (long long)ev.think_tokens);
+        } else if (ev.latched != ThinkGuardTrigger::None && !ev.exited_think) {
+            RAD_INFO("think_loop_guard: seq=%llu latched reason=%s think_tok=%lld "
+                     "(span=%u rep=%u uniq4=%u/509)",
+                     (unsigned long long)seq,
+                     think_guard_trigger_name(ev.latched),
+                     (long long)ev.think_tokens,
+                     ev.matched_span, ev.matched_repeats, ev.unique_4grams);
+        }
+    };
+
+    if (!think_loop_guard_pending_.empty()) {
+        for (const ThinkLoopGuardPending& pend : think_loop_guard_pending_) {
+            auto it = think_loop_guard_states_.find(pend.seq);
+            if (it == think_loop_guard_states_.end()) continue;
+            ThinkLoopGuardSeq& guard = it->second;
+
+            const size_t i = pend.plan_idx;
+            int32_t step_toks[kThinkGuardMaxPos];
+            int32_t row_idx[kThinkGuardMaxPos];
+            int n_step = 0;
+
+            const int32_t acc = (i < so.accepted.size())
+                                    ? std::clamp<int32_t>(so.accepted[i], 0, RAD_SCHED_MAX_SPEC)
+                                    : 0;
+            const int32_t* path =
+                (!so.path.empty() && plan.spec_is_tree &&
+                 (i + 1u) * (size_t)RAD_SCHED_MAX_SPEC <= so.path.size())
+                    ? so.path.data() + i * RAD_SCHED_MAX_SPEC
+                    : nullptr;
+            for (int32_t j = 0; j < acc && n_step < RAD_SCHED_MAX_SPEC; ++j) {
+                const int32_t d    = path ? (path[j] - 1) : j;
+                const int32_t ridx = path ? (j == 0 ? 0 : path[j - 1]) : j;
+                row_idx[n_step]    = ridx;
+                step_toks[n_step]  = (pend.host_drafts_available && d >= 0 && d < pend.n_draft)
+                                         ? pend.draft[d] : -1;
+                ++n_step;
+            }
+            if (i < so.token.size() && n_step < kThinkGuardMaxPos) {
+                const int32_t bonus_ridx = (path && acc > 0) ? path[acc - 1] : acc;
+                row_idx[n_step]   = bonus_ridx;
+                step_toks[n_step] = so.token[i];
+                ++n_step;
+            }
+
+            size_t total_out = 0;
+            const bool live = sched_.copy_output_tail(pend.seq, guard.output_seen(),
+                                                      &think_loop_guard_tail_buf_, &total_out);
+            const CastMuseChannelInfo* muse_ptr = pend.is_muse ? &muse_think_channel_ : nullptr;
+            ThinkGuardCommitEvent ev{};
+
+            if (live && !think_loop_guard_tail_buf_.empty()) {
+                const int n_tail = (int)think_loop_guard_tail_buf_.size();
+                /* Pair tail tokens with exact computed step row indices (preserving tree row_idx
+                 * even when e.dev == true). */
+                const int32_t* rows_ptr = (n_tail <= n_step) ? row_idx : nullptr;
+                ev = guard.commit_tokens(think_loop_guard_tail_buf_.data(), n_tail, rows_ptr,
+                                         rows_ptr ? &pend.step_plan : nullptr,
+                                         think_loop_guard_cfg_, muse_ptr);
+            } else if (!live && n_step > 0 && pend.host_drafts_available) {
+                ev = guard.commit_tokens(step_toks, n_step, row_idx, &pend.step_plan,
+                                         think_loop_guard_cfg_, muse_ptr);
+            } else if (!live && n_step == 1 && step_toks[0] >= 0) {
+                ev = guard.commit_tokens(step_toks, 1, row_idx, &pend.step_plan,
+                                         think_loop_guard_cfg_, muse_ptr);
+            } else if (!live && !pend.host_drafts_available && acc >= 1 &&
+                       pend.step_plan.row_forced[0]) {
+                /* On-device draft 0 matched forced row 0 and a later token finished the seq:
+                 * synthesize token 0 so forced-close telemetry is preserved cleanly. */
+                const int32_t ftok0 = pend.step_plan.row_forced_tok[0];
+                const int32_t r0    = 0;
+                ev = guard.commit_tokens(&ftok0, 1, &r0, &pend.step_plan,
+                                         think_loop_guard_cfg_, muse_ptr);
+            }
+
+            record_event(pend.seq, ev);
+            if (live) {
+                const bool near = guard.near_trigger_boundary(
+                    (int64_t)total_out, guard.last_max_tokens(), pipe_lead, think_loop_guard_cfg_);
+                guard.set_near_boundary(near);
+            }
+        }
+        think_loop_guard_pending_.clear();
+    } else if (!think_loop_guard_states_.empty()) {
+        /* Defensive fallback for pipelined steps that bypassed stage_think_loop_guard_rows():
+         * ingest committed tokens for every live tracked sequence in plan.e and refresh boundary. */
+        for (const StepEntry& e : plan.e) {
+            if (!e.produces_token) continue;
+            auto it = think_loop_guard_states_.find(e.seq);
+            if (it == think_loop_guard_states_.end()) continue;
+            ThinkLoopGuardSeq& guard = it->second;
+            if (guard.phase() == ThinkGuardPhase::Disabled ||
+                guard.phase() == ThinkGuardPhase::ExitedThink) {
+                continue;
+            }
+            size_t total_out = 0;
+            const bool live = sched_.copy_output_tail(e.seq, guard.output_seen(),
+                                                      &think_loop_guard_tail_buf_, &total_out);
+            if (!live) continue;
+            if (!think_loop_guard_tail_buf_.empty()) {
+                const ThinkGuardCommitEvent ev = guard.commit_tokens(
+                    think_loop_guard_tail_buf_.data(), (int)think_loop_guard_tail_buf_.size(),
+                    nullptr, nullptr, think_loop_guard_cfg_,
+                    guard.is_muse() ? default_muse_ptr : nullptr);
+                record_event(e.seq, ev);
+            }
+            const bool near = guard.near_trigger_boundary(
+                (int64_t)total_out, guard.last_max_tokens(), pipe_lead, think_loop_guard_cfg_);
+            guard.set_near_boundary(near);
+        }
+    }
+
+    bool any_sync = false;
+    for (const auto& kv : think_loop_guard_states_) {
+        if (kv.second.needs_sync_step()) { any_sync = true; break; }
+    }
+    think_loop_guard_any_active_ = any_sync;
+}
+#endif /* RAD_OMNI_ONLY */
 
 static void publish_cast_route_events(const ControlVector& cvec,
                                       Scheduler& sched,
@@ -7109,6 +7464,9 @@ void Engine::drain_completed() {
             }
         }
         if (!loop_breaker_states_.empty()) loop_breaker_states_.erase(id);
+#ifdef RAD_OMNI_ONLY
+        if (!think_loop_guard_states_.empty()) think_loop_guard_states_.erase(id);
+#endif
         for (auto& rk : ranks_) rk->sampler.end_request(id);
     }
     if (!done_.empty()) {
@@ -7117,6 +7475,13 @@ void Engine::drain_completed() {
             if (kv.second.is_armed()) { any_loop_armed = true; break; }
         }
         think_loop_any_active_ = any_loop_armed || !think_loop_route_writes_.empty();
+#ifdef RAD_OMNI_ONLY
+        bool any_guard_sync = false;
+        for (const auto& kv : think_loop_guard_states_) {
+            if (kv.second.needs_sync_step()) { any_guard_sync = true; break; }
+        }
+        think_loop_guard_any_active_ = any_guard_sync;
+#endif
     }
 }
 
@@ -7928,6 +8293,20 @@ std::string Engine::engine_info() const {
         lb["think_loop_enabled"]        = effective_think_loop_enabled();
         lb["think_loop_triggers_total"] = think_loop_triggers_.load(std::memory_order_relaxed);
         lb["think_loop_exits_total"]    = think_loop_exits_.load(std::memory_order_relaxed);
+#ifdef RAD_OMNI_ONLY
+        lb["think_loop_breaker_enabled"] = think_loop_guard_cfg_.loop_breaker_enabled;
+        lb["think_safety_net_enabled"]   = think_loop_guard_cfg_.safety_net_enabled;
+        lb["think_soft_ceiling"]         = think_loop_guard_cfg_.soft_ceiling;
+        lb["think_loop_breaks"]          = think_loop_breaks_.load(std::memory_order_relaxed);
+        lb["think_safety_net_closes"]    = think_safety_net_closes_.load(std::memory_order_relaxed);
+        lb["think_ceiling_closes"]       = think_ceiling_closes_.load(std::memory_order_relaxed);
+        {
+            const LoopBreakerStats lbs = loop_breaker_stats();
+            lb["open_tokens"]  = lbs.think_guard_open_tokens;
+            lb["close_tokens"] = lbs.think_guard_close_tokens;
+            lb["starts_open"]  = lbs.think_guard_starts_open;
+        }
+#endif
         e["loop_breaker"] = std::move(lb);
     }
     e["checkpoint_slots"]       = cfg_.checkpoint_slots;

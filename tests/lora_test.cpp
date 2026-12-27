@@ -1189,7 +1189,7 @@ TEST(text_i8a8h_gemm_over_an_fwht128_weight_is_a_rotated_input_site) {
     CHECK_EQ(un[1].weight, std::string("blk.0.attn_o.weight"));
     CHECK(has(un[1].why, "fwht128"));
     CHECK_EQ(un[2].weight, std::string("blk.0.ffn_up.weight"));
-    CHECK(has(un[2].why, "step order"));
+    CHECK(has(un[2].why, "fwht128"));
     std::vector<lora::Site> s;
     std::string err;
     REQUIRE_EQ(lora::build_sites(b.program(), t, 16, &s, &err), RAD_OK);
@@ -2114,6 +2114,386 @@ TEST(adapter_scaling_rejects_redos_patterns_and_rank_bound_saturates) {
     m.t[0] = &t0;
     m.t[2] = &t2;
     CHECK_EQ(lora::rank_bound(m), (int64_t)INT32_MAX);
+}
+
+/* ================================================================== universal quant LoRA */
+
+/* Untransformed w4a8 / w8a8 gemm_nt_q sites (with known encoding) accept quant_act_i8's WMMA
+ * step-order codes and permute A columns by rad_host::i8_step_pos at pack time. Misaligned K
+ * (not a multiple of 16), gemm_nt_q_bias in step order, w2a8, unknown encodings, and transformed
+ * w4a8 weights stay refused. */
+TEST(w4a8_w8a8_step_order_sites_and_refusals) {
+    const RadModelMeta meta = llama_meta();
+    const RadBuildCtx ctx = ctx_for(0, 1);
+    Builder b(empty_registry(), meta, ctx);
+    b.set_sources([](const std::string& name, const Program&, WeightSource* out) {
+        if (name == "blk.0.ffn_down.weight") return (int)RAD_E_NOTFOUND;   /* unknown enc fails closed */
+        RadEncoding e{};
+        rad_enc_copy_str(e.scheme, "affine");
+        const uint32_t cdt = name.find("attn_k") != std::string::npos ? RAD_I8
+                           : name.find("ffn_gate") != std::string::npos ? RAD_U2
+                                                                         : RAD_I4;
+        rad_enc_add_plane(&e, "codes", cdt, 1, 1);
+        rad_enc_add_plane(&e, "scale", RAD_F16, 1, 128);
+        if (name == "blk.0.attn_v.weight") rad_enc_copy_str(e.transform, "fwht128");
+        out->enc = e;
+        out->rank = 2; out->shape[0] = 128; out->shape[1] = 256;
+        return (int)RAD_OK;
+    });
+    auto decl = [&](const char* name, const char* src, int64_t K, uint32_t dt) {
+        AR::map_copy(&b, name, src);
+        RadWeightDecl d{};
+        d.dtype = dt; d.rank = 2; d.shape[0] = 128; d.shape[1] = K;
+        d.access = RAD_ACCESS_PER_TOKEN; d.shard = RAD_SHARD_NONE; d.group = AR::grp_layer(0);
+        return rad_decl_weight(&b, name, &d);
+    };
+    const rad_weight wq = decl("blk.0.attn_q.weight", "model.layers.0.self_attn.q_proj.weight", 256, RAD_I4);
+    const rad_weight wk = decl("blk.0.attn_k.weight", "model.layers.0.self_attn.k_proj.weight", 256, RAD_I8);
+    const rad_weight wv = decl("blk.0.attn_v.weight", "model.layers.0.self_attn.v_proj.weight", 256, RAD_I4);
+    const rad_weight wo = decl("blk.0.attn_o.weight", "model.layers.0.self_attn.o_proj.weight", 256, RAD_I4);
+    const rad_weight wg = decl("blk.0.ffn_gate.weight", "model.layers.0.mlp.gate_proj.weight", 256, RAD_U2);
+    const rad_weight wd = decl("blk.0.ffn_down.weight", "model.layers.0.mlp.down_proj.weight", 256, RAD_I4);
+    REQUIRE(wq && wk && wv && wo && wg && wd);
+    push_op(b, gemm_op("gemm_nt_q", 128, 256, "w4a8", 1, 64, { wq, wq }, { 2, 3 }, true));
+    push_op(b, gemm_op("gemm_nt_q", 128, 256, "w8a8", 1, 64, { wk, wk }, { 2, 3 }, true));
+    push_op(b, gemm_op("gemm_nt_q", 128, 256, "w4a8", 1, 64, { wv, wv }, { 2, 3 }, true));
+    push_op(b, gemm_op("gemm_nt_q_bias", 128, 256, "w4a8", 1, 64, { wo, wo }, { 2, 3 }, true));
+    push_op(b, gemm_op("gemm_nt_q", 128, 256, "w2a8", 1, 64, { wg, wg }, { 2, 3 }, true));
+    push_op(b, gemm_op("gemm_nt_q", 128, 256, "w4a8", 1, 64, { wd, wd }, { 2, 3 }, true));
+
+    const lora::TargetSet t{ "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "down_proj" };
+    std::vector<lora::UnsupportedUse> un;
+    REQUIRE_EQ(lora::find_unsupported_uses(b.program(), t, &un), 4);
+    CHECK_EQ(un[0].weight, std::string("blk.0.attn_v.weight"));
+    CHECK(has(un[0].why, "fwht128"));
+    CHECK_EQ(un[1].weight, std::string("blk.0.attn_o.weight"));
+    CHECK(has(un[1].why, "step order"));
+    CHECK_EQ(un[2].weight, std::string("blk.0.ffn_gate.weight"));
+    CHECK(has(un[2].why, "w2a8"));
+    CHECK_EQ(un[3].weight, std::string("blk.0.ffn_down.weight"));
+    CHECK(has(un[3].why, "step order"));
+
+    std::vector<lora::Site> s;
+    std::string err;
+    REQUIRE_EQ(lora::build_sites(b.program(), { "q_proj", "k_proj" }, 16, &s, &err), RAD_OK);
+    REQUIRE_EQ(s.size(), (size_t)2);
+    CHECK(s[0].i8_step_input && !s[0].fwht128_input);
+    CHECK(s[1].i8_step_input && !s[1].fwht128_input);
+
+    /* Unaligned K (not a multiple of 16) is refused at build_sites. */
+    {
+        Builder bm(empty_registry(), meta, ctx);
+        bm.set_sources([](const std::string& name, const Program&, WeightSource* out) {
+            if (name != "blk.0.attn_q.weight") return (int)RAD_E_NOTFOUND;
+            RadEncoding e{};
+            rad_enc_copy_str(e.scheme, "affine");
+            rad_enc_add_plane(&e, "codes", RAD_I4, 1, 1);
+            rad_enc_add_plane(&e, "scale", RAD_F16, 1, 128);
+            out->enc = e;
+            out->rank = 2; out->shape[0] = 128; out->shape[1] = 24;
+            return (int)RAD_OK;
+        });
+        AR::map_copy(&bm, "blk.0.attn_q.weight", "model.layers.0.self_attn.q_proj.weight");
+        RadWeightDecl d{};
+        d.dtype = RAD_I4; d.rank = 2; d.shape[0] = 128; d.shape[1] = 24;
+        d.access = RAD_ACCESS_PER_TOKEN; d.shard = RAD_SHARD_NONE; d.group = AR::grp_layer(0);
+        const rad_weight wu = rad_decl_weight(&bm, "blk.0.attn_q.weight", &d);
+        REQUIRE(wu);
+        push_op(bm, gemm_op("gemm_nt_q", 128, 24, "w4a8", 1, 64, { wu, wu }, { 2, 3 }, true));
+        std::vector<lora::Site> sb;
+        std::string eb;
+        CHECK_EQ(lora::build_sites(bm.program(), { "q_proj" }, 16, &sb, &eb), RAD_E_SHAPE);
+        CHECK(has(eb, "multiple of 16"));
+    }
+}
+
+/* Rotated asymmetric 5-bit (w5a8i8, RAD_U5, fwht128) is accepted as fwht128_input beside w4a8i8_asym. */
+TEST(rotated_w5a8i8_is_fwht128_lora_site) {
+    const RadModelMeta meta = llama_meta();
+    const RadBuildCtx ctx = ctx_for(0, 1);
+    Builder b(empty_registry(), meta, ctx);
+    b.set_sources([](const std::string& name, const Program&, WeightSource* out) {
+        if (name != "blk.0.ffn_down.weight") return (int)RAD_E_NOTFOUND;
+        RadEncoding e{};
+        rad_enc_copy_str(e.scheme, "affine");
+        rad_enc_copy_str(e.transform, "fwht128");
+        rad_enc_add_plane(&e, "codes", RAD_U5, 1, 1);
+        rad_enc_add_plane(&e, "scale", RAD_F16, 1, 128);
+        rad_enc_add_plane(&e, "zero", RAD_U8, 1, 128);
+        out->enc = e;
+        out->rank = 2; out->shape[0] = 128; out->shape[1] = 256;
+        return (int)RAD_OK;
+    });
+    AR::map_copy(&b, "blk.0.ffn_down.weight", "model.layers.0.mlp.down_proj.weight");
+    RadWeightDecl d{};
+    d.dtype = RAD_U5; d.rank = 2; d.shape[0] = 128; d.shape[1] = 256;
+    d.access = RAD_ACCESS_PER_TOKEN; d.shard = RAD_SHARD_NONE; d.group = AR::grp_layer(0);
+    const rad_weight wd = rad_decl_weight(&b, "blk.0.ffn_down.weight", &d);
+    REQUIRE(wd);
+    OpInfo op = gemm_op("gemm_nt_q", 128, 256, "w5a8i8", 1, 64, { wd, wd }, { 2, 3 }, true);
+    op.base.set_i("group", 128);
+    push_op(b, op);
+    std::vector<lora::UnsupportedUse> un;
+    REQUIRE_EQ(lora::find_unsupported_uses(b.program(), { "down_proj" }, &un), 0);
+    std::vector<lora::Site> s;
+    std::string err;
+    REQUIRE_EQ(lora::build_sites(b.program(), { "down_proj" }, 16, &s, &err), RAD_OK);
+    REQUIRE_EQ(s.size(), (size_t)1);
+    CHECK(s[0].fwht128_input && !s[0].i8_step_input);
+}
+
+/* KTQ / EXL3 dense sites (ktqi_dense / exl3i_dense):
+ *   - stacked gate_up (n_row_parts=2, suh1) and column-sharded down_proj at TP=1 & TP=2
+ *   - ktqi_nt_prep is ignored as a read-only activation pre-rotation helper
+ *   - R16 row-permuted weights and row-spanned heads (row0/rec_rows) are refused
+ *   - packing produces exact plain-BF16 A/B slices matching the dense reference */
+TEST(ktqi_and_exl3i_dense_sites_tp1_tp2_and_refusals) {
+    const RadModelMeta meta = llama_meta();
+    for (const char* opname : { "ktqi_dense", "exl3i_dense" }) {
+        for (int world : { 1, 2 }) {
+            for (int rank = 0; rank < world; ++rank) {
+                const RadBuildCtx ctx = ctx_for(rank, world);
+                Builder b(empty_registry(), meta, ctx);
+                const int64_t K = 256;
+                const int64_t ff_r = 256 / world;   /* per-rank gate/up height */
+                const int64_t N_gu = 2 * ff_r;
+                const int64_t K_dn = ff_r;
+                b.set_sources([](const std::string& name, const Program&, WeightSource* out) {
+                    const bool gu = name == "blk.0.ffn_gate_up.weight";
+                    if (!gu && name != "blk.0.ffn_down.weight") return (int)RAD_E_NOTFOUND;
+                    RadEncoding e{};
+                    rad_enc_copy_str(e.scheme, "ktqi");
+                    rad_enc_copy_str(e.transform, "mad/h128/k4");
+                    rad_enc_add_plane(&e, "codes", RAD_U1, 1, 256);
+                    rad_enc_add_table(&e, "record", RAD_U32, gu ? 32 : 16, 512);
+                    rad_enc_add_plane(&e, "suh", RAD_F16, 0, 1);
+                    rad_enc_add_plane(&e, "svh", RAD_F16, 1, 0);
+                    if (gu) rad_enc_add_plane(&e, "suh.1", RAD_F16, 0, 1);
+                    out->enc = e;
+                    out->rank = 2;
+                    out->shape[0] = gu ? 512 : 256;
+                    out->shape[1] = 256;
+                    return (int)RAD_OK;
+                });
+
+                AR::map_concat(&b, "blk.0.ffn_gate_up.weight",
+                               { "model.layers.0.mlp.gate_proj.weight",
+                                 "model.layers.0.mlp.up_proj.weight" });
+                AR::map_copy(&b, "blk.0.ffn_down.weight", "model.layers.0.mlp.down_proj.weight");
+
+                auto decl_ktq_planes = [&](const char* base, int64_t N, int64_t Kin, int shard,
+                                           bool stacked, int n_parts, const int64_t* parts) {
+                    struct P { rad_weight rec, suh, svh, suh1; } p{};
+                    RadWeightDecl dc{};
+                    dc.source = base; dc.planes = "record"; dc.dtype = RAD_U32; dc.rank = 2;
+                    dc.shape[0] = N / 16; dc.shape[1] = (Kin / 16) * 32;
+                    dc.access = RAD_ACCESS_PER_TOKEN; dc.shard = shard; dc.group = AR::grp_layer(0);
+                    dc.n_row_parts = n_parts;
+                    for (int i = 0; i < n_parts; ++i) dc.row_parts[i] = parts[i] / 16;
+                    p.rec = rad_decl_weight(&b, (std::string(base) + ".record").c_str(), &dc);
+
+                    RadWeightDecl ds{};
+                    ds.source = base; ds.planes = "suh"; ds.dtype = RAD_F16; ds.rank = 2;
+                    ds.shape[0] = 1; ds.shape[1] = Kin;
+                    ds.access = RAD_ACCESS_PER_TOKEN;
+                    ds.shard = shard == RAD_SHARD_COL ? RAD_SHARD_COL : RAD_SHARD_NONE;
+                    ds.group = AR::grp_layer(0);
+                    p.suh = rad_decl_weight(&b, (std::string(base) + ".suh").c_str(), &ds);
+
+                    RadWeightDecl dv{};
+                    dv.source = base; dv.planes = "svh"; dv.dtype = RAD_F16; dv.rank = 2;
+                    dv.shape[0] = N; dv.shape[1] = 1;
+                    dv.access = RAD_ACCESS_PER_TOKEN;
+                    dv.shard = shard == RAD_SHARD_ROW ? RAD_SHARD_ROW : RAD_SHARD_NONE;
+                    dv.group = AR::grp_layer(0);
+                    if (dv.shard == RAD_SHARD_ROW && n_parts > 0) {
+                        dv.n_row_parts = n_parts;
+                        for (int i = 0; i < n_parts; ++i) dv.row_parts[i] = parts[i];
+                    }
+                    p.svh = rad_decl_weight(&b, (std::string(base) + ".svh").c_str(), &dv);
+
+                    if (stacked) {
+                        ds.planes = "suh.1";
+                        p.suh1 = rad_decl_weight(&b, (std::string(base) + ".suh1").c_str(), &ds);
+                    }
+                    return p;
+                };
+
+                const int64_t gu_parts[2] = { ff_r, ff_r };
+                const auto gu = decl_ktq_planes("blk.0.ffn_gate_up.weight", N_gu, K, RAD_SHARD_ROW,
+                                                true, 2, gu_parts);
+                const auto dn = decl_ktq_planes("blk.0.ffn_down.weight", K, K_dn, RAD_SHARD_COL,
+                                                false, 0, nullptr);
+                REQUIRE(gu.rec && gu.suh && gu.svh && gu.suh1);
+                REQUIRE(dn.rec && dn.suh && dn.svh);
+
+                /* ktqi_nt_prep reading gu.suh/suh1 must NOT be flagged as an unsupported reader. */
+                OpInfo prep{};
+                prep.op = "ktqi_nt_prep";
+                prep.base.set_i("K", K); prep.base.set_i("planes", 2);
+                prep.ranged_key = "M"; prep.range_lo = 1; prep.range_hi = 64;
+                prep.weights = { gu.suh, gu.suh1 };
+                prep.weight_opd = { 1, 2 };
+                push_op(b, std::move(prep));
+
+                OpInfo ogu{};
+                ogu.op = opname;
+                ogu.base.set_i("N", N_gu); ogu.base.set_i("K", K);
+                ogu.base.set_s("rate", "4"); ogu.base.set_s("codebook", "mad");
+                ogu.ranged_key = "M"; ogu.range_lo = 1; ogu.range_hi = 64;
+                ogu.weights = { gu.rec, gu.suh, gu.svh, gu.suh1 };
+                ogu.weight_opd = { 1, 2, 3, 4 };
+                push_op(b, std::move(ogu));
+
+                OpInfo odn{};
+                odn.op = opname;
+                odn.base.set_i("N", K); odn.base.set_i("K", K_dn);
+                odn.base.set_s("rate", "4"); odn.base.set_s("codebook", "mad");
+                odn.ranged_key = "M"; odn.range_lo = 1; odn.range_hi = 64;
+                odn.weights = { dn.rec, dn.suh, dn.svh };
+                odn.weight_opd = { 1, 2, 3 };
+                push_op(b, std::move(odn));
+
+                const lora::TargetSet t{ "gate_proj", "up_proj", "down_proj" };
+                std::vector<lora::UnsupportedUse> un;
+                REQUIRE_EQ(lora::find_unsupported_uses(b.program(), t, &un), 0);
+
+                std::vector<lora::Site> s;
+                std::string err;
+                REQUIRE_EQ(lora::build_sites(b.program(), t, 8, &s, &err), RAD_OK);
+                REQUIRE_EQ(s.size(), (size_t)2);
+                CHECK(!s[0].fwht128_input && !s[0].i8_step_input);
+                CHECK_EQ(s[0].N_r, N_gu);
+                CHECK_EQ(s[0].K_r, K);
+                CHECK_EQ(s[0].R, 16);
+                CHECK_EQ(s[0].parts.size(), (size_t)2);
+                CHECK_EQ(s[0].parts[0].src_lo, rank * ff_r);
+                CHECK_EQ(s[0].parts[0].src_hi, (rank + 1) * ff_r);
+                CHECK_EQ(s[0].parts[1].src_lo, rank * ff_r);
+                CHECK_EQ(s[0].parts[1].src_hi, (rank + 1) * ff_r);
+                CHECK_EQ(s[1].N_r, K);
+                CHECK_EQ(s[1].K_r, K_dn);
+                CHECK_EQ(s[1].k_lo, rank * K_dn);
+                CHECK_EQ(s[1].K_full, 256);
+            }
+        }
+    }
+
+    /* Refusals: R16 row-permuted weight (both /r16 and bare r16), row-spanned ktqi_dense, and
+     * unknown KTQ encoding must all be refused (fail closed). */
+    {
+        const RadBuildCtx ctx = ctx_for(0, 1);
+        Builder b(empty_registry(), meta, ctx);
+        b.set_sources([](const std::string& name, const Program&, WeightSource* out) {
+            if (name != "blk.0.attn_q.weight" && name != "blk.0.attn_k.weight" &&
+                name != "blk.0.attn_v.weight")
+                return (int)RAD_E_NOTFOUND;
+            RadEncoding e{};
+            rad_enc_copy_str(e.scheme, "ktqi");
+            rad_enc_copy_str(e.transform,
+                             name == "blk.0.attn_q.weight" ? "mad/h128/k4/r16"
+                             : name == "blk.0.attn_v.weight" ? "r16/v2"
+                                                             : "mad/h128/k4");
+            rad_enc_add_plane(&e, "codes", RAD_U1, 1, 256);
+            rad_enc_add_table(&e, "record", RAD_U32, 8, 512);
+            rad_enc_add_plane(&e, "suh", RAD_F16, 0, 1);
+            rad_enc_add_plane(&e, "svh", RAD_F16, 1, 0);
+            out->enc = e;
+            out->rank = 2; out->shape[0] = 128; out->shape[1] = 256;
+            return (int)RAD_OK;
+        });
+        AR::map_copy(&b, "blk.0.attn_q.weight", "model.layers.0.self_attn.q_proj.weight");
+        AR::map_copy(&b, "blk.0.attn_k.weight", "model.layers.0.self_attn.k_proj.weight");
+        AR::map_copy(&b, "blk.0.attn_v.weight", "model.layers.0.self_attn.v_proj.weight");
+        AR::map_copy(&b, "blk.0.attn_o.weight", "model.layers.0.self_attn.o_proj.weight");
+        auto decl_one = [&](const char* base, rad_weight* rec, rad_weight* suh, rad_weight* svh) {
+            RadWeightDecl dc{};
+            dc.source = base; dc.planes = "record"; dc.dtype = RAD_U32; dc.rank = 2;
+            dc.shape[0] = 8; dc.shape[1] = 512; dc.access = RAD_ACCESS_PER_TOKEN;
+            dc.shard = RAD_SHARD_NONE; dc.group = AR::grp_layer(0);
+            *rec = rad_decl_weight(&b, (std::string(base) + ".record").c_str(), &dc);
+            RadWeightDecl ds{};
+            ds.source = base; ds.planes = "suh"; ds.dtype = RAD_F16; ds.rank = 2;
+            ds.shape[0] = 1; ds.shape[1] = 256; ds.access = RAD_ACCESS_PER_TOKEN;
+            ds.shard = RAD_SHARD_NONE; ds.group = AR::grp_layer(0);
+            *suh = rad_decl_weight(&b, (std::string(base) + ".suh").c_str(), &ds);
+            RadWeightDecl dv{};
+            dv.source = base; dv.planes = "svh"; dv.dtype = RAD_F16; dv.rank = 2;
+            dv.shape[0] = 128; dv.shape[1] = 1; dv.access = RAD_ACCESS_PER_TOKEN;
+            dv.shard = RAD_SHARD_NONE; dv.group = AR::grp_layer(0);
+            *svh = rad_decl_weight(&b, (std::string(base) + ".svh").c_str(), &dv);
+        };
+        rad_weight qr, qs, qv, kr, ks, kv, vr, vs, vv, or_, os_, ov;
+        decl_one("blk.0.attn_q.weight", &qr, &qs, &qv);
+        decl_one("blk.0.attn_k.weight", &kr, &ks, &kv);
+        decl_one("blk.0.attn_v.weight", &vr, &vs, &vv);
+        decl_one("blk.0.attn_o.weight", &or_, &os_, &ov);
+        OpInfo oq{};
+        oq.op = "ktqi_dense"; oq.base.set_i("N", 128); oq.base.set_i("K", 256);
+        oq.ranged_key = "M"; oq.range_lo = 1; oq.range_hi = 64;
+        oq.weights = { qr, qs, qv }; oq.weight_opd = { 1, 2, 3 };
+        push_op(b, std::move(oq));
+        OpInfo ok{};
+        ok.op = "ktqi_dense"; ok.base.set_i("N", 128); ok.base.set_i("K", 256);
+        ok.base.set_i("row0", 128); ok.base.set_i("rec_rows", 256);
+        ok.ranged_key = "M"; ok.range_lo = 1; ok.range_hi = 64;
+        ok.weights = { kr, ks, kv }; ok.weight_opd = { 1, 2, 3 };
+        push_op(b, std::move(ok));
+        OpInfo ovop{};
+        ovop.op = "ktqi_dense"; ovop.base.set_i("N", 128); ovop.base.set_i("K", 256);
+        ovop.ranged_key = "M"; ovop.range_lo = 1; ovop.range_hi = 64;
+        ovop.weights = { vr, vs, vv }; ovop.weight_opd = { 1, 2, 3 };
+        push_op(b, std::move(ovop));
+        OpInfo ooop{};
+        ooop.op = "ktqi_dense"; ooop.base.set_i("N", 128); ooop.base.set_i("K", 256);
+        ooop.ranged_key = "M"; ooop.range_lo = 1; ooop.range_hi = 64;
+        ooop.weights = { or_, os_, ov }; ooop.weight_opd = { 1, 2, 3 };
+        push_op(b, std::move(ooop));
+
+        std::vector<lora::UnsupportedUse> un;
+        REQUIRE_EQ(lora::find_unsupported_uses(b.program(), { "q_proj", "k_proj", "v_proj", "o_proj" }, &un), 4);
+        CHECK(has(un[0].why, "R16"));
+        CHECK(has(un[1].why, "row span"));
+        CHECK(has(un[2].why, "R16"));
+        CHECK(has(un[3].why, "unknown"));
+    }
+}
+
+/* Adversarial bounds check: pack_modules refuses unaligned K_r / k_lo or negative k_lo for
+ * i8_step_input (not multiple of 16) and fwht128_input (not multiple of 128). */
+TEST(pack_modules_refuses_unaligned_step_and_fwht_k) {
+    auto check_bad = [&](bool fwht, bool step, int64_t K_r, int64_t k_lo, const char* needle) {
+        const std::string mod = "model.layers.0.self_attn.q_proj";
+        const int64_t K_full = std::max<int64_t>(256, k_lo + K_r);
+        lora::Site site;
+        site.pool = 0; site.weight = "blk.0.attn_q.weight"; site.max_rank = 8; site.R = 8;
+        site.shard = k_lo > 0 ? RAD_SHARD_COL : RAD_SHARD_NONE;
+        site.K_r = K_r; site.k_lo = k_lo; site.K_full = K_full; site.N_r = 16;
+        site.fwht128_input = fwht; site.i8_step_input = step;
+        site.parts_resolved = true; site.part_total = { 16 };
+        site.sources.push_back({ mod, true, 0, 0, 1 });
+        site.parts.push_back({ mod, 0, 16, 0, 0 });
+        std::vector<float> a_buf((size_t)(4 * K_full), 0.1f), b_buf((size_t)(16 * 4), 0.1f);
+        StTensor ta, tb;
+        ta.name = mod + ".lora_A.weight"; ta.dtype = RAD_F32; ta.dtype_str = "F32";
+        ta.shape = { 4, K_full }; ta.bytes = a_buf.size() * 4;
+        ta.data = reinterpret_cast<const uint8_t*>(a_buf.data());
+        tb.name = mod + ".lora_B.weight"; tb.dtype = RAD_F32; tb.dtype_str = "F32";
+        tb.shape = { 16, 4 }; tb.bytes = b_buf.size() * 4;
+        tb.data = reinterpret_cast<const uint8_t*>(b_buf.data());
+        std::map<std::string, lora::AdModule> mods;
+        mods[mod] = { mod, &ta, &tb, 4, 8.0, 2.0f };
+        lora::AdapterInfo info;
+        std::vector<lora::PackedSite> packed;
+        std::string err;
+        CHECK(lora::pack_modules({ site }, 8, mods, &info, &packed, &err) < 0);
+        CHECK(has(err, needle));
+    };
+    check_bad(false, true, 24, 0, "divisible by 16");
+    check_bad(false, true, 32, 8, "divisible by 16");
+    check_bad(true, false, 64, 0, "divisible by 128");
+    check_bad(true, false, 128, 64, "divisible by 128");
+    check_bad(false, false, 32, -16, "negative column offset");
 }
 
 RAD_TEST_MAIN()
