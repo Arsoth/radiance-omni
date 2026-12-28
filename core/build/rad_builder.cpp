@@ -1310,8 +1310,8 @@ int Builder::kv_group_head_span(rad_kvgroup h, int64_t head_off, int64_t n_head_
         err(RAD_E_INVAL, "kv_group_head_span: %u is not a declared KV group", (unsigned)h);
         return RAD_E_INVAL;
     }
-    if (head_off < 0 || n_head_all <= 0 ||
-        head_off + prog_.kv_groups[h].decl.n_head_kv > n_head_all) {
+    if (head_off < 0 || n_head_all <= 0 || prog_.kv_groups[h].decl.n_head_kv < 0 ||
+        head_off > n_head_all - prog_.kv_groups[h].decl.n_head_kv) {
         err(RAD_E_INVAL, "kv group '%s': invalid head span [%lld, +%lld) / %lld",
             prog_.kv_groups[h].name.c_str(), (long long)head_off,
             (long long)prog_.kv_groups[h].decl.n_head_kv, (long long)n_head_all);
