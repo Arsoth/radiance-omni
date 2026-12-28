@@ -230,6 +230,8 @@ TEST(review_regression_guards) {
         const int holder = ::open(p.c_str(), O_RDWR | O_CLOEXEC);
         REQUIRE(holder >= 0);
         CHECK_EQ(::flock(holder, LOCK_EX | LOCK_NB), 0);
+        /* Idempotent re-lock on the still-open holder must succeed without dropping the lock. */
+        CHECK_EQ(::flock(holder, LOCK_EX | LOCK_NB), 0);
 
         const int contender = ::open(p.c_str(), O_RDWR | O_CLOEXEC);
         REQUIRE(contender >= 0);

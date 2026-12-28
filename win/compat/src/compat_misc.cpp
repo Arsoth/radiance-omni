@@ -35,6 +35,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdio>
@@ -227,6 +228,34 @@ std::mutex& pread_fallback_mu() {
     static auto* m = new std::mutex();
     return *m;
 }
+
+struct FlockRec {
+    int      mode = 0;
+    uint64_t tag_off = 0;
+};
+std::mutex& flock_state_mu() {
+    static auto* mu = new std::mutex();
+    return *mu;
+}
+std::unordered_map<int, FlockRec>& flock_state_map() {
+    static auto* m = new std::unordered_map<int, FlockRec>();
+    return *m;
+}
+void flock_clear_fd(int fd) {
+    if (fd < 0) return;
+    std::lock_guard<std::mutex> lk(flock_state_mu());
+    flock_state_map().erase(fd);
+}
+uint64_t flock_alloc_tag() {
+    static std::atomic<uint64_t> seq{1};
+    const uint64_t pid16 = static_cast<uint64_t>(GetCurrentProcessId() & 0xFFFFu);
+    const uint64_t n = seq.fetch_add(1, std::memory_order_relaxed) & 0xFFFFFFFFFFULL;
+    /* Distinct byte offset in [0x70000000_00000000, 0x7FFEFFFF_FFFFFFFF] — far beyond any real
+     * file size and disjoint from the advisory lock sentinel at 0x7FFFFFFF_FFFFFFFF. */
+    return 0x7000000000000000ULL | (pid16 << 40) | n;
+}
+constexpr DWORD kFlockOffLo = 0xFFFFFFFFu;
+constexpr DWORD kFlockOffHi = 0x7FFFFFFFu;
 
 }  /* namespace */
 
@@ -551,6 +580,7 @@ int rad_win_open(const char* path, int flags, ...) {
         errno = EMFILE;
         return -1;
     }
+    flock_clear_fd(fd);
     return fd;
 }
 
@@ -873,40 +903,17 @@ ssize_t rad_win_write(int fd, const void* buf, size_t count) {
     return static_cast<ssize_t>(_write(fd, buf, want));
 }
 
-extern "C++" {
-namespace {
-struct FlockRec {
-    int      mode = 0;
-    HANDLE   h = nullptr;
-    DWORD    vol = 0;
-    uint64_t idx = 0;
-};
-std::mutex& flock_state_mu() {
-    static auto* mu = new std::mutex();
-    return *mu;
-}
-std::unordered_map<int, FlockRec>& flock_state_map() {
-    static auto* m = new std::unordered_map<int, FlockRec>();
-    return *m;
-}
-constexpr DWORD kFlockOffLo = 0xFFFFFFFFu;
-constexpr DWORD kFlockOffHi = 0x7FFFFFFFu;
-}  /* namespace */
-}  /* extern "C++" */
-
 int rad_win_close(int fd) {
-    {
-        std::lock_guard<std::mutex> lk(flock_state_mu());
-        flock_state_map().erase(fd);
-    }
+    flock_clear_fd(fd);
     return _close(fd);
 }
-int rad_win_dup(int fd) { return _dup(fd); }
+int rad_win_dup(int fd) {
+    const int nfd = _dup(fd);
+    if (nfd >= 0) flock_clear_fd(nfd);
+    return nfd;
+}
 int rad_win_dup2(int oldfd, int newfd) {
-    {
-        std::lock_guard<std::mutex> lk(flock_state_mu());
-        flock_state_map().erase(newfd);
-    }
+    flock_clear_fd(newfd);
     return _dup2(oldfd, newfd) == 0 ? newfd : -1;
 }
 int rad_win_isatty(int fd) { return _isatty(fd); }
@@ -1384,24 +1391,25 @@ int flock(int fd, int operation) {
         return -1;
     }
 
-    /* Identify the underlying file handle/inode so stale fd-table entries from fclose(fdopen(fd))
-     * never bypass locking when UCRT immediately reuses the same integer fd. */
-    DWORD cur_vol = 0;
-    uint64_t cur_idx = 0;
-    BY_HANDLE_FILE_INFORMATION bi{};
-    if (GetFileInformationByHandle(h, &bi)) {
-        cur_vol = bi.dwVolumeSerialNumber;
-        cur_idx = (static_cast<uint64_t>(bi.nFileIndexHigh) << 32) | bi.nFileIndexLow;
-    }
-
     OVERLAPPED ov{};
     ov.Offset     = kFlockOffLo;
     ov.OffsetHigh = kFlockOffHi;
 
     if (mode == LOCK_UN) {
+        uint64_t old_tag = 0;
         {
             std::lock_guard<std::mutex> lk(flock_state_mu());
-            flock_state_map().erase(fd);
+            auto it = flock_state_map().find(fd);
+            if (it != flock_state_map().end()) {
+                old_tag = it->second.tag_off;
+                flock_state_map().erase(it);
+            }
+        }
+        if (old_tag != 0) {
+            OVERLAPPED tov{};
+            tov.Offset     = static_cast<DWORD>(old_tag & 0xFFFFFFFFu);
+            tov.OffsetHigh = static_cast<DWORD>(old_tag >> 32);
+            (void)UnlockFileEx(h, 0, 1u, 0u, &tov);
         }
         if (!UnlockFileEx(h, 0, 1u, 0u, &ov)) {
             const DWORD err = GetLastError();
@@ -1412,27 +1420,38 @@ int flock(int fd, int operation) {
         return 0;
     }
 
-    int prev_mode = 0;
+    FlockRec rec{};
     {
         std::lock_guard<std::mutex> lk(flock_state_mu());
         auto it = flock_state_map().find(fd);
-        if (it != flock_state_map().end()) {
-            if (it->second.h == h && it->second.vol == cur_vol && it->second.idx == cur_idx) {
-                prev_mode = it->second.mode;
-            } else {
-                flock_state_map().erase(it);
+        if (it != flock_state_map().end()) rec = it->second;
+    }
+    if (rec.mode != 0 && rec.tag_off != 0) {
+        /* Kernel-verify that THIS exact open FILE_OBJECT still owns the cached lock (immune to
+         * fclose(fdopen(fd)) followed by UCRT fd reuse AND Windows LIFO HANDLE-value reuse on the
+         * same file): UnlockFileEx(tag_off) succeeds iff this FILE_OBJECT holds the tag byte,
+         * without ever releasing the main advisory sentinel at kFlockOff. */
+        OVERLAPPED tov{};
+        tov.Offset     = static_cast<DWORD>(rec.tag_off & 0xFFFFFFFFu);
+        tov.OffsetHigh = static_cast<DWORD>(rec.tag_off >> 32);
+        if (UnlockFileEx(h, 0, 1u, 0u, &tov)) {
+            if (rec.mode == mode) {
+                /* Re-arm the shared tag byte and return 0 while keeping the main lock intact. */
+                if (!LockFileEx(h, LOCKFILE_FAIL_IMMEDIATELY, 0, 1u, 0u, &tov)) {
+                    flock_clear_fd(fd);
+                }
+                return 0;
             }
+            /* Drop prior lock before acquiring upgraded/downgraded lock (matches flock(2) semantics
+             * and prevents Windows self-deadlock on LOCK_SH -> LOCK_EX on the same handle). */
+            (void)UnlockFileEx(h, 0, 1u, 0u, &ov);
+            flock_clear_fd(fd);
+        } else {
+            /* Stale entry from a closed/reused fd+HANDLE; discard and acquire cleanly. */
+            flock_clear_fd(fd);
         }
-    }
-    if (prev_mode == mode) {
-        return 0;
-    }
-    if (prev_mode != 0) {
-        /* Drop prior lock before acquiring upgraded/downgraded lock (matches flock(2) semantics
-         * and prevents Windows self-deadlock on LOCK_SH -> LOCK_EX on the same handle). */
-        (void)UnlockFileEx(h, 0, 1u, 0u, &ov);
-        std::lock_guard<std::mutex> lk(flock_state_mu());
-        flock_state_map().erase(fd);
+    } else if (rec.mode != 0) {
+        flock_clear_fd(fd);
     }
 
     HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -1452,9 +1471,14 @@ int flock(int fd, int operation) {
         errno = (err == ERROR_LOCK_VIOLATION) ? EWOULDBLOCK : win_err_to_errno(err);
         return -1;
     }
+    const uint64_t tag_off = flock_alloc_tag();
+    OVERLAPPED tov{};
+    tov.Offset     = static_cast<DWORD>(tag_off & 0xFFFFFFFFu);
+    tov.OffsetHigh = static_cast<DWORD>(tag_off >> 32);
+    const bool tag_ok = LockFileEx(h, LOCKFILE_FAIL_IMMEDIATELY, 0, 1u, 0u, &tov) != 0;
     {
         std::lock_guard<std::mutex> lk(flock_state_mu());
-        flock_state_map()[fd] = FlockRec{mode, h, cur_vol, cur_idx};
+        flock_state_map()[fd] = FlockRec{mode, tag_ok ? tag_off : 0u};
     }
     return 0;
 }
@@ -1538,6 +1562,8 @@ int rad_win_pipe2(int fds[2], int flags) {
     if (rfd < 0) { CloseHandle(hr); CloseHandle(hw); errno = EMFILE; return -1; }
     const int wfd = _open_osfhandle(reinterpret_cast<intptr_t>(hw), _O_WRONLY | _O_BINARY);
     if (wfd < 0) { _close(rfd); CloseHandle(hw); errno = EMFILE; return -1; }
+    flock_clear_fd(rfd);
+    flock_clear_fd(wfd);
     fds[0] = rfd;
     fds[1] = wfd;
     return 0;
