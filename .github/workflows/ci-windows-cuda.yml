@@ -21,10 +21,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Initialize MSVC x64 developer environment (cl.exe + SDK + UCRT + binmode.obj)
+      - name: Initialize MSVC x64 developer environment (v143 14.44 toolset for CUDA 12.8 + SDK + UCRT)
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+          # Pin v143 (14.44 / _MSC_VER 1944): CUDA 12.8.1 officially supports VS 2022 v143,
+          # whereas VS 18's default 14.52 (_MSC_VER 1952) crashes CUDA 12.8 cudafe++ (0xC0000005).
+          toolset: '14.44'
 
       - name: Install NVIDIA CUDA Toolkit 12.8.1 (nvcc + cudart + cublas)
         uses: Jimver/cuda-toolkit@v0.2.36
