@@ -14,6 +14,7 @@ if(NOT WIN32)
 endif()
 
 include_guard(GLOBAL)
+include(GNUInstallDirs)
 
 set(RAD_WIN_DIR             "${CMAKE_CURRENT_LIST_DIR}/.." CACHE INTERNAL "")
 set(RAD_WIN_COMPAT_INC      "${RAD_WIN_DIR}/compat/include" CACHE INTERNAL "")
@@ -265,13 +266,13 @@ function(rad_windows_finalize)
   foreach(_t IN LISTS _all_targets)
     get_target_property(_type ${_t} TYPE)
     if(_type STREQUAL "EXECUTABLE")
-      target_link_libraries(${_t} PRIVATE radiance::win_compat)
+      set_property(TARGET ${_t} APPEND PROPERTY LINK_LIBRARIES radiance::win_compat)
       target_link_options(${_t} PRIVATE
         "LINKER:/STACK:8388608"
         "LINKER:/MANIFEST:EMBED"
         "LINKER:/MANIFESTINPUT:${RAD_WIN_MANIFEST}")
       if(RAD_WIN_BINMODE_OBJ)
-        target_link_libraries(${_t} PRIVATE "${RAD_WIN_BINMODE_OBJ}")
+        set_property(TARGET ${_t} APPEND PROPERTY LINK_LIBRARIES "${RAD_WIN_BINMODE_OBJ}")
       endif()
       get_target_property(_exp ${_t} ENABLE_EXPORTS)
       if(_exp)
