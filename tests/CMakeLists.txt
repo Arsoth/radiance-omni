@@ -184,7 +184,11 @@ set(RAD_GOLDEN_FIXTURES ${CMAKE_CURRENT_SOURCE_DIR}/data/golden)
 # shared library's imports too: ROCm 10.1's libamdhip64 imports std::string::reserve, which g++-14
 # emits weak in rad_graph.cpp.o, and that object pulls in dispatch.cpp.o, whose strong device calls
 # silently replace the weak fakes sched_test, ref_test and runtime_test rely on.
-set(RAD_TEST_CORE stdc++ rad_core)
+if(WIN32)
+  set(RAD_TEST_CORE rad_core)
+else()
+  set(RAD_TEST_CORE stdc++ rad_core)
+endif()
 
 # harness_test runs harness_fixture's cases through the harness's command line (rad_test.h).
 set(RAD_TESTS_HARNESS harness_test)
@@ -290,7 +294,7 @@ string(APPEND RAD_PERF_SCRIPT "include([==[${CMAKE_CURRENT_SOURCE_DIR}/perf_entr
 
 # shipped_plugins_test loads the shipped architecture plugins, which bind the plugin-facing C ABI
 # back to the host at dlopen, so like the engine it carries all of rad_core and exports it.
-set(RAD_TESTS_WHOLE_CORE shipped_plugins_test generator_lora_engine_test)
+set(RAD_TESTS_WHOLE_CORE shipped_plugins_test generator_lora_engine_test win_compat_test)
 
 # Grouped domain runner binaries: compile each test TU with RAD_TEST_NO_MAIN + RAD_TEST_SUITE
 # and link rad_core once per domain instead of once per test file. Supports per-test sharding
@@ -422,7 +426,9 @@ foreach(t ${RAD_TESTS})
                                  ${CMAKE_SOURCE_DIR}/core/mm/media.cpp
                                  ${CMAKE_SOURCE_DIR}/core/format/safetensors.cpp)
       target_compile_options(${n} PRIVATE -ffunction-sections -fdata-sections)
-      target_link_options(${n} PRIVATE -Wl,--gc-sections)
+      if(NOT WIN32)
+        target_link_options(${n} PRIVATE -Wl,--gc-sections)
+      endif()
       target_link_libraries(${n} PRIVATE rad_json rad_simd ${CMAKE_DL_LIBS})
       add_dependencies(${n} libref)
     endif()
@@ -437,7 +443,9 @@ foreach(t ${RAD_TESTS})
       # Exercise the actual request parser without pulling the unrelated core runtime into the
       # recording-builder test. Unused completion/response helpers are discarded at link time.
       target_compile_options(${n} PRIVATE -ffunction-sections -fdata-sections)
-      target_link_options(${n} PRIVATE -Wl,--gc-sections)
+      if(NOT WIN32)
+        target_link_options(${n} PRIVATE -Wl,--gc-sections)
+      endif()
       file(GLOB NEMOTRON_TEST_TOKENIZER CONFIGURE_DEPENDS
            ${CMAKE_SOURCE_DIR}/core/text/tokenizer*.cpp ${CMAKE_SOURCE_DIR}/core/text/unicode_norm*.cpp)
       target_sources(${n} PRIVATE ${NEMOTRON_TEST_TOKENIZER})
@@ -459,7 +467,12 @@ foreach(t ${RAD_TESTS})
                              ${R3DH_HSIMD_TEST_OBJS})
     target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libr3d)
   elseif(n STREQUAL "r3d_iqr_selection_test")
-    add_library(r3d_iqr_fixture MODULE r3d_iqr_fixture.cpp)
+    if(WIN32)
+      add_library(r3d_iqr_fixture SHARED r3d_iqr_fixture.cpp)
+      set_target_properties(r3d_iqr_fixture PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+    else()
+      add_library(r3d_iqr_fixture MODULE r3d_iqr_fixture.cpp)
+    endif()
     target_link_libraries(r3d_iqr_fixture PRIVATE radiance::abi)
     if(TARGET libr3d)
       target_compile_definitions(r3d_iqr_fixture PRIVATE R3D_IQR_SHIPPED_CATALOGUE)
@@ -523,7 +536,11 @@ foreach(t ${RAD_TESTS})
       RAD_VAE_GOLDEN="${CMAKE_CURRENT_SOURCE_DIR}/data/vae_geom")
   elseif(n IN_LIST RAD_TESTS_WHOLE_CORE)
     add_executable(${n} ${t})
-    target_link_libraries(${n} PRIVATE stdc++ "$<LINK_LIBRARY:WHOLE_ARCHIVE,rad_core>")
+    if(WIN32)
+      target_link_libraries(${n} PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,rad_core>")
+    else()
+      target_link_libraries(${n} PRIVATE stdc++ "$<LINK_LIBRARY:WHOLE_ARCHIVE,rad_core>")
+    endif()
     set_target_properties(${n} PROPERTIES ENABLE_EXPORTS ON)
   elseif(n IN_LIST RAD_TESTS_WITH_GBNF_ORACLE)
     add_executable(${n} ${t})
@@ -838,7 +855,7 @@ endif()
 # spechub_wiring_test (in rad_suite_core) dlopens spechub.so; spechub_device_test runs on a card.
 if(TARGET spechub)
   target_compile_definitions(rad_suite_core PRIVATE
-    RAD_SPECHUB_LIB="${RAD_PLUGIN_OUT}/kernels/spechub.so")
+    RAD_SPECHUB_LIB="$<TARGET_FILE:spechub>")
   get_target_property(_spechub_defs spechub COMPILE_DEFINITIONS)
   if(_spechub_defs AND "RAD_SPECHUB_WITH_DEVICE=1" IN_LIST _spechub_defs)
     target_compile_definitions(rad_suite_core PRIVATE RAD_SPECHUB_WITH_DEVICE=1)
@@ -941,6 +958,14 @@ if(TARGET kbench_mutant_test AND TARGET rad-kbench AND TARGET libref)
   if(TARGET libavx)
     add_dependencies(kbench_mutant_test libavx)
   endif()
+endif()
+
+if(TARGET win_compat_test)
+  foreach(_wc_dep libref libavx qwen35_bf16)
+    if(TARGET ${_wc_dep})
+      add_dependencies(win_compat_test ${_wc_dep})
+    endif()
+  endforeach()
 endif()
 
 if(TARGET dfly2_test)
@@ -1108,21 +1133,30 @@ endif()
 # reports none, so reads align by block size, as on btrfs).
 if(TARGET libavx AND TARGET rad-avx-check)
   add_test(NAME avx_check
-           COMMAND rad-avx-check --ref ${RAD_PLUGIN_OUT}/kernels/libref.so
-                                 --avx ${RAD_PLUGIN_OUT}/kernels/libavx.so)
+           COMMAND rad-avx-check --ref $<TARGET_FILE:libref>
+                                 --avx $<TARGET_FILE:libavx>)
   set(env ${RAD_TEST_OMP_ENV} "ROCR_VISIBLE_DEVICES=99" ${RAD_TEST_SAN_ENV})
   set_tests_properties(avx_check PROPERTIES TIMEOUT ${RAD_TEST_TIMEOUT} ENVIRONMENT "${env}")
+  if(WIN32)
+    set_tests_properties(avx_check PROPERTIES
+      ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${CMAKE_BINARY_DIR}/bin")
+  endif()
 endif()
 
 # The same checker on another host library (avx_subset_plugin.cpp: part of libref under another
 # name): the ops it lacks are listed rather than failed, cases go to the row whose constraints admit
 # them, and a declining row still fails.
 if(TARGET rad-avx-check AND TARGET libref)
-  add_library(avx_subset_plugin MODULE avx_subset_plugin.cpp)
+  if(WIN32)
+    add_library(avx_subset_plugin SHARED avx_subset_plugin.cpp)
+    set_target_properties(avx_subset_plugin PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+  else()
+    add_library(avx_subset_plugin MODULE avx_subset_plugin.cpp)
+  endif()
   target_link_libraries(avx_subset_plugin PRIVATE radiance::abi ${CMAKE_DL_LIBS})
   add_test(NAME avx_check_general
            COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/avx_check_general.sh
-                   $<TARGET_FILE:rad-avx-check> ${RAD_PLUGIN_OUT}/kernels/libref.so
+                   $<TARGET_FILE:rad-avx-check> $<TARGET_FILE:libref>
                    $<TARGET_FILE:avx_subset_plugin>)
   set(env ${RAD_TEST_OMP_ENV} "ROCR_VISIBLE_DEVICES=99" ${RAD_TEST_SAN_ENV})
   set_tests_properties(avx_check_general PROPERTIES TIMEOUT ${RAD_TEST_TIMEOUT} ENVIRONMENT "${env}")
@@ -1201,7 +1235,7 @@ set(RAD_KERNEL_TABLE_PLUGINS)
 foreach(p libref libavx libgeneric libr4d libr3d libhalo libr2d libcdna libv20 glm spechub)
   if(TARGET ${p})
     add_dependencies(kernel_table_selftest ${p})
-    list(APPEND RAD_KERNEL_TABLE_PLUGINS ${RAD_PLUGIN_OUT}/kernels/${p}.so)
+    list(APPEND RAD_KERNEL_TABLE_PLUGINS $<TARGET_FILE:${p}>)
   endif()
 endforeach()
 add_test(NAME kernel_table_selftest

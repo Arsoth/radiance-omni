@@ -33,6 +33,9 @@
  */
 #include "gbnf_oracle.h"
 #include "iface.h"
+#ifdef _WIN32
+#include "sysinfo_win32.h"
+#endif
 
 #include "rad_internal.h"
 #include "sample/gbnf.h"
@@ -69,12 +72,17 @@ double ms_since(Clock::time_point t0) {
 }
 
 double rss_mib() {
+#ifdef _WIN32
+    const int64_t rss = rad::win::query_process_rss_bytes();
+    return rss > 0 ? (double)rss / (1024.0 * 1024.0) : 0.0;
+#else
     long pages = 0, resident = 0;
     FILE* f = std::fopen("/proc/self/statm", "r");
     if (!f) return 0.0;
     if (std::fscanf(f, "%ld %ld", &pages, &resident) != 2) resident = 0;
     std::fclose(f);
     return (double)resident * (double)sysconf(_SC_PAGESIZE) / (1024.0 * 1024.0);
+#endif
 }
 
 /* ================================================================== what is measured */

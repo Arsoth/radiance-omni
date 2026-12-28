@@ -17,7 +17,9 @@ list(SORT RAD_ARCH_DIRS)
 # resolves through a build-tree directory whose arch/ links to common/.
 set(RAD_ARCH_INCLUDE_ROOT ${CMAKE_BINARY_DIR}/rad_include)
 file(MAKE_DIRECTORY ${RAD_ARCH_INCLUDE_ROOT})
-if(NOT EXISTS ${RAD_ARCH_INCLUDE_ROOT}/arch)
+if(WIN32)
+  file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/common/ DESTINATION ${RAD_ARCH_INCLUDE_ROOT}/arch)
+elseif(NOT EXISTS ${RAD_ARCH_INCLUDE_ROOT}/arch)
   file(CREATE_LINK ${CMAKE_CURRENT_SOURCE_DIR}/common ${RAD_ARCH_INCLUDE_ROOT}/arch SYMBOLIC)
 endif()
 target_include_directories(rad_abi INTERFACE $<BUILD_INTERFACE:${RAD_ARCH_INCLUDE_ROOT}>)
@@ -68,4 +70,5 @@ endforeach()
 # the include root that radiance::abi provides.
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/common/
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/radiance/arch
+        COMPONENT sdk
         FILES_MATCHING PATTERN "*.h")

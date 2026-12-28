@@ -283,6 +283,9 @@ TEST(follower_transfer_fence_prevents_shared_block_recycling) {
     CHECK(jobs[0].blocks.empty() && jobs[1].blocks.empty());
 }
 TEST(persistent_teardown_fence_exits_before_freeing_device_memory) {
+#ifdef _WIN32
+    SKIP("fork() is POSIX-only");
+#else
     const pid_t child = fork();
     REQUIRE(child >= 0);
     if (child == 0) {
@@ -298,6 +301,7 @@ TEST(persistent_teardown_fence_exits_before_freeing_device_memory) {
     REQUIRE_EQ(waitpid(child, &status, 0), child);
     CHECK(WIFEXITED(status));
     CHECK_EQ(WEXITSTATUS(status), 70);
+#endif
 }
 
 struct Broker final : rad::VramBroker {

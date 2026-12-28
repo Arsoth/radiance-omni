@@ -801,7 +801,15 @@ Timing time_host(const TimedCase& c, const TimerOpts& o, int64_t footprint, doub
      * pointer tables. */
     struct Owned {
         std::vector<void*> p;
-        ~Owned() { for (void* x : p) std::free(x); }
+        ~Owned() {
+            for (void* x : p) {
+#ifdef _WIN32
+                _aligned_free(x);
+#else
+                std::free(x);
+#endif
+            }
+        }
     } owned;
     struct Rot { size_t k; uint8_t* arena; int64_t stride; };
     struct Tab { size_t k; std::vector<uint64_t> ptr; int64_t n; int64_t count; };
@@ -820,8 +828,13 @@ Timing time_host(const TimedCase& c, const TimerOpts& o, int64_t footprint, doub
         uint8_t* base = (uint8_t*)d.t.data;
         uint8_t* arena = nullptr;
         if (plan.R > 1) {
+#ifdef _WIN32
+            arena = (uint8_t*)_aligned_malloc(
+                (size_t)((plan.R * stride + 4095) & ~(int64_t)4095), 4096);
+#else
             arena = (uint8_t*)std::aligned_alloc(
                 4096, (size_t)((plan.R * stride + 4095) & ~(int64_t)4095));
+#endif
             if (!arena) {
                 out.note = "no memory for " + std::to_string(plan.R) + " rotated copies of " +
                            humanb(d.bytes);

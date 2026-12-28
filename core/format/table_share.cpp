@@ -6,7 +6,9 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#ifdef __linux__
 #include <sys/vfs.h>
+#endif
 #include <unistd.h>
 
 #include <cerrno>
@@ -139,11 +141,13 @@ int table_share_open(const std::string& dir, const std::string& id, int64_t n, T
             return RAD_E_INVAL;
         }
         if (st.st_nlink > 0) {
+#ifdef __linux__
             struct statfs fs{};
             if (::fstatfs(out->fd, &fs) == 0 && (long)fs.f_type != 0x01021994L &&
                 (long)fs.f_type != 0x858458f6L)
                 RAD_WARN("n-gram table share: %s is not on a tmpfs or ramfs, so the table is "
                          "written to its disk and held in the page cache", dir.c_str());
+#endif
             break;
         }
         ::close(out->fd);

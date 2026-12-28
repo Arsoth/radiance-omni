@@ -18,10 +18,12 @@
  * repeated run reuses pages it already faulted in and its time is the work again.
  */
 #pragma once
+#ifdef __linux__
 #include <linux/perf_event.h>
 #include <malloc.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -34,6 +36,7 @@ namespace radtest {
 class Work {
 public:
     Work() {
+#ifdef __linux__
         perf_event_attr a;
         std::memset(&a, 0, sizeof a);
         a.size = sizeof a;
@@ -50,6 +53,7 @@ public:
             mallopt(M_TRIM_THRESHOLD, 1 << 30);
             mallopt(M_MMAP_THRESHOLD, 32 << 20);
         }
+#endif
     }
     ~Work() {
         if (fd_ >= 0) close(fd_);
@@ -69,6 +73,7 @@ public:
             clock_gettime(CLOCK_THREAD_CPUTIME_ID, &b);
             return (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec));
         }
+#ifdef __linux__
         ioctl(fd_, PERF_EVENT_IOC_RESET, 0);
         ioctl(fd_, PERF_EVENT_IOC_ENABLE, 0);
         fn();
@@ -77,6 +82,9 @@ public:
         if (read(fd_, v, sizeof v) != (ssize_t)sizeof v) return 0;
         if (v[2] == 0) return 0;
         return v[2] < v[1] ? (uint64_t)((double)v[0] * (double)v[1] / (double)v[2]) : v[0];
+#else
+        return 0;
+#endif
     }
 
 private:

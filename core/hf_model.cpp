@@ -50,8 +50,16 @@
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#ifdef _WIN32
+#include <windows.h>
+#undef near
+#undef far
+#include "sysinfo_win32.h"
+#endif
 
+#ifndef _WIN32
 extern char** environ;
+#endif
 
 #ifndef RAD_OMNI_ENGINE_SEMVER
 #define RAD_OMNI_ENGINE_SEMVER "3.3.0"
@@ -90,6 +98,31 @@ std::string hfget_path() {
  * default: the repo's moving default branch. */
 int run_hfget(const std::string& script, const std::string& repo, const std::string& dest,
               const std::string& rev) {
+#ifdef _WIN32
+    std::vector<std::string> args;
+    if (script.size() > 4 && _stricmp(script.c_str() + script.size() - 4, ".ps1") == 0) {
+        args = { "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                 script, repo, dest };
+        if (!rev.empty()) args.push_back(rev);
+    } else {
+        args = { "sh", script, repo, dest };
+        if (!rev.empty()) args.push_back(rev);
+    }
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (auto& a : args) argv.push_back(a.data());
+    argv.push_back(nullptr);
+    pid_t pid = -1;
+    const int sp = ::posix_spawnp(&pid, argv[0], nullptr, nullptr, argv.data(), _environ);
+    if (sp != 0) {
+        RAD_ERR("hfget: posix_spawnp(%s): %s", argv[0], std::strerror(sp));
+        return -1;
+    }
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0)
+        if (errno != EINTR) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#else
     const pid_t pid = fork();
     if (pid < 0) {
         RAD_ERR("hfget: fork: %s", std::strerror(errno));
@@ -106,6 +139,7 @@ int run_hfget(const std::string& script, const std::string& repo, const std::str
     while (waitpid(pid, &status, 0) < 0)
         if (errno != EINTR) return -1;
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#endif
 }
 
 #ifdef RAD_OMNI_ONLY
@@ -508,8 +542,26 @@ std::string parse_next_link_header(const std::string& headers) {
 }
 
 /* Resolve curl from explicit operator override (RADIANCE_CURL_BIN, must be absolute) or trusted
- * system locations first to avoid PATH hijacking. */
+ * system locations first to avoid PATH / CWD hijacking (critical on Windows where bare "curl"
+ * searches CWD before System32). */
 std::string find_trusted_curl() {
+#ifdef _WIN32
+    if (const char* env = std::getenv("RADIANCE_CURL_BIN"); env && env[0]) {
+        const bool is_abs =
+            (std::isalpha(static_cast<unsigned char>(env[0])) && env[1] == ':' &&
+             (env[2] == '\\' || env[2] == '/')) ||
+            (env[0] == '\\' && env[1] == '\\');
+        if (is_abs && ::access(env, X_OK) == 0) return std::string(env);
+    }
+    wchar_t sysdir[MAX_PATH + 1] = {};
+    const UINT n = GetSystemDirectoryW(sysdir, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        const fs::path sys_curl = fs::path(std::wstring(sysdir, n)) / L"curl.exe";
+        const std::string s = sys_curl.string();
+        if (::access(s.c_str(), X_OK) == 0) return s;
+    }
+    return {};
+#else
     if (const char* env = std::getenv("RADIANCE_CURL_BIN"); env && env[0] == '/') {
         if (::access(env, X_OK) == 0) return std::string(env);
     }
@@ -517,6 +569,7 @@ std::string find_trusted_curl() {
         if (::access(p, X_OK) == 0) return p;
     }
     return {};
+#endif
 }
 
 /* Spawn curl via posix_spawn with mandatory hardening flags (ZERO shell, ZERO argv secrets,
@@ -560,13 +613,21 @@ int run_curl_spawn(const std::vector<std::string>& extra_args,
     for (auto& a : args) argv.push_back(a.data());
     argv.push_back(nullptr);
 
-    /* Use AF_UNIX socketpair + MSG_NOSIGNAL so early curl exit can never raise SIGPIPE. */
+    /* Use AF_UNIX socketpair + MSG_NOSIGNAL on POSIX so early curl exit never raises SIGPIPE;
+     * on Windows use pipe2 (Windows has no SIGPIPE). */
     int in_sock[2]  = {-1, -1};
     int out_pipe[2] = {-1, -1};
+#ifdef _WIN32
+    if (!stdin_config.empty() && ::pipe2(in_sock, O_CLOEXEC) != 0) {
+        if (err) *err = "curl: pipe2(stdin) failed";
+        return RAD_E_IO;
+    }
+#else
     if (!stdin_config.empty() && ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, in_sock) != 0) {
         if (err) *err = "curl: socketpair(stdin) failed";
         return RAD_E_IO;
     }
+#endif
     if (capture_stdout && ::pipe2(out_pipe, O_CLOEXEC) != 0) {
         if (in_sock[0] >= 0) { ::close(in_sock[0]); ::close(in_sock[1]); }
         if (err) *err = "curl: pipe2(stdout) failed";
@@ -587,9 +648,14 @@ int run_curl_spawn(const std::vector<std::string>& extra_args,
     }
 
     pid_t pid = -1;
+#ifdef _WIN32
+    char* const* cur_env = _environ;
+#else
+    char* const* cur_env = environ;
+#endif
     const int sp_rc = curl_bin.empty()
-                          ? ::posix_spawnp(&pid, "curl", &fa, nullptr, argv.data(), environ)
-                          : ::posix_spawn(&pid, curl_bin.c_str(), &fa, nullptr, argv.data(), environ);
+                          ? ::posix_spawnp(&pid, "curl", &fa, nullptr, argv.data(), cur_env)
+                          : ::posix_spawn(&pid, curl_bin.c_str(), &fa, nullptr, argv.data(), cur_env);
     posix_spawn_file_actions_destroy(&fa);
 
     if (in_sock[0] >= 0) ::close(in_sock[0]);
@@ -605,15 +671,22 @@ int run_curl_spawn(const std::vector<std::string>& extra_args,
     if (in_sock[1] >= 0) {
         size_t off = 0;
         while (off < stdin_config.size()) {
+#ifdef _WIN32
+            const ssize_t w = ::write(in_sock[1], stdin_config.data() + off,
+                                      stdin_config.size() - off);
+#else
             const ssize_t w = ::send(in_sock[1], stdin_config.data() + off,
                                      stdin_config.size() - off, MSG_NOSIGNAL);
+#endif
             if (w < 0) {
                 if (errno == EINTR) continue;
                 break;
             }
             off += (size_t)w;
         }
+#ifndef _WIN32
         (void)::shutdown(in_sock[1], SHUT_WR);
+#endif
         ::close(in_sock[1]);
     }
 
@@ -758,7 +831,11 @@ int write_text_file_atomic(const std::string& path, const std::string& text, mod
         ::unlink(tmp.c_str());
         return rc;
     }
+#ifdef _WIN32
+    if (rad_win_rename(tmp.c_str(), path.c_str()) != 0) {
+#else
     if (::rename(tmp.c_str(), path.c_str()) != 0) {
+#endif
         ::unlink(tmp.c_str());
         if (err) *err = path + ": rename failed (" + std::strerror(errno) + ")";
         return RAD_E_IO;
@@ -989,7 +1066,14 @@ void probe_local_hardware(const Config& c, double* per_gpu_vram_gib, int* gpu_co
     *gpu_count = 0;
     *ram_gib = 0.0;
 
-    /* Read /proc/meminfo for system RAM. */
+    /* Read system RAM. */
+#ifdef _WIN32
+    {
+        rad::win::WinMemInfo mi{};
+        if (rad::win::query_mem_info(&mi) && mi.total_phys > 0)
+            *ram_gib = (double)mi.total_phys / (1024.0 * 1024.0 * 1024.0);
+    }
+#else
     if (std::ifstream mf("/proc/meminfo"); mf.is_open()) {
         std::string line;
         while (std::getline(mf, line)) {
@@ -1002,6 +1086,7 @@ void probe_local_hardware(const Config& c, double* per_gpu_vram_gib, int* gpu_co
             }
         }
     }
+#endif
 
     const int n = rad_dev_count();
     std::vector<double> discrete_vram;
@@ -1042,7 +1127,7 @@ bool path_creatable_or_writable(const fs::path& p) {
     fs::path cur = p;
     while (!cur.empty()) {
         if (fs::exists(cur, ec))
-            return ::access(cur.c_str(), W_OK | X_OK) == 0;
+            return ::access(cur.string().c_str(), W_OK | X_OK) == 0;
         const fs::path parent = cur.parent_path();
         if (parent == cur) break;
         cur = parent;
@@ -1052,7 +1137,14 @@ bool path_creatable_or_writable(const fs::path& p) {
 
 std::string strip_trailing_slashes(const char* p) {
     std::string b(p);
+#ifdef _WIN32
+    while (b.size() > 1 && (b.back() == '/' || b.back() == '\\')) {
+        if (b.size() == 3 && b[1] == ':') break;
+        b.pop_back();
+    }
+#else
     while (b.size() > 1 && b.back() == '/') b.pop_back();
+#endif
     return b;
 }
 
@@ -1063,7 +1155,7 @@ std::string strip_trailing_slashes(const char* p) {
 bool safe_tmp_fallback_dir(const fs::path& base, const fs::path& target) {
     const uid_t me = ::geteuid();
     struct stat bst{};
-    if (::stat(base.c_str(), &bst) != 0 || !S_ISDIR(bst.st_mode)) return false;
+    if (::stat(base.string().c_str(), &bst) != 0 || !S_ISDIR(bst.st_mode)) return false;
     const bool base_trusted = (bst.st_uid == me) ||
                               (bst.st_uid == 0 && (bst.st_mode & S_ISVTX) != 0);
     if (!base_trusted) return false;
@@ -1071,12 +1163,12 @@ bool safe_tmp_fallback_dir(const fs::path& base, const fs::path& target) {
     bool checked_writable = false;
     while (!cur.empty() && cur != base) {
         struct stat st{};
-        if (::lstat(cur.c_str(), &st) == 0) {
+        if (::lstat(cur.string().c_str(), &st) == 0) {
             if (!S_ISDIR(st.st_mode) || st.st_uid != me ||
                 (st.st_mode & (S_IWGRP | S_IWOTH)) != 0)
                 return false;
             if (!checked_writable) {
-                if (::access(cur.c_str(), W_OK | X_OK) != 0) return false;
+                if (::access(cur.string().c_str(), W_OK | X_OK) != 0) return false;
                 checked_writable = true;
             }
         } else if (errno != ENOENT) {
@@ -1086,7 +1178,7 @@ bool safe_tmp_fallback_dir(const fs::path& base, const fs::path& target) {
         if (parent == cur) break;
         cur = parent;
     }
-    return checked_writable || ::access(base.c_str(), W_OK | X_OK) == 0;
+    return checked_writable || ::access(base.string().c_str(), W_OK | X_OK) == 0;
 }
 
 /* Create a private 0700 directory (if absent) and verify with lstat() that it is a non-symlink
@@ -1112,6 +1204,10 @@ std::string join_subpath(const char* base, const char* sub) {
  * with mode 0700 and lstat-verify them before handing `dest` to hfget.sh. */
 bool prepare_download_root(const std::string& root) {
     const char* tmp = std::getenv("TMPDIR");
+#ifdef _WIN32
+    if (!tmp || !*tmp) tmp = std::getenv("TEMP");
+    if (!tmp || !*tmp) tmp = std::getenv("TMP");
+#endif
     const std::string norm_base = strip_trailing_slashes((tmp && *tmp) ? tmp : "/tmp");
     const std::string uid_root = join_subpath(
         norm_base.c_str(), ("/radiance-" + std::to_string((unsigned long)::geteuid())).c_str());
@@ -1841,7 +1937,11 @@ int omni_hf_resolve_and_pull(const std::string& spec_str,
     }
 
     /* 2. Atomic rename(part, final_path) -> fsync(parent_dir). */
+#ifdef _WIN32
+    if (rad_win_rename(part_path.c_str(), final_path.c_str()) != 0)
+#else
     if (::rename(part_path.c_str(), final_path.c_str()) != 0)
+#endif
         return fail(RAD_E_IO, final_path + ": atomic rename failed (" + std::strerror(errno) + ")");
     RAD_TRY(omni_fsync_parent_dir(final_path, err));
 

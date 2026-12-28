@@ -30,6 +30,11 @@
 
 #include <sys/mman.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <malloc.h>
+#include "sysinfo_win32.h"
+#endif
 
 namespace rad {
 namespace {
@@ -346,6 +351,9 @@ int64_t host_vram_bytes() {
 
 const char* cpu_model() {
     static std::string s = [] {
+#ifdef _WIN32
+        return rad::win::query_cpu_brand();
+#else
         std::string out = "host cpu";
         FILE* f = std::fopen("/proc/cpuinfo", "r");
         if (!f) return out;
@@ -362,6 +370,7 @@ const char* cpu_model() {
         }
         std::fclose(f);
         return out;
+#endif
     }();
     return s.c_str();
 }
@@ -450,7 +459,12 @@ void* h_alloc(int64_t bytes, int kind) {
     /* All kinds are the same memory here, but the kind is recorded so mismatched frees are
      * caught. The size is rounded up to whole pages so DirectFile can read an aligned superset
      * into it without overrunning. */
+#ifdef _WIN32
+    p = _aligned_malloc((size_t)align_up(bytes, kAlign), (size_t)kAlign);
+    if (!p) {
+#else
     if (posix_memalign(&p, (size_t)kAlign, (size_t)align_up(bytes, kAlign)) != 0 || !p) {
+#endif
         device_set_error("rad_dev_alloc(%lld, kind=%d): out of host memory",
                          (long long)bytes, kind);
         return nullptr;
@@ -474,7 +488,11 @@ void h_free(void* p, int kind) {
     if (r.kind != kind)
         RAD_WARN("rad_dev_free(%p): freed as kind %d, allocated as kind %d", p, kind, r.kind);
     if (r.kind == RAD_MEM_DEVICE) g_used[r.device].fetch_sub(r.bytes, std::memory_order_relaxed);
+#ifdef _WIN32
+    _aligned_free(p);
+#else
     std::free(p);
+#endif
 }
 
 /* Host and device views are the same pointer (spec §5.1 zero-copy is trivial here). Null for a
@@ -856,6 +874,25 @@ int vmem_device_of(const void* addr) {
 void* h_vmem_reserve(int64_t bytes, int64_t align) {
     if (bytes <= 0) return nullptr;
     if (align < kVmemGranule) align = kVmemGranule;
+#ifdef _WIN32
+    MEM_ADDRESS_REQUIREMENTS req{};
+    req.Alignment = static_cast<SIZE_T>(align);
+    MEM_EXTENDED_PARAMETER param{};
+    param.Type    = MemExtendedParameterAddressRequirements;
+    param.Pointer = &req;
+    void* base = VirtualAlloc2(GetCurrentProcess(), nullptr, static_cast<SIZE_T>(bytes),
+                               MEM_RESERVE, PAGE_NOACCESS, &param, 1);
+    if (!base) {
+        device_set_error("vmem_reserve(%lld): VirtualAlloc2 failed (err %lu)",
+                         (long long)bytes, (unsigned long)GetLastError());
+        return nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_vres_mu);
+        g_vres[(const char*)base] = VRange{ (char*)base + bytes, t_device };
+    }
+    return base;
+#else
     /* Over-reserve by one alignment and unmap the head and tail, so the range is exactly
      * [base, base+bytes) and release is one munmap with no side table. */
     const size_t raw_len = (size_t)(bytes + align);
@@ -875,6 +912,7 @@ void* h_vmem_reserve(int64_t bytes, int64_t align) {
         g_vres[base] = VRange{ base + bytes, t_device };
     }
     return base;
+#endif
 }
 
 void h_vmem_release(void* base, int64_t bytes) {
@@ -883,17 +921,30 @@ void h_vmem_release(void* base, int64_t bytes) {
         std::lock_guard<std::mutex> lk(g_vres_mu);
         g_vres.erase((const char*)base);
     }
+#ifdef _WIN32
+    VirtualFree(base, 0, MEM_RELEASE);
+#else
     ::munmap(base, (size_t)bytes);
+#endif
 }
 
 int h_vmem_commit(void* addr, int64_t bytes) {
     if (!addr || bytes <= 0) return RAD_E_INVAL;
+#ifdef _WIN32
+    void* p = VirtualAlloc(addr, static_cast<SIZE_T>(bytes), MEM_COMMIT, PAGE_READWRITE);
+    if (p != addr) {
+        device_set_error("vmem_commit(%p, %lld): VirtualAlloc failed (err %lu)",
+                         addr, (long long)bytes, (unsigned long)GetLastError());
+        return RAD_E_NOMEM;
+    }
+#else
     void* p = ::mmap(addr, (size_t)bytes, PROT_READ | PROT_WRITE,
                      MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p != addr) {
         device_set_error("vmem_commit(%p, %lld): mmap failed", addr, (long long)bytes);
         return RAD_E_NOMEM;
     }
+#endif
     advise_huge(addr, bytes);
     g_used[vmem_device_of(addr)].fetch_add(bytes, std::memory_order_relaxed);
     return RAD_OK;
@@ -917,6 +968,13 @@ bool take_hostkind(const void* addr) {
 int h_vmem_decommit(void* addr, int64_t bytes) {
     if (!addr || bytes <= 0) return RAD_E_INVAL;
     const bool host = take_hostkind(addr);
+#ifdef _WIN32
+    if (!VirtualFree(addr, static_cast<SIZE_T>(bytes), MEM_DECOMMIT)) {
+        device_set_error("vmem_decommit(%p, %lld): VirtualFree failed (err %lu)",
+                         addr, (long long)bytes, (unsigned long)GetLastError());
+        return RAD_E_INVAL;
+    }
+#else
     /* MAP_FIXED rather than munmap: a hole in the reservation could be handed to an unrelated
      * mmap. */
     void* p = ::mmap(addr, (size_t)bytes, PROT_NONE,
@@ -925,6 +983,7 @@ int h_vmem_decommit(void* addr, int64_t bytes) {
         device_set_error("vmem_decommit(%p, %lld): mmap failed", addr, (long long)bytes);
         return RAD_E_INVAL;
     }
+#endif
     if (!host) g_used[vmem_device_of(addr)].fetch_sub(bytes, std::memory_order_relaxed);
     return RAD_OK;
 }
@@ -932,12 +991,21 @@ int h_vmem_decommit(void* addr, int64_t bytes) {
 /* Host memory is all there is here: the same pages as a commit, not charged to the device. */
 int h_vmem_commit_host(void* addr, int64_t bytes) {
     if (!addr || bytes <= 0) return RAD_E_INVAL;
+#ifdef _WIN32
+    void* p = VirtualAlloc(addr, static_cast<SIZE_T>(bytes), MEM_COMMIT, PAGE_READWRITE);
+    if (p != addr) {
+        device_set_error("vmem_commit_host(%p, %lld): VirtualAlloc failed (err %lu)",
+                         addr, (long long)bytes, (unsigned long)GetLastError());
+        return RAD_E_NOMEM;
+    }
+#else
     void* p = ::mmap(addr, (size_t)bytes, PROT_READ | PROT_WRITE,
                      MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p != addr) {
         device_set_error("vmem_commit_host(%p, %lld): mmap failed", addr, (long long)bytes);
         return RAD_E_NOMEM;
     }
+#endif
     advise_huge(addr, bytes);
     std::lock_guard<std::mutex> lk(g_hostkind_mu);
     g_hostkind.insert((const char*)addr);
@@ -947,7 +1015,41 @@ int h_vmem_commit_host(void* addr, int64_t bytes) {
 /* The pages move with mremap, through a spare range, so each keeps its bytes and its kind. */
 int h_vmem_swap(void* a, void* b, int64_t bytes) {
     if (!a || !b || bytes <= 0) return RAD_E_INVAL;
+    if (a == b) return RAD_OK;
     const size_t n = (size_t)bytes;
+#ifdef _WIN32
+    auto verify_committed = [](const void* base, size_t len) -> bool {
+        uintptr_t cur = reinterpret_cast<uintptr_t>(base);
+        const uintptr_t end = cur + len;
+        if (end < cur) return false;
+        while (cur < end) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi)) != sizeof(mbi))
+                return false;
+            if (mbi.State != MEM_COMMIT || mbi.RegionSize == 0) return false;
+            const uintptr_t next = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+            if (next <= cur) return false;
+            cur = next;
+        }
+        return true;
+    };
+    if (!verify_committed(a, n) || !verify_committed(b, n)) {
+        device_set_error("vmem_swap(%p, %p, %lld): uncommitted range", a, b, (long long)bytes);
+        return RAD_E_INVAL;
+    }
+    /* Fixed 64 KiB chunk swap: zero heap allocation, zero std::bad_alloc risk. */
+    uint8_t buf[65536];
+    auto* pa = static_cast<uint8_t*>(a);
+    auto* pb = static_cast<uint8_t*>(b);
+    size_t off = 0;
+    while (off < n) {
+        const size_t chunk = std::min<size_t>(sizeof(buf), n - off);
+        std::memcpy(buf, pa + off, chunk);
+        std::memcpy(pa + off, pb + off, chunk);
+        std::memcpy(pb + off, buf, chunk);
+        off += chunk;
+    }
+#else
     void* t = ::mmap(nullptr, n, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (t == MAP_FAILED) return RAD_E_NOMEM;
     if (::mremap(a, n, n, MREMAP_MAYMOVE | MREMAP_FIXED, t) != t ||
@@ -956,6 +1058,7 @@ int h_vmem_swap(void* a, void* b, int64_t bytes) {
         device_set_error("vmem_swap(%p, %p, %lld): mremap failed", a, b, (long long)bytes);
         return RAD_E_INVAL;
     }
+#endif
     std::lock_guard<std::mutex> lk(g_hostkind_mu);
     const bool ha = g_hostkind.erase((const char*)a) > 0, hb = g_hostkind.erase((const char*)b) > 0;
     if (hb) g_hostkind.insert((const char*)a);

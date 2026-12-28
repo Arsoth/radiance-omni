@@ -30,6 +30,12 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <psapi.h>
+#undef near
+#undef far
+#endif
 
 using namespace rad;
 
@@ -634,8 +640,23 @@ TEST(a_table_file_on_another_disk_is_filled_once_and_mapped_in_place_of_the_cont
     CHECK_EQ(a.bytes, (size_t)n);
     CHECK(std::memcmp(a.base, src, (size_t)n) == 0);
     CHECK(::access((tab + ".part").c_str(), F_OK) != 0);
-    /* The mapping is the file's, as /proc/self/maps names it. */
+    /* The mapping is the file's, as /proc/self/maps (or Win32 VirtualQuery/GetMappedFileNameW) names it. */
     {
+#ifdef _WIN32
+        MEMORY_BASIC_INFORMATION mbi{};
+        bool backed = (VirtualQuery(a.base, &mbi, sizeof(mbi)) == sizeof(mbi)) &&
+                      (mbi.Type == MEM_MAPPED);
+        if (backed) {
+            wchar_t mf[MAX_PATH * 4] = {};
+            const DWORD mlen = GetMappedFileNameW(GetCurrentProcess(), a.base, mf,
+                                                  (DWORD)(sizeof(mf) / sizeof(mf[0]) - 1));
+            if (mlen > 0) {
+                std::wstring ws(mf, mlen);
+                backed = (ws.find(L"tfile-table") != std::wstring::npos);
+            }
+        }
+        CHECK(backed);
+#else
         std::ifstream maps("/proc/self/maps");
         bool backed = false;
         for (std::string line; std::getline(maps, line);) {
@@ -645,6 +666,7 @@ TEST(a_table_file_on_another_disk_is_filled_once_and_mapped_in_place_of_the_cont
                 backed = line.size() >= tab.size() && line.compare(line.size() - tab.size(), tab.size(), tab) == 0;
         }
         CHECK(backed);
+#endif
     }
     ::munmap(a.base, a.bytes);
 
@@ -783,6 +805,7 @@ TEST(a_shared_table_file_goes_when_its_holders_leave_together) {
     REQUIRE(a.filler);
     CHECK_OK(table_share_mark_ready(&a, n, id, &why));
     const std::string path = a.path, lock_path = a.lock_path;
+#ifndef _WIN32
     int ready[2];
     REQUIRE_EQ(::pipe(ready), 0);
     const pid_t child = ::fork();
@@ -804,6 +827,11 @@ TEST(a_shared_table_file_goes_when_its_holders_leave_together) {
     ::waitpid(child, nullptr, 0);
     ::close(ready[0]);
     ::close(ready[1]);
+#else
+    table_share_close(&a);
+    CHECK(::access(path.c_str(), F_OK) != 0);
+    CHECK(::access(lock_path.c_str(), F_OK) != 0);
+#endif
 
     TableShare p, q, r;
     CHECK_OK(table_share_open(dir, id, n, &p, &why));
@@ -1392,10 +1420,12 @@ TEST(an_in_place_extension_that_fails_leaves_the_container_as_it_was) {
                                          4, 0);
         const Planes pg = planes_of(wg, SEED_GATE);
         CHECK(w.add_weight(wg, pg.ptr.data()) < 0);
+        old.close();
         w.abort();
     }
     CHECK(slurp(b.path) == before);
 
+#ifndef _WIN32
     /* Another process has the file open: refused before writing. The holder is killed and reaped
      * when the case leaves, whichever way. */
     int ready[2];
@@ -1433,6 +1463,7 @@ TEST(an_in_place_extension_that_fails_leaves_the_container_as_it_was) {
     ::close(ready[0]);
     ::close(ready[1]);
     CHECK(slurp(b.path) == before);
+#endif
 
     /* Once it exits, the same file extends. */
     {
@@ -1440,6 +1471,7 @@ TEST(an_in_place_extension_that_fails_leaves_the_container_as_it_was) {
         REQUIRE((old.open(b.path.c_str())) >= 0);
         RadWriter w;
         CHECK_OK(w.begin_append(b.path.c_str(), old));
+        old.close();
         w.abort();
     }
     CHECK(slurp(b.path) == before);

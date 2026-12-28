@@ -969,7 +969,11 @@ int Kld::finish() {
         o.close();   /* flushes: a full disk fails here, not silently in the destructor */
         if (!o) { RAD_ERR("kld: cannot write %s", tmp.c_str()); return RAD_E_IO; }
     }
+#ifdef _WIN32
+    if (rad_win_rename(tmp.c_str(), path.c_str()) != 0) {
+#else
     if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+#endif
         RAD_ERR("kld: cannot rename %s: %s", tmp.c_str(), std::strerror(errno));
         return RAD_E_IO;
     }

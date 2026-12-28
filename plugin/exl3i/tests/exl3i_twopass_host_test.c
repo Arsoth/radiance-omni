@@ -435,7 +435,20 @@ static void test_plan(void) {
 
 /* ================================================================ G / H: dispatch and refusals through the rows */
 /* 256-B aligned and left untouched: the stubs never read them, so a 570 MB y costs no memory */
-static void* amalloc(size_t n) { void* p = 0; if (posix_memalign(&p, 256, n ? n : 256)) return 0; return p; }
+static void* amalloc(size_t n) {
+#ifdef _WIN32
+    return _aligned_malloc(n ? n : 256, 256);
+#else
+    void* p = 0; if (posix_memalign(&p, 256, n ? n : 256)) return 0; return p;
+#endif
+}
+static void afree(void* p) {
+#ifdef _WIN32
+    _aligned_free(p);
+#else
+    free(p);
+#endif
+}
 
 typedef struct {
     RadTensor t[6];
@@ -459,7 +472,7 @@ static void make_ops(Ops* o, int64_t T, int64_t N, int64_t K, int m, int stacked
     o->t[4] = o->t[2]; o->t[4].data = stacked ? o->suh1 : 0;
     o->t[5].data = o->y; o->t[5].dtype = ydt; o->t[5].shape[0] = T; o->t[5].shape[1] = N; o->t[5].stride[0] = N;
 }
-static void free_ops(Ops* o) { free(o->x); free(o->rec); free(o->suh); free(o->suh1); free(o->svh); free(o->y); free(o->scratch); }
+static void free_ops(Ops* o) { afree(o->x); afree(o->rec); afree(o->suh); afree(o->suh1); afree(o->svh); afree(o->y); afree(o->scratch); }
 
 /* One launch through row `row`: declared rows Md, real rows T. The scratch is the hook's answer at Md (or `sb`). */
 static int run(const RadKernelInfo* row, int64_t Md, int64_t T, int64_t N, int64_t K, const char* rate, int m,

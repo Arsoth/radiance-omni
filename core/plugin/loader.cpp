@@ -9,6 +9,12 @@
 #include <dlfcn.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <psapi.h>
+#undef near
+#undef far
+#endif
 
 #include <algorithm>
 #include <set>
@@ -31,13 +37,128 @@ Fn dl_fn(void* h, const char* name) {
 }
 
 std::string stem_of(const std::string& path) {
-    size_t slash = path.find_last_of('/');
+#ifdef _WIN32
+    size_t slash = path.find_last_of("/\\");
+#else
+    size_t slash = path.rfind('/');
+#endif
     std::string base = slash == std::string::npos ? path : path.substr(slash + 1);
     if (base.size() > 3 && base.compare(base.size() - 3, 3, ".so") == 0)
         base.resize(base.size() - 3);
+#ifdef _WIN32
+    else if (base.size() > 4 && _stricmp(base.c_str() + base.size() - 4, ".dll") == 0)
+        base.resize(base.size() - 4);
+#endif
     if (base.compare(0, 3, "lib") == 0 && base.size() > 3) base.erase(0, 3);
     return base;
 }
+
+#ifdef _WIN32
+/* Eagerly validate every PE delay-import referencing virtual `radiance_host.dll` against the
+ * running host executable's export table (reproducing POSIX RTLD_NOW fail-fast semantics).
+ * All offsets/RVAs/strings are strictly bounds-checked against SizeOfImage (fail-closed on
+ * malformed PE structures so a crafted plugin DLL cannot crash the host). */
+bool validate_pe_host_delay_imports(void* handle, std::string* missing_sym) {
+    auto fail_corrupt = [&](const char* reason) -> bool {
+        if (missing_sym) *missing_sym = reason;
+        return false;
+    };
+    if (!handle) return fail_corrupt("<null module handle>");
+    MODULEINFO mi{};
+    if (!GetModuleInformation(GetCurrentProcess(), reinterpret_cast<HMODULE>(handle),
+                              &mi, sizeof(mi)) ||
+        !mi.lpBaseOfDll || mi.SizeOfImage < sizeof(IMAGE_DOS_HEADER)) {
+        return fail_corrupt("<unreadable PE module>");
+    }
+    const auto* base = reinterpret_cast<const uint8_t*>(mi.lpBaseOfDll);
+    const size_t img_size = static_cast<size_t>(mi.SizeOfImage);
+    auto in_bounds = [&](uint64_t rva, uint64_t need) -> bool {
+        return rva <= img_size && need <= img_size - rva;
+    };
+    auto bounded_cstr = [&](uint64_t rva, const char** out_str) -> bool {
+        if (rva >= img_size) return false;
+        const char* p = reinterpret_cast<const char*>(base + rva);
+        const size_t avail = img_size - static_cast<size_t>(rva);
+        const void* nul = std::memchr(p, '\0', avail);
+        if (!nul) return false;
+        *out_str = p;
+        return true;
+    };
+
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) {
+        return fail_corrupt("<invalid PE DOS header>");
+    }
+    const uint64_t lfanew = static_cast<uint64_t>(dos->e_lfanew);
+    if (!in_bounds(lfanew, sizeof(IMAGE_NT_HEADERS64))) {
+        return fail_corrupt("<truncated PE NT headers>");
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE ||
+        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        return fail_corrupt("<invalid PE32+ signature>");
+    }
+    if (nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT) {
+        return true;
+    }
+    const IMAGE_DATA_DIRECTORY& dir =
+        nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT];
+    if (dir.VirtualAddress == 0 || dir.Size == 0) return true;
+    if (!in_bounds(dir.VirtualAddress, dir.Size)) {
+        return fail_corrupt("<delay-import directory out of image bounds>");
+    }
+
+    HMODULE exe = GetModuleHandleW(nullptr);
+    if (!exe) return fail_corrupt("<missing host executable handle>");
+
+    const size_t max_descs = static_cast<size_t>(dir.Size) / sizeof(IMAGE_DELAYLOAD_DESCRIPTOR);
+    const auto* descs = reinterpret_cast<const IMAGE_DELAYLOAD_DESCRIPTOR*>(base + dir.VirtualAddress);
+    for (size_t di = 0; di < max_descs; ++di) {
+        const IMAGE_DELAYLOAD_DESCRIPTOR& desc = descs[di];
+        if (desc.DllNameRVA == 0) break;
+        /* Only RVA-based descriptors (dlattrRva == 1) are valid in PE32+ images. */
+        if ((desc.Attributes.AllAttributes & 1u) == 0) {
+            return fail_corrupt("<non-RVA delay-import descriptor>");
+        }
+        const char* dll = nullptr;
+        if (!bounded_cstr(desc.DllNameRVA, &dll)) {
+            return fail_corrupt("<unterminated delay-import DLL name>");
+        }
+        if (_stricmp(dll, "radiance_host.dll") != 0) continue;
+        if (desc.ImportNameTableRVA == 0) continue;
+
+        uint64_t thunk_rva = desc.ImportNameTableRVA;
+        for (size_t ti = 0; ti < 65536u; ++ti, thunk_rva += sizeof(IMAGE_THUNK_DATA64)) {
+            if (!in_bounds(thunk_rva, sizeof(IMAGE_THUNK_DATA64))) {
+                return fail_corrupt("<delay-import thunk table out of bounds>");
+            }
+            const auto* thunk = reinterpret_cast<const IMAGE_THUNK_DATA64*>(base + thunk_rva);
+            if (thunk->u1.AddressOfData == 0) break;
+            if (IMAGE_SNAP_BY_ORDINAL64(thunk->u1.Ordinal)) {
+                const WORD ord = IMAGE_ORDINAL64(thunk->u1.Ordinal);
+                if (!GetProcAddress(exe, MAKEINTRESOURCEA(ord))) {
+                    if (missing_sym) *missing_sym = fmt("ordinal #%u", (unsigned)ord);
+                    return false;
+                }
+            } else {
+                const uint64_t ibn_rva = thunk->u1.AddressOfData;
+                if (!in_bounds(ibn_rva, sizeof(WORD) + 1u)) {
+                    return fail_corrupt("<delay-import name entry out of bounds>");
+                }
+                const char* sym = nullptr;
+                if (!bounded_cstr(ibn_rva + sizeof(WORD), &sym)) {
+                    return fail_corrupt("<unterminated delay-import symbol name>");
+                }
+                if (!GetProcAddress(exe, sym)) {
+                    if (missing_sym) *missing_sym = sym;
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+#endif
 
 const char* or_empty(const char* s) { return s ? s : ""; }
 
@@ -287,6 +408,18 @@ int Registry::stage_(const std::string& path, Staged* out) {
         err_("plugin '%s' failed to load: %s", path.c_str(), or_empty(dlerror()));
         return RAD_E_IO;
     }
+
+#ifdef _WIN32
+    {
+        std::string missing;
+        if (!validate_pe_host_delay_imports(out->handle, &missing)) {
+            err_("plugin '%s' imports host symbol '%s' which this host executable does not export "
+                 "(PE /DELAYLOAD validation failed) -- refused", path.c_str(), missing.c_str());
+            unstage_(*out);
+            return RAD_E_ABI;
+        }
+    }
+#endif
 
     auto abi = dl_fn<uint32_t (*)(void)>(out->handle, "rad_plugin_abi_version");
     if (!abi) {
@@ -1056,7 +1189,11 @@ int Registry::load_dirs(const std::vector<std::string>& dirs,
         std::vector<std::string> here;
         while (const dirent* e = readdir(d)) {
             const std::string n = e->d_name;
+#ifdef _WIN32
+            if (n.size() < 5 || _stricmp(n.c_str() + n.size() - 4, ".dll") != 0) continue;
+#else
             if (n.size() < 4 || n.compare(n.size() - 3, 3, ".so") != 0) continue;
+#endif
             const std::string path = dir + "/" + n;
             struct stat st {};
             if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;

@@ -131,7 +131,11 @@ int table_file_open(const RadFile& file, const uint8_t* src, int64_t n, int64_t 
         }
         ::munmap(m, (size_t)n);
         ::close(fd);
+#ifdef _WIN32
+        if (rc == RAD_OK && rad_win_rename(tmp.c_str(), path.c_str()) != 0) {
+#else
         if (rc == RAD_OK && ::rename(tmp.c_str(), path.c_str()) != 0) {
+#endif
             *why = fmt("renaming %s: %s", tmp.c_str(), std::strerror(errno));
             rc = RAD_E_IO;
         }

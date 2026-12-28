@@ -1689,7 +1689,11 @@ int RadWriter::finish_append() {
             return RAD_E_IO;
         }
         ::close(fb);
+#ifdef _WIN32
+        if (rad_win_rename(tmp.c_str(), bak.c_str()) != 0) {
+#else
         if (::rename(tmp.c_str(), bak.c_str()) != 0) {
+#endif
             RAD_ERR("%s: %s", bak.c_str(), std::strerror(errno));
             abort();
             return RAD_E_IO;

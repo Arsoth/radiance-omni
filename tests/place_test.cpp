@@ -6585,11 +6585,13 @@ TEST(expert_residency_rejects_mismatch_corrupt_truncated_oom_and_unsafe_files) {
         CHECK_EQ(expert_residency_load_file(link_path, fp, &out), RAD_E_FORMAT);
         ::unlink(link_path.c_str());
 
+#ifndef _WIN32
         const std::string fifo_path = path + ".fifo";
         ::unlink(fifo_path.c_str());
         CHECK_EQ(::mkfifo(fifo_path.c_str(), 0600), 0);
         CHECK_EQ(expert_residency_load_file(fifo_path, fp, &out), RAD_E_FORMAT);
         ::unlink(fifo_path.c_str());
+#endif
 
         /* save() MUST refuse to overwrite an unrelated user file (non-RADEXR01 magic). */
         const std::string user_file = path + ".user";

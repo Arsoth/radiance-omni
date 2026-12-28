@@ -87,10 +87,10 @@ static Json sidecar(const std::string& adapter) {
     const auto rel = canon.lexically_relative(root);
     if (rel.empty() || *rel.begin() == "..") {
         RAD_WARN("lora: %s resolves outside its adapter directory; listed without its metadata",
-                 p.c_str());
+                 p.string().c_str());
         return {};
     }
-    const int fd = ::open(canon.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    const int fd = ::open(canon.string().c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return {};
     struct stat sb{};
     if (::fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
@@ -99,7 +99,7 @@ static Json sidecar(const std::string& adapter) {
     }
     if (sb.st_size > (off_t)max_bytes) {
         ::close(fd);
-        RAD_WARN("lora: %s is over %zu bytes; listed without its metadata", p.c_str(), max_bytes);
+        RAD_WARN("lora: %s is over %zu bytes; listed without its metadata", p.string().c_str(), max_bytes);
         return {};
     }
     std::string text;
@@ -115,7 +115,7 @@ static Json sidecar(const std::string& adapter) {
         if (n == 0) break;
         if (text.size() + (size_t)n > max_bytes) {
             ::close(fd);
-            RAD_WARN("lora: %s is over %zu bytes; listed without its metadata", p.c_str(),
+            RAD_WARN("lora: %s is over %zu bytes; listed without its metadata", p.string().c_str(),
                      max_bytes);
             return {};
         }
@@ -124,7 +124,7 @@ static Json sidecar(const std::string& adapter) {
     ::close(fd);
     Json j = Json::parse_container(text);
     if (!j.is_object()) {
-        RAD_WARN("lora: %s is not a JSON object; listed without its metadata", p.c_str());
+        RAD_WARN("lora: %s is not a JSON object; listed without its metadata", p.string().c_str());
         return {};
     }
     return j;

@@ -53,7 +53,9 @@
 #include <vector>
 
 
+#ifndef _WIN32
 extern char** environ;
+#endif
 
 namespace rad {
 

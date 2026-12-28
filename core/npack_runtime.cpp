@@ -173,7 +173,11 @@ bool NpackRuntime::alloc_buf(int device_id, size_t bytes, DevBuf* out, std::stri
     } else {
         /* 64-byte aligned host allocation for CPU-only / host-backend unit tests. */
         const size_t aligned_sz = (alloc_sz + 63u) & ~size_t(63u);
+#ifdef _WIN32
+        p = _aligned_malloc(aligned_sz, 64u);
+#else
         p = std::aligned_alloc(64u, aligned_sz);
+#endif
     }
     if (!p) {
         if (err) *err = "failed to allocate " + std::to_string(alloc_sz) + " bytes";
@@ -191,7 +195,11 @@ void NpackRuntime::free_buf(DevBuf* b) {
         (void)rad_dev_set(b->device_id);
         rad_dev_free(b->ptr, RAD_MEM_DEVICE);
     } else {
+#ifdef _WIN32
+        _aligned_free(b->ptr);
+#else
         std::free(b->ptr);
+#endif
     }
     *b = DevBuf{};
 }

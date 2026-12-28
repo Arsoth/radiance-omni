@@ -666,7 +666,7 @@ bool ttc_check_json_complete(std::string_view content) {
         if (nl == std::string_view::npos || close == std::string_view::npos) return false;
         sv = trim_sv(sv.substr(nl + 1, close - (nl + 1)));
     }
-    return !sv.empty() && json::accept(sv.begin(), sv.end());
+    return !sv.empty() && json::accept(sv.data(), sv.data() + sv.size());
 }
 
 std::string ttc_normalize_for_agreement(std::string_view content) {

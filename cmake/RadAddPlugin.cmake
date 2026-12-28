@@ -123,7 +123,13 @@ function(rad_add_plugin name kind)
     set_source_files_properties(${P_CUDA_SOURCES} PROPERTIES LANGUAGE CUDA)
     list(APPEND srcs ${P_CUDA_SOURCES})
   endif()
-  add_library(${name} MODULE ${srcs})
+  if(WIN32)
+    # On Windows PE/COFF, SHARED produces a standard DLL and enables CMake's
+    # WINDOWS_EXPORT_ALL_SYMBOLS without modifying abi/ headers.
+    add_library(${name} SHARED ${srcs})
+  else()
+    add_library(${name} MODULE ${srcs})
+  endif()
   target_link_libraries(${name} PRIVATE radiance::abi ${P_LIBS})
   target_include_directories(${name} PRIVATE ${P_INCLUDES})
   # The build tree is a working $RADIANCE_HOME. Create the kind directory at configure time: the
@@ -132,6 +138,9 @@ function(rad_add_plugin name kind)
   set_target_properties(${name} PROPERTIES
     PREFIX "" OUTPUT_NAME "${name}"
     LIBRARY_OUTPUT_DIRECTORY ${RAD_PLUGIN_OUT}/${kind})
+  if(WIN32)
+    rad_win_plugin(${name} ${kind})
+  endif()
   if(DEFINED RAD_PLUGIN_INSTALL_RPATH AND NOT "${RAD_PLUGIN_INSTALL_RPATH}" STREQUAL "")
     set_target_properties(${name} PROPERTIES
       BUILD_WITH_INSTALL_RPATH ON
@@ -156,7 +165,11 @@ function(rad_add_plugin name kind)
     else()
       set(_rad_dest "${CMAKE_INSTALL_DATADIR}/radiance/${kind}")
     endif()
-    install(TARGETS ${name} LIBRARY DESTINATION "${_rad_dest}")
+    if(WIN32)
+      install(FILES $<TARGET_FILE:${name}> DESTINATION "${_rad_dest}")
+    else()
+      install(TARGETS ${name} LIBRARY DESTINATION "${_rad_dest}")
+    endif()
   endif()
 endfunction()
 

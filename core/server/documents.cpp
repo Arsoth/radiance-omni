@@ -12,11 +12,14 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <functional>
+#include <mutex>
 #include <string_view>
 #include <thread>
 
@@ -32,9 +35,15 @@ std::string reader_beside_exe() {
     if (n <= 0) return "";
     buf[n] = 0;
     std::string dir(buf);
+#ifdef _WIN32
+    const size_t slash = dir.find_last_of("/\\");
+    if (slash == std::string::npos) return "";
+    const std::string p = dir.substr(0, slash) + "/rad-pdf.exe";
+#else
     const size_t slash = dir.rfind('/');
     if (slash == std::string::npos) return "";
     const std::string p = dir.substr(0, slash) + "/rad-pdf";
+#endif
     return access(p.c_str(), X_OK) == 0 ? p : "";
 }
 
@@ -321,9 +330,23 @@ int DocReader::run(const std::vector<uint8_t>& pdf, int64_t page_pixels, int64_t
     std::vector<char*> argv;
     for (std::string& a : args) argv.push_back(a.data());
     argv.push_back(nullptr);
-    /* No environment: the reader needs none, and the server's (an API key variable among it)
-     * has no business in a process that parses strangers' files. */
+    /* No environment on Linux; on Windows preserve only SystemRoot/WINDIR so Win32 system DLLs
+     * initialize cleanly without leaking API keys or user secrets. */
+#ifdef _WIN32
+    std::vector<std::string> min_env_storage;
+    for (const char* k : { "SystemRoot", "WINDIR" }) {
+        if (const char* v = std::getenv(k); v && *v) {
+            min_env_storage.push_back(std::string(k) + "=" + v);
+        }
+    }
+    std::vector<char*> envp;
+    for (std::string& s : min_env_storage) envp.push_back(s.data());
+    envp.push_back(nullptr);
+    char** env_ptr = envp.data();
+#else
     char* envp[] = { nullptr };
+    char** env_ptr = envp;
+#endif
 
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
@@ -331,7 +354,7 @@ int DocReader::run(const std::vector<uint8_t>& pdf, int64_t page_pixels, int64_t
     posix_spawn_file_actions_adddup2(&fa, out_w.fd, 1);
     posix_spawn_file_actions_adddup2(&fa, err_w.fd, 2);
     pid_t pid = -1;
-    const int sp = posix_spawn(&pid, path_.c_str(), &fa, nullptr, argv.data(), envp);
+    const int sp = posix_spawn(&pid, path_.c_str(), &fa, nullptr, argv.data(), env_ptr);
     posix_spawn_file_actions_destroy(&fa);
     if (sp != 0) {
         *e = DocError::Internal;
@@ -341,6 +364,108 @@ int DocReader::run(const std::vector<uint8_t>& pdf, int64_t page_pixels, int64_t
     in_r.reset();
     out_w.reset();
     err_w.reset();
+
+    PageStream ps;
+    ps.page_pixels = page_pixels;
+    ps.max_pages = max_pages;
+    ps.out = out;
+    std::string err_text;
+    bool timed_out = false, fault = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(o_.timeout_s);
+#ifdef _WIN32
+    /* Windows WSAPoll only accepts WinSock sockets, not anonymous pipe fds (and Windows has no
+     * SIGPIPE). Pump stdin/stderr on helper threads, read stdout synchronously, and keep the
+     * watchdog armed until writer and err_reader have both finished (with RAII cleanup so no
+     * exception can ever leave a joinable std::thread). */
+    std::atomic<bool> done_flag{false};
+    std::atomic<bool> timeout_flag{false};
+    std::mutex wd_mu;
+    std::condition_variable wd_cv;
+    std::thread watchdog([&]() {
+        std::unique_lock<std::mutex> lk(wd_mu);
+        if (!wd_cv.wait_until(lk, deadline, [&]() { return done_flag.load(); })) {
+            timeout_flag.store(true);
+            kill(pid, SIGKILL);
+        }
+    });
+    std::thread writer([&]() {
+        size_t sent = 0;
+        while (sent < pdf.size()) {
+            const ssize_t w = ::write(in_w.fd, pdf.data() + sent, pdf.size() - sent);
+            if (w > 0) sent += (size_t)w;
+            else if (w < 0 && errno == EINTR) continue;
+            else break;
+        }
+        in_w.reset();
+    });
+    std::thread err_reader([&]() {
+        uint8_t ebuf[4096];
+        for (;;) {
+            const ssize_t r = ::read(err_r.fd, ebuf, sizeof ebuf);
+            if (r > 0) {
+                if (err_text.size() < 4096) {
+                    const size_t take = std::min<size_t>((size_t)r, 4096 - err_text.size());
+                    err_text.append(reinterpret_cast<const char*>(ebuf), take);
+                }
+            } else if (r < 0 && errno == EINTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
+        err_r.reset();
+    });
+    struct WinPumpGuard {
+        pid_t child;
+        std::atomic<bool>& done;
+        std::mutex& mu;
+        std::condition_variable& cv;
+        std::thread& wd;
+        std::thread& wr;
+        std::thread& er;
+        bool clean = false;
+        ~WinPumpGuard() {
+            if (!clean) kill(child, SIGKILL);
+            if (wr.joinable()) wr.join();
+            if (er.joinable()) er.join();
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                done.store(true);
+            }
+            cv.notify_one();
+            if (wd.joinable()) wd.join();
+        }
+    } pump_guard{pid, done_flag, wd_mu, wd_cv, watchdog, writer, err_reader, false};
+    {
+        uint8_t chunk[1 << 16];
+        for (;;) {
+            const ssize_t r = ::read(out_r.fd, chunk, sizeof chunk);
+            if (r > 0) {
+                ps.buf.insert(ps.buf.end(), chunk, chunk + r);
+                if (!ps.take()) { fault = true; break; }
+            } else if (r < 0 && errno == EINTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
+        out_r.reset();
+    }
+    if (fault) kill(pid, SIGKILL);
+    /* Join writer & err_reader while watchdog is still armed, then disarm watchdog. */
+    writer.join();
+    err_reader.join();
+    pump_guard.clean = true;
+    {
+        std::lock_guard<std::mutex> lk(wd_mu);
+        done_flag.store(true);
+    }
+    wd_cv.notify_one();
+    watchdog.join();
+    timed_out = timeout_flag.load();
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+#else
     for (int fd : { in_w.fd, out_r.fd, err_r.fd }) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
 
     /* A write to a reader that died raises SIGPIPE, which would end the server: held back on this
@@ -350,14 +475,7 @@ int DocReader::run(const std::vector<uint8_t>& pdf, int64_t page_pixels, int64_t
     sigaddset(&pipe_set, SIGPIPE);
     pthread_sigmask(SIG_BLOCK, &pipe_set, &old_set);
 
-    PageStream ps;
-    ps.page_pixels = page_pixels;
-    ps.max_pages = max_pages;
-    ps.out = out;
-    std::string err_text;
     size_t sent = 0;
-    bool timed_out = false, fault = false;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(o_.timeout_s);
     uint8_t chunk[1 << 16];
     while (out_r.fd >= 0 || err_r.fd >= 0) {
         const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -398,6 +516,7 @@ int DocReader::run(const std::vector<uint8_t>& pdf, int64_t page_pixels, int64_t
     const struct timespec zero = { 0, 0 };
     while (sigtimedwait(&pipe_set, nullptr, &zero) > 0) {}
     pthread_sigmask(SIG_SETMASK, &old_set, nullptr);
+#endif
 
     while (!err_text.empty() && (err_text.back() == '\n' || err_text.back() == '\r'))
         err_text.pop_back();

@@ -32,6 +32,9 @@
 
 #include "rad_device.h"
 #include "sample/sampler.h"
+#ifdef _WIN32
+#include "sysinfo_win32.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -2668,12 +2671,21 @@ int main(int argc, char** argv) {
      * is printed when it is below 8 GiB. */
     if (max_case_bytes <= 0) {
         std::string meminfo;
+#ifdef _WIN32
+        rad::win::WinMemInfo wmi{};
+        if (rad::win::query_mem_info(&wmi) && wmi.avail_phys > 0) {
+            meminfo = fmt("MemTotal: %lld kB\nMemAvailable: %lld kB\n",
+                          (long long)(wmi.total_phys / 1024),
+                          (long long)(wmi.avail_phys / 1024));
+        }
+#else
         if (FILE* mf = std::fopen("/proc/meminfo", "r")) {
             char buf[4096];
             size_t got;
             while ((got = std::fread(buf, 1, sizeof buf, mf)) > 0) meminfo.append(buf, got);
             std::fclose(mf);
         }
+#endif
         int64_t avail = 0;
         const int64_t want = kb::default_case_budget(meminfo, &avail);
         max_case_bytes = want;

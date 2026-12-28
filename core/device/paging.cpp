@@ -390,15 +390,23 @@ void* scratch_take(int64_t n) {
         auto& v = g_scr_free[n];
         if (!v.empty()) { void* p = v.back(); v.pop_back(); return p; }
     }
+#ifdef _WIN32
+    return _aligned_malloc((size_t)n, (size_t)DirectFile::alignment());
+#else
     void* p = nullptr;
     return posix_memalign(&p, (size_t)DirectFile::alignment(), (size_t)n) == 0 ? p : nullptr;
+#endif
 }
 void scratch_give(void* p, int64_t n) {
     if (!p) return;
     std::lock_guard<std::mutex> lk(g_scr_mu);
     auto& v = g_scr_free[n];
     if (v.size() < 8) v.push_back(p);
+#ifdef _WIN32
+    else _aligned_free(p);
+#else
     else std::free(p);
+#endif
 }
 
 int container_fd(int fid) {

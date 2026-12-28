@@ -1030,7 +1030,7 @@ int Checkpoint::open_gguf_parts(const std::string& path) {
         gguf_parts_.clear();
     };
     size_t n = gguf_.tensors().size();
-    std::string parts = fmt("%s (%zu)", std::filesystem::path(path).filename().c_str(), n);
+    std::string parts = fmt("%s (%zu)", std::filesystem::path(path).filename().string().c_str(), n);
     for (int64_t i = 1; i < count; ++i) {
         const std::string p = prefix + suffix(i + 1);
         std::error_code ec;
@@ -1070,7 +1070,7 @@ int Checkpoint::open_gguf_parts(const std::string& path) {
             return rc;
         }
         n += g.tensors().size();
-        parts += fmt(", %s (%zu)", std::filesystem::path(p).filename().c_str(),
+        parts += fmt(", %s (%zu)", std::filesystem::path(p).filename().string().c_str(),
                      g.tensors().size());
     }
     if ((int64_t)n != total) {

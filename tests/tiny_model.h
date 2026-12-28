@@ -43,6 +43,13 @@ using Json = rad::Json;
 
 #include <fcntl.h>
 #include <poll.h>
+#include <spawn.h>
+#ifdef _WIN32
+#include <io.h>
+#include <windows.h>
+#undef near
+#undef far
+#endif
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -1369,6 +1376,18 @@ struct Child {
         for (const std::string& e : env) ev.push_back(const_cast<char*>(e.c_str()));
         av.push_back(nullptr);
         ev.push_back(nullptr);
+#ifdef _WIN32
+        posix_spawn_file_actions_t fa;
+        posix_spawn_file_actions_init(&fa);
+        posix_spawn_file_actions_adddup2(&fa, p[1], 1);
+        posix_spawn_file_actions_adddup2(&fa, p[1], 2);
+        const int sp = posix_spawn(&pid, av[0], &fa, nullptr, av.data(), ev.data());
+        posix_spawn_file_actions_destroy(&fa);
+        close(p[1]);
+        if (sp != 0) { close(p[0]); pid = -1; return false; }
+        fd = p[0];
+        return true;
+#else
         pid = fork();
         if (pid < 0) { close(p[0]); close(p[1]); return false; }
         if (pid == 0) {
@@ -1380,6 +1399,7 @@ struct Child {
         close(p[1]);
         fd = p[0];
         return true;
+#endif
     }
 
     /* Appends what the child writes to `out` until it closes the pipe, or for at most
@@ -1391,8 +1411,24 @@ struct Child {
             if (timeout_s > 0) {
                 const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
                     end - std::chrono::steady_clock::now()).count();
+                if (left <= 0) return false;
+#ifdef _WIN32
+                /* On Windows, poll() wraps WSAPoll (sockets only); use PeekNamedPipe to avoid
+                 * blocking indefinitely if a child hangs without closing stdout. */
+                HANDLE hp = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+                for (;;) {
+                    DWORD avail = 0;
+                    if (!PeekNamedPipe(hp, nullptr, 0, nullptr, &avail, nullptr)) break;
+                    if (avail > 0) break;
+                    const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        end - std::chrono::steady_clock::now()).count();
+                    if (rem <= 0) return false;
+                    Sleep(rem > 5 ? 5u : static_cast<DWORD>(rem));
+                }
+#else
                 pollfd p{ fd, POLLIN, 0 };
-                if (left <= 0 || poll(&p, 1, (int)left) == 0) return false;
+                if (poll(&p, 1, (int)left) == 0) return false;
+#endif
             }
             const ssize_t n = ::read(fd, buf, sizeof buf);
             if (n < 0 && errno == EINTR) continue;

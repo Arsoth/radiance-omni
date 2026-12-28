@@ -99,7 +99,7 @@ bool library_name(const std::string& n) {
 bool read_bounded_regular_file(const std::filesystem::path& path, size_t max_bytes,
                                std::vector<uint8_t>* out) {
     out->clear();
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    const int fd = ::open(path.string().c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return false;
     struct stat st{};
     if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||

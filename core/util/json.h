@@ -22,6 +22,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#ifdef _WIN32
+#include <functional>
+#endif
 #include <deque>
 #include <initializer_list>
 #include <iosfwd>
@@ -155,10 +158,18 @@ public:
     Json(bool b) : v_(b) {}
     Json(int i) : v_((int64_t)i) {}
     Json(int64_t i) : v_(i) {}
+#ifdef _WIN32
+    Json(long i) : v_((int64_t)i) {}
+#else
     Json(long long i) : v_((int64_t)i) {}
+#endif
     Json(unsigned u) : v_((uint64_t)u) {}
     Json(uint64_t u) : v_(u) {}
+#ifdef _WIN32
+    Json(unsigned long u) : v_((uint64_t)u) {}
+#else
     Json(unsigned long long u) : v_((uint64_t)u) {}
+#endif
     Json(double d) : v_(d) {}
     Json(float f) : v_((double)f) {}
     Json(const char* s) : v_(string_t(s)) {}

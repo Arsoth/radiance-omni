@@ -1191,7 +1191,11 @@ int npack_write_file(const std::string& path, NpackKind kind, const Json& manife
         ::unlink(tmp_path.c_str());
         return RAD_E_IO;
     }
+#ifdef _WIN32
+    if (rad_win_rename(tmp_path.c_str(), path.c_str()) != 0) {
+#else
     if (::rename(tmp_path.c_str(), path.c_str()) != 0) {
+#endif
         if (err) *err = path + ": atomic rename failed (" + std::strerror(errno) + ")";
         ::unlink(tmp_path.c_str());
         return RAD_E_IO;

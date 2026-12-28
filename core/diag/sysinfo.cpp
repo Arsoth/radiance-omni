@@ -21,6 +21,9 @@
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include "sysinfo_win32.h"
+#endif
 
 namespace rad {
 namespace diag {
@@ -258,6 +261,25 @@ int64_t cgroup_limit(const std::string& mount, std::string rel, const char* file
 }
 
 void read_host(const std::string& root, HostFacts* h) {
+#ifdef _WIN32
+    if (root.empty()) {
+        h->cpu_model = rad::win::query_cpu_brand();
+        h->threads   = rad::win::query_logical_cpus();
+        h->cores     = rad::win::query_physical_cores();
+        h->distro    = rad::win::query_os_version();
+        h->kernel    = h->distro;
+        rad::win::WinMemInfo mi{};
+        if (rad::win::query_mem_info(&mi)) {
+            h->mem_total     = mi.total_phys;
+            h->mem_available = mi.avail_phys;
+            if (mi.total_pagefile > mi.total_phys)
+                h->swap_total = mi.total_pagefile - mi.total_phys;
+            if (mi.avail_pagefile > mi.avail_phys)
+                h->swap_free  = mi.avail_pagefile - mi.avail_phys;
+        }
+        return;
+    }
+#endif
     {
         std::istringstream in(slurp(root + "/proc/cpuinfo"));
         std::string l;

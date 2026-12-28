@@ -1,0 +1,157 @@
+name: Windows CPU CI (Clang + Ninja)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-cpu:
+    name: Windows 11 x64 CPU (VS LLVM Clang + Ninja)
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Initialize MSVC x64 developer environment (SDK + UCRT + binmode.obj)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Locate pre-installed VS LLVM Clang & Ninja
+        shell: pwsh
+        run: |
+          $llvmDirs = @()
+          if ($env:llvmX64) { $llvmDirs += $env:llvmX64 }
+          $llvmDirs += @(
+            "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\Llvm\x64\bin",
+            "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin",
+            "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\Llvm\x64\bin",
+            "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin",
+            "C:\Program Files\LLVM\bin"
+          )
+          $llvmBin = $llvmDirs | Where-Object { $_ -and (Test-Path (Join-Path $_ "clang++.exe")) } | Select-Object -First 1
+          if (-not $llvmBin) {
+            throw "Could not find pre-installed VS LLVM clang++.exe"
+          }
+          Write-Host "Using LLVM bin: $llvmBin"
+          "$llvmBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & (Join-Path $llvmBin "clang++.exe") --version
+          & (Join-Path $llvmBin "lld-link.exe") --version
+          ninja --version
+          cmake --version
+
+      - name: Configure CMake (CPU-only, RAD_OMNI_ONLY=ON)
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G Ninja `
+            -DCMAKE_C_COMPILER=clang `
+            -DCMAKE_CXX_COMPILER=clang++ `
+            -DCMAKE_LINKER=lld-link `
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo `
+            -DRAD_WITH_HIP=OFF `
+            -DRAD_WITH_CUDA=OFF `
+            -DRAD_WITH_FFMPEG=OFF `
+            -DRAD_OMNI_ONLY=ON `
+            -DRAD_BUILD_TESTS=ON
+
+      - name: Build radiance.exe, libref.dll, libavx.dll, arch plugins, tools, and tests
+        shell: pwsh
+        run: |
+          cmake --build build --parallel --target `
+            radiance `
+            libref `
+            libavx `
+            libquant `
+            spechub `
+            glm `
+            qwen35_bf16 `
+            qwen35_fp8 `
+            qwen4exp_fp8 `
+            gemma4_bf16 `
+            llama_fp8 `
+            rad-info `
+            omni-pack `
+            omni-cvec `
+            rad-graft-dflash2 `
+            rad-schemas `
+            cos_exec_cli `
+            rad-avx-check `
+            win_compat_test `
+            coproc_test `
+            hats_omni_test `
+            omni_patch_test `
+            omni_tools_test `
+            kernel_table_selftest `
+            rad_suite_core `
+            rad_suite_format
+
+      - name: Smoke-test radiance.exe, tools, and plugin schema dumps
+        shell: pwsh
+        run: |
+          $env:RADIANCE_HOME = (Resolve-Path "build\radiance_home").Path
+          .\build\bin\radiance.exe --help
+          .\build\bin\omni-pack.exe --help
+          .\build\bin\rad-schemas.exe .\build\radiance_home\kernels\libref.dll > $null
+          .\build\bin\rad-schemas.exe .\build\radiance_home\kernels\libavx.dll > $null
+          Write-Host "Smoke tests passed!"
+
+      - name: Run native Windows ctest suite
+        shell: pwsh
+        run: |
+          ctest --test-dir build --output-on-failure -j 4 `
+            -R "^(win_compat_test|coproc_test|hats_omni_test|omni_patch_test|omni_tools_test|format_test|plugin_test|plugin_options_test|abi_layout_test|cputail_test|kernel_table_selftest)$"
+
+      - name: Verify libavx vs libref ISA parity (scalar/AVX/AVX2 + 4-thread determinism)
+        shell: pwsh
+        run: |
+          $env:PATH = (Resolve-Path "build\bin").Path + ";" + $env:PATH
+          $out = & .\build\radiance_home\kernels\rad-avx-check.exe `
+            --ref .\build\radiance_home\kernels\libref.dll `
+            --avx .\build\radiance_home\kernels\libavx.dll 2>&1
+          $out | ForEach-Object { Write-Host $_ }
+          $text = ($out -join "`n")
+          if ($text -notmatch "schemas: \d+ declared, 0 disagree with libref") {
+            throw "libavx/libref schema disagreement detected"
+          }
+          $levelMatches = [regex]::Matches($text, "(\d+) checked, (\d+) passed, (\d+) failed, (\d+) declined, (\d+) skipped")
+          if ($levelMatches.Count -lt 1) {
+            throw "rad-avx-check did not report any checked ISA level"
+          }
+          foreach ($m in $levelMatches) {
+            if ($m.Groups[3].Value -ne "0" -or $m.Groups[4].Value -ne "0" -or $m.Groups[5].Value -ne "0") {
+              throw "rad-avx-check reported kernel failure/decline/skip: $($m.Value)"
+            }
+          }
+          if ($text -match "hand-built: \d+ checked, [1-9]\d* failed") {
+            throw "rad-avx-check reported hand-built kernel failure"
+          }
+          if ($text -match "zero rows: \d+ ops checked, [1-9]\d* failed") {
+            throw "rad-avx-check reported zero-row kernel failure"
+          }
+          Write-Host "libavx vs libref parity passed across $($levelMatches.Count) ISA levels (0 failures)!"
+          exit 0
+
+      - name: Verify out-of-tree plugin SDK build (find_package(radiance))
+        shell: pwsh
+        run: |
+          $sdkDir = Join-Path $env:RUNNER_TEMP "rad-sdk"
+          $ootDir = Join-Path $env:RUNNER_TEMP "oot-libref"
+          cmake --install build --prefix "$sdkDir" --component sdk
+          cmake -S libref -B "$ootDir" -G Ninja `
+            -DCMAKE_C_COMPILER=clang `
+            -DCMAKE_CXX_COMPILER=clang++ `
+            -DCMAKE_LINKER=lld-link `
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo `
+            -DCMAKE_PREFIX_PATH="$sdkDir"
+          cmake --build "$ootDir" --parallel
+          .\build\bin\rad-schemas.exe (Join-Path $ootDir "radiance_home\kernels\libref.dll") > $null
+          Write-Host "Out-of-tree Windows plugin SDK build passed!"
