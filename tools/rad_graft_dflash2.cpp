@@ -5,10 +5,14 @@
  *   1. Opens .omni directly via OmniFile + RadFile::open_slice(weights_section) or plain .rad.
  *   2. Copies existing trunk weights verbatim (verifying output.weight is byte-unchanged).
  *   3. --strip-mtp removes mtp.* weight entries AND mtp.* metadata keys cleanly.
- *   4. --head u2 copies existing BF16-derived mtp.draft_head.weight (RAD_U2) raw under
- *      dflash.draft_head.weight (or quantizes from explicit --bf16-head safetensors); NEVER
- *      double-quantizes i8/KTQ output.weight into U2! --head shared omits dflash.draft_head.weight.
- *   5. Quantizes/packs dflash.* weights via the architecture plugin's own declare() + optional
+ *   4. --replace-dflash strips existing dflash.* weights and dflash.* / draft.* metadata keys
+ *      cleanly; under --head auto/u2/i8, a compatible full-vocab unpermuted base
+ *      dflash.draft_head.weight (or mtp.draft_head.weight) is raw-copied verbatim (zero
+ *      double-quantization) when the newly declared drafter declares dflash.draft_head.weight,
+ *      and stripped when the drafter uses the shared target head (w_thead) or --head shared.
+ *   5. Fails closed if the drafter directory ships a learned mask_embedding.safetensors or an
+ *      unconsumed mask_embedding tensor not declared as dflash.mask_embedding by the arch.
+ *   6. Quantizes/packs dflash.* weights via the architecture plugin's own declare() + optional
  *      recipe rules (quantise_weight) and validates the sealed container at max_spec=0, 7, and
  *      trained block_size-1 before atomic publish.
  */
@@ -17,6 +21,7 @@
 #include "format/omni.h"
 #include "format/quantise.h"
 #include "format/recipe.h"
+#include "format/safetensors.h"
 #include "text/tokenizer.h"
 #include "format/crypto_hash.h"
 
@@ -26,6 +31,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -39,7 +45,7 @@
 namespace rad {
 namespace {
 
-enum class HeadMode { Auto, U2, Shared };
+enum class HeadMode { Auto, U2, I8, Shared };
 
 struct GraftArgs {
     std::string base_path;
@@ -52,16 +58,17 @@ struct GraftArgs {
     std::vector<std::string> hierarchy;
     HeadMode head_mode = HeadMode::Auto;
     bool strip_mtp = false;
+    bool replace_dflash = false;
     bool plan_only = false;
 };
 
 void usage() {
     std::fprintf(stderr,
         "usage: rad-graft-dflash2 <base.rad|base.omni> --draft <dflash2_dir> -o <out.rad>\n"
-        "                         [--recipe <file.recipe>] [--head auto|u2|shared]\n"
+        "                         [--recipe <file.recipe>] [--head auto|u2|i8|shared]\n"
         "                         [--bf16-head <safetensors_dir>] [--tap-mode <mode>]\n"
-        "                         [--strip-mtp] [--plan-only] [--home <dir>]\n"
-        "                         [--kernels <list>]\n");
+        "                         [--strip-mtp] [--replace-dflash] [--plan-only]\n"
+        "                         [--home <dir>] [--kernels <list>]\n");
 }
 
 bool is_mtp_meta(std::string_view k) {
@@ -70,6 +77,133 @@ bool is_mtp_meta(std::string_view k) {
 
 bool is_draft_meta(std::string_view k) {
     return k.starts_with("draft.");
+}
+
+bool is_dflash_meta(std::string_view k) {
+    return k.starts_with("dflash.");
+}
+
+const char* head_mode_name(HeadMode mode) {
+    switch (mode) {
+        case HeadMode::Auto:   return "auto";
+        case HeadMode::U2:     return "u2";
+        case HeadMode::I8:     return "i8";
+        case HeadMode::Shared: return "shared";
+    }
+    return "unknown";
+}
+
+std::string enc_str(const RadEncoding& e) {
+    char buf[128];
+    rad_enc_format(&e, buf, sizeof buf);
+    return buf;
+}
+
+/* Exact encodings supported by arch/common/rad_block_dflash2.h for dflash.draft_head.weight:
+ *   - U2:   affine, untransformed, 3 planes: codes=u2[1x1], scale=f16[1x128], zero=u8[1x128]
+ *   - I8:   affine, untransformed, 2 planes: codes=i8[1x1], scale=f16[1x128]
+ *   - BF16: plain,  untransformed, 1 plane:  codes=bf16[1x1] */
+bool is_u2_draft_head_enc(const RadEncoding& e) {
+    if (!rad_enc_is(&e, "affine") || e.n_planes != 3 || e.transform[0]) return false;
+    if (e.plane[0].kind != RAD_PLANE_TILED || e.plane[0].dtype != RAD_U2 ||
+        e.plane[0].block[0] != 1 || e.plane[0].block[1] != 1) return false;
+    const RadEncPlane* sc = rad_enc_plane(&e, "scale");
+    const RadEncPlane* zp = rad_enc_plane(&e, "zero");
+    return sc && sc->kind == RAD_PLANE_TILED && sc->dtype == RAD_F16 &&
+           sc->block[0] == 1 && sc->block[1] == 128 &&
+           zp && zp->kind == RAD_PLANE_TILED && zp->dtype == RAD_U8 &&
+           zp->block[0] == 1 && zp->block[1] == 128;
+}
+
+bool is_i8_draft_head_enc(const RadEncoding& e) {
+    if (!rad_enc_is(&e, "affine") || e.n_planes != 2 || e.transform[0]) return false;
+    if (e.plane[0].kind != RAD_PLANE_TILED || e.plane[0].dtype != RAD_I8 ||
+        e.plane[0].block[0] != 1 || e.plane[0].block[1] != 1) return false;
+    const RadEncPlane* sc = rad_enc_plane(&e, "scale");
+    return sc && sc->kind == RAD_PLANE_TILED && sc->dtype == RAD_F16 &&
+           sc->block[0] == 1 && sc->block[1] == 128;
+}
+
+bool is_bf16_draft_head_enc(const RadEncoding& e) {
+    return rad_enc_is(&e, "plain") && e.n_planes == 1 && !e.transform[0] &&
+           e.plane[0].kind == RAD_PLANE_TILED && e.plane[0].dtype == RAD_BF16 &&
+           e.plane[0].block[0] == 1 && e.plane[0].block[1] == 1;
+}
+
+bool draft_head_enc_matches_mode(const RadEncoding& e, HeadMode mode) {
+    switch (mode) {
+        case HeadMode::U2:     return is_u2_draft_head_enc(e);
+        case HeadMode::I8:     return is_i8_draft_head_enc(e);
+        case HeadMode::Auto:   return is_u2_draft_head_enc(e) || is_i8_draft_head_enc(e) ||
+                                      is_bf16_draft_head_enc(e);
+        case HeadMode::Shared: return false;
+    }
+    return false;
+}
+
+bool is_mask_embedding_tensor(std::string_view name) {
+    return name == "mask_embedding" ||
+           name == "mask_embedding.weight" ||
+           name.ends_with(".mask_embedding") ||
+           name.ends_with(".mask_embedding.weight");
+}
+
+/* Detect learned mask embeddings shipped either inside draft_ck's tensors or as separate
+ * .safetensors files (e.g. DominicVonk's mask_embedding.safetensors sidecar) so grafting
+ * fails closed whenever the target architecture does not declare dflash.mask_embedding. */
+int detect_draft_mask_embedding(const std::string& draft_dir, const Checkpoint& draft_ck,
+                                std::string* found_desc) {
+    found_desc->clear();
+    for (const SrcTensor& t : draft_ck.tensors()) {
+        if (is_mask_embedding_tensor(t.name)) {
+            *found_desc = fmt("tensor '%s'", t.name.c_str());
+            return RAD_OK;
+        }
+    }
+    std::error_code ec;
+    std::vector<std::filesystem::path> st_files;
+    for (std::filesystem::directory_iterator it(draft_dir, ec), end;
+         !ec && it != end; it.increment(ec)) {
+        const std::filesystem::directory_entry& entry = *it;
+        const std::string fname = entry.path().filename().string();
+        if (fname == "mask_embedding.safetensors") {
+            *found_desc = "file 'mask_embedding.safetensors'";
+            return RAD_OK;
+        }
+        if (!fname.ends_with(".safetensors")) continue;
+        std::error_code fec;
+        const bool is_reg = entry.is_regular_file(fec);
+        if (fec) {
+            RAD_ERR("rad-graft-dflash2: cannot stat safetensors entry '%s': %s",
+                    entry.path().string().c_str(), fec.message().c_str());
+            return RAD_E_IO;
+        }
+        if (!is_reg) continue;
+        st_files.push_back(entry.path());
+    }
+    if (ec) {
+        RAD_ERR("rad-graft-dflash2: cannot scan draft directory '%s': %s",
+                draft_dir.c_str(), ec.message().c_str());
+        return RAD_E_IO;
+    }
+    std::sort(st_files.begin(), st_files.end());
+    for (const auto& p : st_files) {
+        SafeTensorsFile st;
+        const int rc = st.open(p.string());
+        if (rc != RAD_OK) {
+            RAD_ERR("rad-graft-dflash2: failed to inspect safetensors file '%s' (%d)",
+                    p.string().c_str(), rc);
+            return rc;
+        }
+        for (const StTensor& t : st.tensors()) {
+            if (is_mask_embedding_tensor(t.name)) {
+                *found_desc = fmt("tensor '%s' in '%s'",
+                                  t.name.c_str(), p.filename().string().c_str());
+                return RAD_OK;
+            }
+        }
+    }
+    return RAD_OK;
 }
 
 std::string meta_value_str(const RadFile& f, const RadFileKV& kv) {
@@ -154,6 +288,10 @@ int run_graft(const GraftArgs& a) {
             return RAD_E_INVAL;
         }
     }
+    if (a.head_mode == HeadMode::Shared && !a.bf16_head_dir.empty()) {
+        RAD_ERR("rad-graft-dflash2: --head shared cannot be combined with --bf16-head");
+        return RAD_E_INVAL;
+    }
 
     /* 1. Open base container (.omni slice or plain .rad). */
     OmniFile omni;
@@ -173,6 +311,18 @@ int run_graft(const GraftArgs& a) {
         RAD_TRY(base.open(a.base_path.c_str()));
     }
 
+    if (!a.replace_dflash) {
+        for (int64_t i = 0; i < base.entry_count(); ++i) {
+            const std::string ename = base.str(base.entry(i).name);
+            if (ename.starts_with("dflash.")) {
+                RAD_ERR("rad-graft-dflash2: base already contains '%s' "
+                        "(pass --replace-dflash to strip and replace an existing DFlash drafter)",
+                        ename.c_str());
+                return RAD_E_INVAL;
+            }
+        }
+    }
+
     const RadFileHeader& h = base.header();
     const std::string arch = base.str(h.arch_id);
     const std::string quant = base.str(h.quant);
@@ -188,6 +338,8 @@ int run_graft(const GraftArgs& a) {
                 a.draft_dir.c_str(), da ? da : "");
         return RAD_E_UNSUPPORTED;
     }
+    std::string mask_emb_found;
+    RAD_TRY(detect_draft_mask_embedding(a.draft_dir, draft_ck, &mask_emb_found));
 
     /* 3. Load plugins (includes quantizers from $HOME/quantizers) and parse optional recipe. */
     LoadedPlugins plugins;
@@ -207,43 +359,149 @@ int run_graft(const GraftArgs& a) {
         RAD_TRY(recipe.add_text(oss.str(), a.recipe_path, &why));
     }
 
-    /* 4. Resolve --head mode (ZERO i8/KTQ -> u2 double quantization, and reject shortlisted/permuted
-     *    KTQ MTP draft heads whose rows != n_vocab or carry mtp.draft_vocab.ids!). */
+    /* 4. Resolve --head mode (ZERO double-quantization from i8/KTQ output.weight, and reject
+     *    shortlisted/permuted or encoding-incompatible base draft heads!). */
     ContainerMeta base_cm(base);
-    const RadFileEntry* base_mtp_u2 = base.find("mtp.draft_head.weight");
-    const bool base_has_shortlist = base.find("mtp.draft_vocab.ids") != nullptr;
-    const bool base_has_u2 =
-        base_mtp_u2 && !base_has_shortlist && base_mtp_u2->n_planes >= 2 &&
-        base_mtp_u2->rank == 2 &&
-        base_mtp_u2->shape[0] == base_cm.meta.n_vocab &&
-        base_mtp_u2->shape[1] == base_cm.meta.n_embd &&
-        base.encoding(*base_mtp_u2).plane[0].dtype == RAD_U2;
-    Checkpoint bf16_head_ck;
-    bool use_raw_u2_copy = false;
-    bool use_bf16_u2_quant = false;
-    if (a.head_mode == HeadMode::Shared) {
-        RAD_INFO("rad-graft-dflash2: head mode = shared (w_thead, 0 MiB extra)");
-    } else if (base_has_u2 && a.bf16_head_dir.empty()) {
-        use_raw_u2_copy = true;
-        RAD_INFO("rad-graft-dflash2: head mode = u2 (raw copy from full-vocab base "
-                 "mtp.draft_head.weight; zero double-quantization)");
-    } else if (!a.bf16_head_dir.empty()) {
-        RAD_TRY(bf16_head_ck.open(a.bf16_head_dir));
-        use_bf16_u2_quant = true;
-        RAD_INFO("rad-graft-dflash2: head mode = u2 (quantizing BF16 output.weight from %s)",
-                 a.bf16_head_dir.c_str());
-    } else if (a.head_mode == HeadMode::U2) {
-        RAD_ERR("rad-graft-dflash2: --head u2 requested, but base has no full-vocab unpermuted U2 "
-                "mtp.draft_head.weight (%s) and --bf16-head was not provided (refusing to "
-                "double-quantize i8/KTQ output.weight or copy a shortlisted MTP table)",
-                base_has_shortlist ? "shortlisted mtp.draft_vocab.ids present" : "absent/shape mismatch");
-        return RAD_E_UNSUPPORTED;
-    } else {
-        RAD_INFO("rad-graft-dflash2: head mode = auto -> shared (no full-vocab unpermuted U2 "
-                 "mtp.draft_head.weight in base)");
+    bool recipe_head_checked = false;
+    bool has_recipe_head_enc = false;
+    RadEncoding recipe_head_enc{};
+    auto ensure_recipe_head_enc = [&]() -> int {
+        if (recipe_head_checked) return RAD_OK;
+        recipe_head_checked = true;
+        if (const RecipeRule* rr = recipe.match("dflash.draft_head.weight")) {
+            CompiledRule cr;
+            std::string why;
+            if (cr.build(*rr, reg, &why) != RAD_OK) {
+                RAD_ERR("rad-graft-dflash2: dflash.draft_head.weight: %s", why.c_str());
+                return RAD_E_INVAL;
+            }
+            RadQuantWeight qw{};
+            qw.name = "dflash.draft_head.weight";
+            qw.rank = 2;
+            qw.shape[0] = base_cm.meta.n_vocab;
+            qw.shape[1] = base_cm.meta.n_embd;
+            qw.rows = base_cm.meta.n_vocab;
+            qw.cols = base_cm.meta.n_embd;
+            qw.layer = -1;
+            qw.expert = -1;
+            const int qrc = cr.q->encoding(cr.params.data(), (int)cr.params.size(), &qw,
+                                           &recipe_head_enc);
+            if (qrc != RAD_OK) {
+                RAD_ERR("rad-graft-dflash2: quantizer '%s' refused recipe rule for "
+                        "dflash.draft_head.weight (%d)", cr.q->name, qrc);
+                return qrc;
+            }
+            has_recipe_head_enc = true;
+        }
+        return RAD_OK;
+    };
+
+    const RadFileEntry* raw_head_entry = nullptr;
+    const char* raw_head_src_name = nullptr;
+    RadEncoding raw_head_enc{};
+    std::string base_head_skip_reason;
+    std::string recipe_mismatch_err;
+    int recipe_head_rc = RAD_OK;
+
+    auto set_skip = [&](std::string reason) {
+        if (recipe_mismatch_err.empty()) base_head_skip_reason = std::move(reason);
+    };
+
+    auto inspect_base_head = [&](const char* src_name, const char* shortlist_name) {
+        const RadFileEntry* e = base.find(src_name);
+        if (!e) return false;
+        if (base.find(shortlist_name) != nullptr) {
+            set_skip(fmt("%s rejected: shortlisted %s present", src_name, shortlist_name));
+            return false;
+        }
+        if (e->rank != 2 || e->shape[0] != base_cm.meta.n_vocab ||
+            e->shape[1] != base_cm.meta.n_embd) {
+            set_skip(fmt("%s shape [%lld, %lld] != [%lld, %lld]",
+                         src_name,
+                         e->rank >= 1 ? (long long)e->shape[0] : 0LL,
+                         e->rank >= 2 ? (long long)e->shape[1] : 0LL,
+                         (long long)base_cm.meta.n_vocab,
+                         (long long)base_cm.meta.n_embd));
+            return false;
+        }
+        const RadEncoding enc = base.encoding(*e);
+        if (!draft_head_enc_matches_mode(enc, a.head_mode)) {
+            set_skip(fmt("%s has incompatible encoding '%s' for --head %s",
+                         src_name, enc_str(enc).c_str(), head_mode_name(a.head_mode)));
+            return false;
+        }
+        const int rrc = ensure_recipe_head_enc();
+        if (rrc != RAD_OK) {
+            recipe_head_rc = rrc;
+            return false;
+        }
+        if (has_recipe_head_enc && !rad_enc_equal(&enc, &recipe_head_enc)) {
+            recipe_mismatch_err = fmt(
+                "base '%s' has encoding '%s', which does not match recipe rule '%s' for "
+                "dflash.draft_head.weight (pass --bf16-head to re-quantize from BF16, "
+                "--head shared, or update the recipe)",
+                src_name, enc_str(enc).c_str(), enc_str(recipe_head_enc).c_str());
+            base_head_skip_reason = recipe_mismatch_err;
+            return false;
+        }
+        recipe_mismatch_err.clear();
+        raw_head_entry = e;
+        raw_head_src_name = src_name;
+        raw_head_enc = enc;
+        return true;
+    };
+
+    if (a.head_mode != HeadMode::Shared && a.bf16_head_dir.empty()) {
+        bool found = false;
+        if (a.replace_dflash)
+            found = inspect_base_head("dflash.draft_head.weight", "dflash.draft_vocab.ids");
+        if (recipe_head_rc != RAD_OK) return recipe_head_rc;
+        if (!found)
+            (void)inspect_base_head("mtp.draft_head.weight", "mtp.draft_vocab.ids");
+        if (recipe_head_rc != RAD_OK) return recipe_head_rc;
     }
 
-    /* 5. Build merged metadata (strip mtp.* when --strip-mtp; replace draft.* with draft_ck). */
+    Checkpoint bf16_head_ck;
+    bool use_raw_head_copy = false;
+    bool use_bf16_head_quant = false;
+    if (a.head_mode == HeadMode::Shared) {
+        RAD_INFO("rad-graft-dflash2: head mode = shared (w_thead, 0 MiB extra)");
+    } else if (!a.bf16_head_dir.empty()) {
+        RAD_TRY(bf16_head_ck.open(a.bf16_head_dir));
+        use_bf16_head_quant = true;
+        RAD_INFO("rad-graft-dflash2: head mode = %s (quantizing BF16 output.weight from %s)",
+                 head_mode_name(a.head_mode), a.bf16_head_dir.c_str());
+    } else if (raw_head_entry != nullptr) {
+        use_raw_head_copy = true;
+        RAD_INFO("rad-graft-dflash2: head mode = %s (raw copy candidate from full-vocab base "
+                 "%s [%s]; zero double-quantization)",
+                 head_mode_name(a.head_mode), raw_head_src_name, enc_str(raw_head_enc).c_str());
+    } else if (a.head_mode == HeadMode::U2 || a.head_mode == HeadMode::I8) {
+        if (!recipe_mismatch_err.empty()) {
+            RAD_ERR("rad-graft-dflash2: %s", recipe_mismatch_err.c_str());
+            return RAD_E_DTYPE;
+        }
+        RAD_ERR("rad-graft-dflash2: --head %s requested, but base has no compatible full-vocab "
+                "unpermuted draft head (%s) and --bf16-head was not provided (refusing to "
+                "double-quantize i8/KTQ output.weight or copy an incompatible/shortlisted table)",
+                head_mode_name(a.head_mode),
+                base_head_skip_reason.empty() ? "absent" : base_head_skip_reason.c_str());
+        return RAD_E_UNSUPPORTED;
+    } else if (!recipe_mismatch_err.empty()) {
+        RAD_INFO("rad-graft-dflash2: head mode = auto (base draft head mismatches recipe rule; "
+                 "will fail closed if arch declares dflash.draft_head.weight, or strip if arch "
+                 "uses shared target head)");
+    } else {
+        if (!base_head_skip_reason.empty())
+            RAD_WARN("rad-graft-dflash2: ignoring base draft head (%s)",
+                     base_head_skip_reason.c_str());
+        RAD_INFO("rad-graft-dflash2: head mode = auto -> shared (%s)",
+                 base_head_skip_reason.empty() ? "no full-vocab base draft head"
+                                               : base_head_skip_reason.c_str());
+    }
+
+    /* 5. Build merged metadata (strip mtp.* when --strip-mtp; strip dflash.* when
+     *    --replace-dflash; replace draft.* with draft_ck). */
     MetaOwn meta;
     meta.arch = arch;
     meta.quant = quant;
@@ -255,6 +513,7 @@ int run_graft(const GraftArgs& a) {
         const RadFileKV& kv = base.meta_at(i);
         const char* k = base.str(kv.key);
         if (a.strip_mtp && is_mtp_meta(k)) continue;
+        if (a.replace_dflash && is_dflash_meta(k)) continue;
         if (is_draft_meta(k)) continue;
         meta.kv(k, meta_value_str(base, kv));
     }
@@ -297,6 +556,8 @@ int run_graft(const GraftArgs& a) {
     CompiledRule bf16_head_rule;
     RadEncoding bf16_head_enc{};
     bool bf16_head_resolved = false;
+    int provide_head_rc = RAD_OK;
+    std::string provide_head_err;
 
     auto make_qw = [](const std::string& wname, const CkptWeight& cw, int32_t layer,
                       int32_t expert) {
@@ -311,51 +572,74 @@ int run_graft(const GraftArgs& a) {
         return qw;
     };
 
+    auto fail_head = [&](int rc, std::string msg) -> int {
+        if (provide_head_rc == RAD_OK) {
+            provide_head_rc = rc;
+            provide_head_err = std::move(msg);
+        }
+        return rc;
+    };
+
     auto provide = [&](const std::string& name, const Program& p, WeightSource* ws) -> int {
         if (a.strip_mtp && name.starts_with("mtp.")) return RAD_E_NOTFOUND;
         if (name == "dflash.draft_head.weight") {
-            if (use_raw_u2_copy) {
-                ws->enc = base.encoding(*base_mtp_u2);
-                ws->rank = base_mtp_u2->rank;
-                std::copy_n(base_mtp_u2->shape, RAD_MAX_RANK, ws->shape);
+            if (use_raw_head_copy) {
+                ws->enc = raw_head_enc;
+                ws->rank = raw_head_entry->rank;
+                std::copy_n(raw_head_entry->shape, RAD_MAX_RANK, ws->shape);
                 return RAD_OK;
             }
-            if (use_bf16_u2_quant) {
+            if (use_bf16_head_quant) {
                 if (!bf16_head_resolved) {
                     std::string why;
                     /* Resolve target checkpoint's BF16 lm_head via canonical "output.weight"
                      * (which is already name-mapped before DFlash2 declare). */
-                    RAD_TRY(ckpt_resolve(bf16_head_ck, p, "output.weight", false, &bf16_head_cw,
-                                         &why));
+                    const int rrc = ckpt_resolve(bf16_head_ck, p, "output.weight", false,
+                                                 &bf16_head_cw, &why);
+                    if (rrc != RAD_OK)
+                        return fail_head(rrc, fmt("--bf16-head '%s': %s",
+                                                  a.bf16_head_dir.c_str(), why.c_str()));
                     const RadEncoding bf16 = rad_enc_plain(RAD_BF16);
                     if (!bf16_head_cw.trivial || !rad_enc_equal(&bf16_head_cw.enc, &bf16)) {
-                        RAD_ERR("rad-graft-dflash2: --bf16-head '%s' output.weight is not plain BF16",
-                                a.bf16_head_dir.c_str());
-                        return RAD_E_DTYPE;
+                        return fail_head(RAD_E_DTYPE,
+                                         fmt("--bf16-head '%s' output.weight is not plain BF16",
+                                             a.bf16_head_dir.c_str()));
                     }
                     if (bf16_head_cw.rank != 2 ||
                         bf16_head_cw.shape[0] != base_cm.meta.n_vocab ||
                         bf16_head_cw.shape[1] != base_cm.meta.n_embd) {
-                        RAD_ERR("rad-graft-dflash2: --bf16-head shape [%lld, %lld] != [%lld, %lld]",
-                                (long long)bf16_head_cw.shape[0], (long long)bf16_head_cw.shape[1],
-                                (long long)base_cm.meta.n_vocab, (long long)base_cm.meta.n_embd);
-                        return RAD_E_SHAPE;
+                        return fail_head(
+                            RAD_E_SHAPE,
+                            fmt("--bf16-head shape [%lld, %lld] != [%lld, %lld]",
+                                (long long)bf16_head_cw.shape[0],
+                                (long long)bf16_head_cw.shape[1],
+                                (long long)base_cm.meta.n_vocab,
+                                (long long)base_cm.meta.n_embd));
                     }
                     const RecipeRule* rr = recipe.match(name);
                     if (!rr) {
-                        RAD_ERR("rad-graft-dflash2: --bf16-head requires a recipe rule for "
-                                "dflash.draft_head.weight");
-                        return RAD_E_INVAL;
+                        return fail_head(
+                            RAD_E_INVAL,
+                            "--bf16-head requires a recipe rule for dflash.draft_head.weight");
                     }
                     if (bf16_head_rule.build(*rr, reg, &why) != RAD_OK) {
-                        RAD_ERR("rad-graft-dflash2: %s", why.c_str());
-                        return RAD_E_INVAL;
+                        return fail_head(RAD_E_INVAL, why);
                     }
                     RadQuantWeight qw = make_qw(name, bf16_head_cw, -1, -1);
                     const int rc = bf16_head_rule.q->encoding(
                         bf16_head_rule.params.data(), (int)bf16_head_rule.params.size(), &qw,
                         &bf16_head_enc);
-                    if (rc != RAD_OK) return rc;
+                    if (rc != RAD_OK) {
+                        return fail_head(rc, fmt("quantizer '%s' refused dflash.draft_head.weight (%d)",
+                                                 bf16_head_rule.q->name, rc));
+                    }
+                    if (!draft_head_enc_matches_mode(bf16_head_enc, a.head_mode)) {
+                        return fail_head(
+                            RAD_E_DTYPE,
+                            fmt("recipe rule for dflash.draft_head.weight yields '%s', which is "
+                                "incompatible with --head %s",
+                                enc_str(bf16_head_enc).c_str(), head_mode_name(a.head_mode)));
+                    }
                     bf16_head_resolved = true;
                 }
                 ws->enc = bf16_head_enc;
@@ -363,6 +647,8 @@ int run_graft(const GraftArgs& a) {
                 std::copy_n(bf16_head_cw.shape, RAD_MAX_RANK, ws->shape);
                 return RAD_OK;
             }
+            if (!recipe_mismatch_err.empty())
+                return fail_head(RAD_E_DTYPE, recipe_mismatch_err);
             return RAD_E_NOTFOUND;
         }
         if (!name.starts_with("dflash.")) return stored(name, p, ws);
@@ -415,7 +701,12 @@ int run_graft(const GraftArgs& a) {
     };
 
     Program prog;
-    RAD_TRY(rad_tools_declare(plugins, meta.m, ctx, &prog, {}, nullptr, provide, false));
+    const int decl_rc = rad_tools_declare(plugins, meta.m, ctx, &prog, {}, nullptr, provide, false);
+    if (provide_head_rc != RAD_OK) {
+        RAD_ERR("rad-graft-dflash2: %s", provide_head_err.c_str());
+        return provide_head_rc;
+    }
+    RAD_TRY(decl_rc);
     if (const size_t dead = dead_ops(prog)) {
         RAD_ERR("rad-graft-dflash2: %zu declared op(s) resolved to no kernel in any domain", dead);
         for (const auto& m : prog.misses) RAD_ERR("    %s", m.line().c_str());
@@ -425,14 +716,38 @@ int run_graft(const GraftArgs& a) {
         RAD_ERR("rad-graft-dflash2: declared program did not register a RAD_DRAFT_BLOCK drafter");
         return RAD_E_FORMAT;
     }
-    if (use_raw_u2_copy || use_bf16_u2_quant) {
+    if (!mask_emb_found.empty()) {
+        bool arch_declares_mask_emb = false;
+        for (size_t i = 1; i < prog.weights.size(); ++i) {
+            if (prog.weights[i].source == "dflash.mask_embedding") {
+                arch_declares_mask_emb = true;
+                break;
+            }
+        }
+        if (!arch_declares_mask_emb) {
+            RAD_ERR("rad-graft-dflash2: drafter '%s' contains a learned mask embedding (%s), "
+                    "but arch '%s' did not declare 'dflash.mask_embedding' (rad_block_dflash2 "
+                    "does not yet support learned mask_embedding drafters and would silently "
+                    "substitute target token_embd[mask_token_id])",
+                    a.draft_dir.c_str(), mask_emb_found.c_str(), arch.c_str());
+            return RAD_E_UNSUPPORTED;
+        }
+    }
+    {
         bool has_dh = false;
         for (size_t i = 1; i < prog.weights.size(); ++i)
             if (prog.weights[i].source == "dflash.draft_head.weight") { has_dh = true; break; }
-        if (!has_dh) {
-            RAD_ERR("rad-graft-dflash2: U2 draft head was selected, but plugin did not declare "
-                    "dflash.draft_head.weight");
-            return RAD_E_FORMAT;
+        const bool explicit_head =
+            a.head_mode == HeadMode::U2 || a.head_mode == HeadMode::I8 || !a.bf16_head_dir.empty();
+        if ((use_raw_head_copy || use_bf16_head_quant) && !has_dh) {
+            if (explicit_head) {
+                RAD_ERR("rad-graft-dflash2: dedicated draft head was explicitly requested, "
+                        "but plugin did not declare dflash.draft_head.weight");
+                return RAD_E_FORMAT;
+            }
+            RAD_INFO("rad-graft-dflash2: plugin uses shared target head (did not declare "
+                     "dflash.draft_head.weight); skipping/stripping base draft head");
+            use_raw_head_copy = false;
         }
     }
 
@@ -440,11 +755,18 @@ int run_graft(const GraftArgs& a) {
     std::vector<GraftJob> jobs;
     std::map<std::string, bool> seen_names;
     int64_t stripped_mtp_weights = 0;
+    int64_t stripped_dflash_weights = 0;
     for (int64_t i = 0; i < base.entry_count(); ++i) {
         const RadFileEntry& e = base.entry(i);
         const std::string ename = base.str(e.name);
         if (ename.starts_with("dflash.")) {
-            RAD_ERR("rad-graft-dflash2: base already contains '%s'", ename.c_str());
+            if (a.replace_dflash) {
+                ++stripped_dflash_weights;
+                continue;
+            }
+            RAD_ERR("rad-graft-dflash2: base already contains '%s' "
+                    "(pass --replace-dflash to strip and replace an existing DFlash drafter)",
+                    ename.c_str());
             return RAD_E_INVAL;
         }
         if (a.strip_mtp && ename.starts_with("mtp.")) {
@@ -467,16 +789,16 @@ int run_graft(const GraftArgs& a) {
         seen_names[wname] = true;
 
         if (wname == "dflash.draft_head.weight") {
-            if (use_raw_u2_copy) {
-                RadWriter::Weight w{ wname, base.str(base_mtp_u2->quantizer),
-                                     base.str(base_mtp_u2->options),
-                                     base.encoding(*base_mtp_u2), base_mtp_u2->rank };
-                std::copy_n(base_mtp_u2->shape, RAD_MAX_RANK, w.shape);
+            if (use_raw_head_copy) {
+                RadWriter::Weight w{ wname, base.str(raw_head_entry->quantizer),
+                                     base.str(raw_head_entry->options),
+                                     raw_head_enc, raw_head_entry->rank };
+                std::copy_n(raw_head_entry->shape, RAD_MAX_RANK, w.shape);
                 w.layer = wi.decl.group.layer;
                 w.expert = wi.decl.group.expert;
                 w.slot = wi.decl.group.slot;
-                jobs.push_back(GraftJob{ std::move(w), base_mtp_u2, nullptr, nullptr, false, -1 });
-            } else if (use_bf16_u2_quant) {
+                jobs.push_back(GraftJob{ std::move(w), raw_head_entry, nullptr, nullptr, false, -1 });
+            } else if (use_bf16_head_quant) {
                 RadWriter::Weight w{ wname, bf16_head_rule.rule->quantizer,
                                      bf16_head_rule.rule->options_text(),
                                      bf16_head_enc, bf16_head_cw.rank };
@@ -486,6 +808,13 @@ int run_graft(const GraftArgs& a) {
                 w.slot = wi.decl.group.slot;
                 jobs.push_back(GraftJob{ std::move(w), nullptr, &bf16_head_cw,
                                          &bf16_head_rule, false, -1 });
+            } else {
+                RAD_ERR("rad-graft-dflash2: plugin '%s' declared dflash.draft_head.weight "
+                        "(does not support --head shared), but no compatible draft head source "
+                        "was resolved (pass --head auto with a full-vocab base draft head, or "
+                        "provide --bf16-head with a recipe rule)",
+                        arch.c_str());
+                return RAD_E_NOTFOUND;
             }
             continue;
         }
@@ -519,11 +848,13 @@ int run_graft(const GraftArgs& a) {
         }
     }
 
-    const int64_t kept_base = base.entry_count() - stripped_mtp_weights;
+    const int64_t kept_base = base.entry_count() - stripped_mtp_weights - stripped_dflash_weights;
     const int64_t added_df = (int64_t)jobs.size() - kept_base;
-    RAD_INFO("rad-graft-dflash2: base=%lld kept=%lld stripped_mtp=%lld added_dflash=%lld",
+    RAD_INFO("rad-graft-dflash2: base=%lld kept=%lld stripped_mtp=%lld stripped_dflash=%lld "
+             "added_dflash=%lld",
              (long long)base.entry_count(), (long long)kept_base,
-             (long long)stripped_mtp_weights, (long long)added_df);
+             (long long)stripped_mtp_weights, (long long)stripped_dflash_weights,
+             (long long)added_df);
     if (a.plan_only) return RAD_OK;
 
     /* Record base output.weight checksum before writing for mandatory post-seal verification. */
@@ -552,6 +883,7 @@ int run_graft(const GraftArgs& a) {
         const RadFileKV& kv = base.meta_at(i);
         const char* k = base.str(kv.key);
         if (a.strip_mtp && is_mtp_meta(k)) continue;
+        if (a.replace_dflash && is_dflash_meta(k)) continue;
         if (is_draft_meta(k)) continue;
         if (kv.type == RAD_P_INT) writer.meta_i(k, kv.v.i);
         else if (kv.type == RAD_KV_F64) writer.meta_f(k, kv.v.f);
@@ -702,6 +1034,16 @@ int run_graft(const GraftArgs& a) {
                     "got %d", ms, (int)want_dk, (int)lprog.drafter.kind);
             return RAD_E_FORMAT;
         }
+        for (size_t wi = 1; wi < lprog.weights.size(); ++wi) {
+            const WeightInfo& w = lprog.weights[wi];
+            if (w.alias_of || !w.source.starts_with("dflash.")) continue;
+            if (!result.find(w.source.c_str())) {
+                RAD_ERR("rad-graft-dflash2: post-seal lint at max_spec=%d missing declared "
+                        "weight '%s' in output container",
+                        ms, w.source.c_str());
+                return RAD_E_NOTFOUND;
+            }
+        }
     }
 
     if (::link(pending.path.c_str(), a.out_path.c_str()) != 0) {
@@ -751,14 +1093,17 @@ int main(int argc, char** argv) {
             const std::string v = rad_flag_value("rad-graft-dflash2", argc, argv, &i, "--head");
             if (v == "auto") a.head_mode = HeadMode::Auto;
             else if (v == "u2") a.head_mode = HeadMode::U2;
+            else if (v == "i8") a.head_mode = HeadMode::I8;
             else if (v == "shared") a.head_mode = HeadMode::Shared;
             else {
-                RAD_ERR("rad-graft-dflash2: unknown --head '%s' (expected auto|u2|shared)",
+                RAD_ERR("rad-graft-dflash2: unknown --head '%s' (expected auto|u2|i8|shared)",
                         v.c_str());
                 return 2;
             }
         } else if (arg == "--strip-mtp") {
             a.strip_mtp = true;
+        } else if (arg == "--replace-dflash") {
+            a.replace_dflash = true;
         } else if (arg == "--plan-only") {
             a.plan_only = true;
         } else if (arg == "--home") {

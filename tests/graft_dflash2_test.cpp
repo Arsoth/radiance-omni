@@ -667,7 +667,7 @@ TEST(rad_graft_dflash2_qwen4exp_tap_mode_hc_mean) {
         std::string log;
         const int rc = tiny::run(
             { RAD_GRAFT_DFLASH2_BIN, base_rad, "--draft", draft_unset, "--recipe", recipe,
-              "--head", "shared", "--strip-mtp", "--kernels", "libref", "-o", out_default },
+              "--head", "auto", "--strip-mtp", "--kernels", "libref", "-o", out_default },
             env, &log);
         if (rc != 0) std::fprintf(stderr, "rad-graft-dflash2 (default) failed:\n%s\n", log.c_str());
         REQUIRE_EQ(rc, 0);
@@ -676,6 +676,7 @@ TEST(rad_graft_dflash2_qwen4exp_tap_mode_hc_mean) {
         REQUIRE_EQ(out_f.open(out_default.c_str()), RAD_OK);
         CHECK_EQ(count_meta_key(out_f, "draft.dflash_config.tap_mode"), 0);
         CHECK(out_f.get_s("draft.dflash_config.tap_mode", nullptr) == nullptr);
+        CHECK(out_f.find("dflash.draft_head.weight") != nullptr);
     }
 
     /* 3. --tap-mode hc_mean cleanly overrides an existing config.json tap_mode without duplicates
@@ -684,7 +685,7 @@ TEST(rad_graft_dflash2_qwen4exp_tap_mode_hc_mean) {
         std::string log;
         const int rc = tiny::run(
             { RAD_GRAFT_DFLASH2_BIN, base_rad, "--draft", draft_a_xx, "--recipe", recipe,
-              "--tap-mode", "hc_mean", "--head", "shared", "--strip-mtp",
+              "--tap-mode", "hc_mean", "--head", "auto", "--strip-mtp",
               "--kernels", "libref", "-o", out_override },
             env, &log);
         if (rc != 0) std::fprintf(stderr, "rad-graft-dflash2 (override) failed:\n%s\n", log.c_str());
@@ -695,6 +696,7 @@ TEST(rad_graft_dflash2_qwen4exp_tap_mode_hc_mean) {
         CHECK_EQ(count_meta_key(out_f, "draft.dflash_config.tap_mode"), 1);
         CHECK_EQ(std::string(out_f.get_s("draft.dflash_config.tap_mode", "")),
                  std::string("hc_mean"));
+        CHECK(out_f.find("dflash.draft_head.weight") != nullptr);
     }
 
     /* 4. Unknown --tap-mode fails closed during declare/lint and publishes no output file. */
@@ -702,8 +704,758 @@ TEST(rad_graft_dflash2_qwen4exp_tap_mode_hc_mean) {
         std::string log;
         const int rc = tiny::run(
             { RAD_GRAFT_DFLASH2_BIN, base_rad, "--draft", draft_unset, "--recipe", recipe,
-              "--tap-mode", "bogus", "--head", "shared", "--strip-mtp",
+              "--tap-mode", "bogus", "--head", "auto", "--strip-mtp",
               "--kernels", "libref", "-o", out_bad },
+            env, &log);
+        CHECK(rc != 0);
+        struct stat st{};
+        CHECK(::lstat(out_bad.c_str(), &st) != 0);
+    }
+
+    /* 5. --head shared on qwen4exp (which always declares dflash.draft_head.weight) fails closed
+     *    instead of silently writing an unloadable container missing dflash.draft_head.weight. */
+    {
+        const std::string out_sh_fail = dir / "out_qwen4_shared_fail.rad";
+        std::string log;
+        const int rc = tiny::run(
+            { RAD_GRAFT_DFLASH2_BIN, base_rad, "--draft", draft_unset, "--recipe", recipe,
+              "--head", "shared", "--strip-mtp", "--kernels", "libref", "-o", out_sh_fail },
+            env, &log);
+        CHECK(rc != 0);
+        CHECK(log.find("dflash.draft_head.weight") != std::string::npos);
+        struct stat st{};
+        CHECK(::lstat(out_sh_fail.c_str(), &st) != 0);
+    }
+}
+
+namespace {
+
+RadEncoding i8_head_enc() {
+    RadEncoding e{};
+    rad_enc_clear(&e);
+    rad_enc_copy_str(e.scheme, "affine");
+    rad_enc_add_plane(&e, "codes", RAD_I8, 1, 1);
+    rad_enc_add_plane(&e, "scale", RAD_F16, 1, 128);
+    return e;
+}
+
+RadEncoding bad_rot_i8_head_enc() {
+    RadEncoding e{};
+    rad_enc_clear(&e);
+    rad_enc_copy_str(e.scheme, "affine");
+    rad_enc_copy_str(e.transform, "fwht128");
+    rad_enc_add_plane(&e, "codes", RAD_I8, 1, 1);
+    rad_enc_add_plane(&e, "scale", RAD_BF16, 1, 128);
+    return e;
+}
+
+/* Write a mistrallarge5 base .rad that ALREADY carries a prior DFlash drafter (weights +
+ * stale draft.* and dflash.* metadata + tokenizer.chat_template + RAD_VOCAB_IGNORE_MERGES). */
+bool write_base_rad_with_dflash(const std::string& path, const RadEncoding& dh_enc,
+                                int64_t dh_rows, bool add_shortlist) {
+    constexpr int64_t E = 128, FF = 256, V = 256, S = 3;
+    constexpr int64_t H_GDP = 2, DK = 128, DV = 64, CONV = 4, NH = 3;
+    RadWriter w;
+    if (w.begin(path.c_str()) != RAD_OK) return false;
+    w.set_arch("mistrallarge5");
+    w.set_model_name("tiny-nemochonk-replace-test");
+    w.set_quant("");
+    w.set_created_by("graft_dflash2_test");
+
+    w.meta_i("n_layers", 2);
+    w.meta_i("n_embd", E);
+    w.meta_i("n_head", 4);
+    w.meta_i("n_head_kv", 1);
+    w.meta_i("head_dim", 128);
+    w.meta_i("n_ff", FF);
+    w.meta_i("n_vocab", V);
+    w.meta_i("n_ctx_train", 4096);
+    w.meta_f("rms_eps", 1e-5);
+    w.meta_f("rope_theta", 10000.0);
+
+    w.meta_s("hybrid_layer_pattern", "M-");
+    w.meta_s("layer_naming_convention", "megatron");
+    w.meta_s("tied_embeddings", "0");
+    w.meta_s("nope", "nope");
+    w.meta_s("ffn_type", "squared_relu");
+    w.meta_s("squared_relu_tanh_clamp_scale", "16");
+    w.meta_s("unemb_logits_in_fp32", "1");
+    w.meta_s("ssmax_scaling", "0");
+    w.meta_s("lerope", "0");
+    w.meta_s("dsa.sharing", "off off");
+    w.meta_s("dsa.fp8_kv_cache", "1");
+    w.meta_s("moe.expert_parallel", "1");
+    w.meta_s("moe.route_every_n", "1");
+    w.meta_s("moe.first_k_dense_replace", "0");
+    w.meta_s("moe.num_experts", "4");
+    w.meta_s("moe.num_experts_per_tok", "2");
+    w.meta_s("moe.num_expert_groups", "1");
+    w.meta_s("moe.num_expert_groups_per_tok", "1");
+    w.meta_s("moe.routed_scale", "1.0");
+    w.meta_s("moe.expert_hidden_dim", "128");
+    w.meta_s("moe.num_shared_experts", "1");
+    w.meta_s("moe.expert_latent_dim", "128");
+    w.meta_s("moe.expert_latent_rms_norm", "1");
+    w.meta_s("moe.shortcut_moe_pos1", "1");
+    w.meta_s("moe.experts_fake_quant", "mxfp4");
+    w.meta_s("moe.renorm_strategy", "NORMALIZED_SIGMOID");
+    w.meta_s("moe.use_load_balancing_bias", "1");
+    w.meta_s("moe.router_bias_space", "score");
+    w.meta_s("gdp.n_qk_heads", std::to_string(H_GDP));
+    w.meta_s("gdp.n_v_heads", std::to_string(H_GDP));
+    w.meta_s("gdp.qk_head_dim", std::to_string(DK));
+    w.meta_s("gdp.v_head_dim", std::to_string(DV));
+    w.meta_s("gdp.conv_kernel_size", std::to_string(CONV));
+    w.meta_s("gdp.output_gate", "mamba2");
+    w.meta_s("gdp.decay.activation", "softplus");
+    w.meta_s("gdp.num_householder", std::to_string(NH));
+    w.meta_s("residual.wide_residual.num_residuals", std::to_string(S));
+    w.meta_s("residual.wide_residual.wide_embedding", "0");
+    w.meta_s("residual.wide_residual.write_init_scale", "0.01");
+    w.meta_s("residual.wide_residual.retention.init", "0.999");
+    w.meta_s("residual.wide_residual.retention.max_forget", "0.1");
+    /* Tokenizer chat template (must survive --replace-dflash verbatim). */
+    w.meta_s("tokenizer.chat_template", "{% for m in messages %}{{ m.content }}{% endfor %}");
+    /* Stale prior DFlash metadata (must be stripped by --replace-dflash). */
+    w.meta_s("draft.architectures", "DFlashDraftModel");
+    w.meta_s("draft.stale_v1_key", "legacy_v1_value");
+    w.meta_s("dflash.config_json", "{\"legacy\":1}");
+    w.meta_s("dflash.version", "1");
+
+    VocabBuild vb;
+    vb.kind = RAD_TOK_BPE;
+    vb.ignore_merges = true;
+    vb.tokens.resize((size_t)V);
+    for (int64_t i = 0; i < V; ++i) vb.tokens[(size_t)i] = "t" + std::to_string(i);
+    vb.bos = 0;
+    vb.eos = 1;
+    struct Sink : StringSink {
+        RadWriter& writer;
+        explicit Sink(RadWriter& ww) : writer(ww) {}
+        rad_stroff intern(std::string_view s) override { return writer.intern_string(s); }
+    } sink(w);
+    std::vector<uint8_t> vblob;
+    if (vocab_serialize(vb, sink, 0, vblob) != RAD_OK) return false;
+    if (w.set_vocab_section(vblob.data(), vblob.size()) != RAD_OK) return false;
+
+    constexpr int64_t z_dim  = H_GDP * DV;
+    constexpr int64_t conv_d = H_GDP * (DK + NH * (DK + DV));
+    constexpr int64_t in_d   = conv_d + z_dim;
+    constexpr int64_t ab_d   = H_GDP * (1 + NH);
+
+    struct WSpec {
+        std::string name;
+        RadEncoding enc;
+        std::vector<int64_t> shape;
+        int32_t layer;
+        uint8_t fill;
+    };
+    const RadEncoding bf16 = rad_enc_plain(RAD_BF16);
+    const RadEncoding f32  = rad_enc_plain(RAD_F32);
+    const RadEncoding i32  = rad_enc_plain(RAD_I32);
+
+    std::vector<WSpec> specs = {
+        { "token_embd.weight",               bf16, { V, E },         -1, 0x11 },
+        { "output.weight",                   bf16, { V, E },         -1, 0x2a },
+        { "output_read.logit",               f32,  { S },            -1, 0x00 },
+        { "output_norm.weight",              f32,  { E },            -1, 0x00 },
+        { "blk.0.attn_read.logit",           f32,  { S },             0, 0x00 },
+        { "blk.0.attn_read_norm.weight",     f32,  { E },             0, 0x00 },
+        { "blk.0.attn_write.write_logit",    f32,  { S },             0, 0x00 },
+        { "blk.0.attn_write.retention_logit", f32, { S },             0, 0x00 },
+        { "blk.0.gdp_in.weight",             bf16, { in_d, E },       0, 0x01 },
+        { "blk.0.gdp_ab.weight",             bf16, { ab_d, E },       0, 0x01 },
+        { "blk.0.gdp_conv1d.weight",         bf16, { conv_d, CONV },  0, 0x01 },
+        { "blk.0.gdp_a_log",                 f32,  { H_GDP },         0, 0x00 },
+        { "blk.0.gdp_dt.bias",               f32,  { H_GDP },         0, 0x00 },
+        { "blk.0.gdp_norm.weight",           f32,  { z_dim },         0, 0x00 },
+        { "blk.0.gdp_out.weight",            bf16, { E, z_dim },      0, 0x01 },
+        { "blk.1.ffn_read.logit",            f32,  { S },             1, 0x00 },
+        { "blk.1.ffn_read_norm.weight",      f32,  { E },             1, 0x00 },
+        { "blk.1.ffn_write.write_logit",     f32,  { S },             1, 0x00 },
+        { "blk.1.ffn_write.retention_logit", f32,  { S },             1, 0x00 },
+        { "blk.1.ffn_up.weight",             bf16, { FF, E },         1, 0x01 },
+        { "blk.1.ffn_down.weight",           bf16, { E, FF },         1, 0x01 },
+        /* Pre-existing DFlash weights (to be stripped/replaced under --replace-dflash). */
+        { "dflash.fc.weight",                bf16, { E, E },         -1, 0x33 },
+        { "dflash.stale_v1.weight",          bf16, { 16, E },        -1, 0x44 },
+        { "dflash.draft_head.weight",        dh_enc, { dh_rows, E }, -1, 0x6b },
+    };
+    if (add_shortlist) {
+        specs.push_back({ "dflash.draft_vocab.ids", i32, { dh_rows }, -1, 0x02 });
+    }
+
+    std::vector<int64_t> ids;
+    for (const WSpec& s : specs) {
+        RadWriter::Weight rw{};
+        rw.name = s.name;
+        rw.enc = s.enc;
+        rw.rank = (uint32_t)s.shape.size();
+        for (size_t d = 0; d < s.shape.size(); ++d) rw.shape[d] = s.shape[d];
+        rw.layer = s.layer;
+        const int64_t idx = w.add_weight(rw);
+        if (idx < 0) return false;
+        ids.push_back(idx);
+    }
+    if (w.seal() != RAD_OK) return false;
+    for (size_t i = 0; i < specs.size(); ++i) {
+        for (int k = 0; k < specs[i].enc.n_planes; ++k) {
+            const int64_t nb = w.plane_bytes(ids[i], k);
+            std::vector<uint8_t> data((size_t)nb, (uint8_t)(specs[i].fill ^ (uint8_t)(k * 19)));
+            if (w.write_plane(ids[i], k, 0, data.data(), nb) != RAD_OK) return false;
+        }
+    }
+    return w.finish() == RAD_OK;
+}
+
+/* Write a TensorFold-style non-causal block_readout DFlash2 drafter for mistrallarge5
+ * (m.df_tlwu == false -> o.use_target_head = true, so plugin NEVER declares dflash.draft_head). */
+bool write_tensorfold_draft_dir(const std::string& dir) {
+    constexpr int64_t E = 128, FF = 256, V = 256, NH = 4, NKV = 1, HD = 32;
+    constexpr int64_t SEL_RANK = 32, TAPS = 2, GRP = 16;
+    constexpr int64_t N_TAPS = 1; /* target_layer_ids = [0] (single block 0) */
+    constexpr int64_t CD = 2 * TAPS * (E / GRP);
+    if (mkdir(dir.c_str(), 0755) != 0) return false;
+
+    const std::string cfg =
+        "{\n"
+        "  \"architectures\": [\"DFlash2DraftModel\"],\n"
+        "  \"num_hidden_layers\": 1,\n"
+        "  \"hidden_size\": 128,\n"
+        "  \"intermediate_size\": 256,\n"
+        "  \"num_attention_heads\": 4,\n"
+        "  \"num_key_value_heads\": 1,\n"
+        "  \"head_dim\": 32,\n"
+        "  \"sliding_window\": 2048,\n"
+        "  \"use_sliding_window\": true,\n"
+        "  \"layer_types\": [\"sliding_attention\"],\n"
+        "  \"is_causal\": false,\n"
+        "  \"rms_norm_eps\": 1e-6,\n"
+        "  \"rope_theta\": 10000.0,\n"
+        "  \"dflash_config\": {\n"
+        "    \"block_size\": 8,\n"
+        "    \"mask_token_id\": 2,\n"
+        "    \"conv_kernel_size\": 2,\n"
+        "    \"conv_group_size\": 16,\n"
+        "    \"selector_rank\": 32,\n"
+        "    \"selector_top_k\": 16,\n"
+        "    \"tap_mode\": \"block_readout\",\n"
+        "    \"target_layer_ids\": [0]\n"
+        "  }\n"
+        "}\n";
+    if (!tiny::write_text(dir + "/config.json", cfg)) return false;
+
+    tiny::Rng rng(99);
+    auto mk = [&](std::string name, std::vector<int64_t> shape, float val = 0.05f) {
+        return tiny::noise(std::move(name), std::move(shape), rng, 0.02f, val, "BF16");
+    };
+    std::vector<tiny::Tensor> ts = {
+        mk("fc.weight",                                        { E, N_TAPS * E }),
+        mk("hidden_norm.weight",                               { E }, 1.0f),
+        mk("norm.weight",                                      { E }, 1.0f),
+        mk("candidate_selector.hidden_projection.weight",      { SEL_RANK, E }),
+        mk("candidate_selector.predecessor_codebook",          { V, SEL_RANK }),
+        mk("candidate_selector.successor_codebook",            { V, SEL_RANK }),
+        mk("layers.0.input_layernorm.weight",                  { E }, 1.0f),
+        mk("layers.0.post_attention_layernorm.weight",         { E }, 1.0f),
+        mk("layers.0.self_attn.q_norm.weight",                 { HD }, 1.0f),
+        mk("layers.0.self_attn.k_norm.weight",                 { HD }, 1.0f),
+        mk("layers.0.self_attn.q_proj.weight",                 { NH * HD, E }),
+        mk("layers.0.self_attn.k_proj.weight",                 { NKV * HD, E }),
+        mk("layers.0.self_attn.v_proj.weight",                 { NKV * HD, E }),
+        mk("layers.0.self_attn.o_proj.weight",                 { E, NH * HD }),
+        mk("layers.0.mlp.gate_proj.weight",                    { FF, E }),
+        mk("layers.0.mlp.up_proj.weight",                      { FF, E }),
+        mk("layers.0.mlp.down_proj.weight",                    { E, FF }),
+        mk("layers.0.attention_conv.kernel_projection.weight", { CD, E }),
+        mk("layers.0.attention_conv.base_kernel",              { 2, TAPS, E }),
+        mk("layers.0.mlp_conv.kernel_projection.weight",       { CD, E }),
+        mk("layers.0.mlp_conv.base_kernel",                    { 2, TAPS, E }),
+    };
+    return tiny::write_safetensors(dir + "/model.safetensors", ts);
+}
+
+/* Write a qwen4exp base .rad that already carries dflash.* (including a shortlisted or full
+ * dflash.draft_head.weight) to test fail-closed behavior on an arch that requires draft_head. */
+bool write_qwen4exp_base_with_dflash(const std::string& path, const RadEncoding& dh_enc,
+                                     int64_t dh_rows, bool add_shortlist) {
+    constexpr int64_t E = 128, HC = 4, HN = HC * E, LR = 64, V = 256;
+    constexpr int64_t NH = 4, NKV = 1, HD = 64, NFF = 128, NEXP = 2;
+    constexpr int64_t GDN_NK = 2, GDN_NV = 4, GDN_DK = 32, GDN_DV = 32, GDN_CONV = 4;
+    constexpr int64_t QKV_D = GDN_NK * GDN_DK * 2 + GDN_NV * GDN_DV;
+    constexpr int64_t V_D   = GDN_NV * GDN_DV;
+    constexpr int64_t AB_D  = GDN_NV * 2;
+
+    RadWriter w;
+    if (w.begin(path.c_str()) != RAD_OK) return false;
+    w.set_arch("qwen4exp");
+    w.set_model_name("tiny-qwen4exp-replace-test");
+    w.set_quant("");
+    w.set_created_by("graft_dflash2_test");
+
+    w.meta_i("n_layers", 2);
+    w.meta_i("n_embd", E);
+    w.meta_i("n_head", NH);
+    w.meta_i("n_head_kv", NKV);
+    w.meta_i("head_dim", HD);
+    w.meta_i("n_ff", NFF);
+    w.meta_i("n_vocab", V);
+    w.meta_i("n_ctx_train", 4096);
+    w.meta_f("rms_eps", 1e-6);
+    w.meta_f("rope_theta", 10000.0);
+
+    w.meta_s("full_attention_interval", "2");
+    w.meta_s("hc_count", std::to_string(HC));
+    w.meta_s("hc_lowrank", std::to_string(LR));
+    w.meta_s("hidden_act", "silu");
+    w.meta_s("layer_types", "linear_attention full_attention");
+    w.meta_s("linear_conv_kernel_dim", std::to_string(GDN_CONV));
+    w.meta_s("linear_key_head_dim", std::to_string(GDN_DK));
+    w.meta_s("linear_num_key_heads", std::to_string(GDN_NK));
+    w.meta_s("linear_num_value_heads", std::to_string(GDN_NV));
+    w.meta_s("linear_value_head_dim", std::to_string(GDN_DV));
+    w.meta_s("moe_intermediate_size", std::to_string(NFF));
+    w.meta_s("mtp_num_hidden_layers", "1");
+    w.meta_s("num_experts", std::to_string(NEXP));
+    w.meta_s("num_experts_per_tok", "1");
+    w.meta_s("output_gate_type", "sigmoid");
+    w.meta_s("partial_rotary_factor", "0.25");
+    w.meta_s("rope_parameters.partial_rotary_factor", "0.25");
+    w.meta_s("shared_expert_intermediate_size", std::to_string(NFF));
+    w.meta_s("dflash.stale_key", "drop_me");
+
+    struct WSpec {
+        std::string name;
+        RadEncoding enc;
+        std::vector<int64_t> shape;
+        int32_t layer;
+        uint8_t fill;
+    };
+    const RadEncoding bf16 = rad_enc_plain(RAD_BF16);
+    const RadEncoding f32  = rad_enc_plain(RAD_F32);
+    const RadEncoding i32  = rad_enc_plain(RAD_I32);
+
+    std::vector<WSpec> specs = {
+        { "token_embd.weight",               bf16, { V, E },          -1, 0x11 },
+        { "output.weight",                   bf16, { V, E },          -1, 0x3b },
+        { "output_hc_norm.weight",           bf16, { HN },            -1, 0x01 },
+        { "output_hc_down.weight",           bf16, { LR, HN },        -1, 0x01 },
+        { "output_hc_up.weight",             bf16, { HN, LR },        -1, 0x01 },
+        { "blk.0.attn_hc_norm.weight",       bf16, { HN },             0, 0x01 },
+        { "blk.0.attn_hc_down.weight",       bf16, { LR, HN },         0, 0x01 },
+        { "blk.0.attn_hc_up.weight",         bf16, { HN, LR },         0, 0x01 },
+        { "blk.0.attn_hc_inject.weight",     bf16, { HC, HN },         0, 0x01 },
+        { "blk.0.ssm_inz.weight",            bf16, { QKV_D + V_D, E }, 0, 0x01 },
+        { "blk.0.ssm_in_ba.weight",          bf16, { AB_D, E },        0, 0x01 },
+        { "blk.0.ssm_conv1d.weight",         bf16, { QKV_D, GDN_CONV }, 0, 0x01 },
+        { "blk.0.ssm_a_log",                 f32,  { GDN_NV },         0, 0x00 },
+        { "blk.0.ssm_dt.bias",               bf16, { GDN_NV },         0, 0x01 },
+        { "blk.0.ssm_norm.weight",           bf16, { GDN_DV },         0, 0x01 },
+        { "blk.0.ssm_out.weight",            bf16, { E, V_D },         0, 0x01 },
+        { "blk.0.ffn_hc_norm.weight",        bf16, { HN },             0, 0x01 },
+        { "blk.0.ffn_hc_down.weight",        bf16, { LR, HN },         0, 0x01 },
+        { "blk.0.ffn_hc_up.weight",          bf16, { HN, LR },         0, 0x01 },
+        { "blk.0.ffn_hc_inject.weight",      bf16, { HC, HN },         0, 0x01 },
+        { "blk.0.ffn_gate_inp.weight",       bf16, { NEXP, E },        0, 0x01 },
+        { "blk.0.ffn_gate_up_exps.0.weight", bf16, { 2 * NFF, E },     0, 0x01 },
+        { "blk.0.ffn_down_exps.0.weight",    bf16, { E, NFF },         0, 0x01 },
+        { "blk.0.ffn_gate_up_exps.1.weight", bf16, { 2 * NFF, E },     0, 0x01 },
+        { "blk.0.ffn_down_exps.1.weight",    bf16, { E, NFF },         0, 0x01 },
+        { "blk.0.ffn_gate_up_shexp.weight",  bf16, { 2 * NFF, E },     0, 0x01 },
+        { "blk.0.ffn_down_shexp.weight",     bf16, { E, NFF },         0, 0x01 },
+        { "blk.0.ffn_gate_inp_shexp.weight", bf16, { 1, E },           0, 0x01 },
+        { "blk.1.attn_hc_norm.weight",       bf16, { HN },             1, 0x01 },
+        { "blk.1.attn_hc_down.weight",       bf16, { LR, HN },         1, 0x01 },
+        { "blk.1.attn_hc_up.weight",         bf16, { HN, LR },         1, 0x01 },
+        { "blk.1.attn_hc_inject.weight",     bf16, { HC, HN },         1, 0x01 },
+        { "blk.1.attn_qg.weight",            bf16, { 2 * NH * HD, E }, 1, 0x01 },
+        { "blk.1.attn_k.weight",             bf16, { NKV * HD, E },    1, 0x01 },
+        { "blk.1.attn_v.weight",             bf16, { NKV * HD, E },    1, 0x01 },
+        { "blk.1.attn_q_norm.weight",        bf16, { HD },             1, 0x01 },
+        { "blk.1.attn_k_norm.weight",        bf16, { HD },             1, 0x01 },
+        { "blk.1.attn_output.weight",        bf16, { E, NH * HD },     1, 0x01 },
+        { "blk.1.ffn_hc_norm.weight",        bf16, { HN },             1, 0x01 },
+        { "blk.1.ffn_hc_down.weight",        bf16, { LR, HN },         1, 0x01 },
+        { "blk.1.ffn_hc_up.weight",          bf16, { HN, LR },         1, 0x01 },
+        { "blk.1.ffn_hc_inject.weight",      bf16, { HC, HN },         1, 0x01 },
+        { "blk.1.ffn_gate_inp.weight",       bf16, { NEXP, E },        1, 0x01 },
+        { "blk.1.ffn_gate_up_exps.0.weight", bf16, { 2 * NFF, E },     1, 0x01 },
+        { "blk.1.ffn_down_exps.0.weight",    bf16, { E, NFF },         1, 0x01 },
+        { "blk.1.ffn_gate_up_exps.1.weight", bf16, { 2 * NFF, E },     1, 0x01 },
+        { "blk.1.ffn_down_exps.1.weight",    bf16, { E, NFF },         1, 0x01 },
+        { "blk.1.ffn_gate_up_shexp.weight",  bf16, { 2 * NFF, E },     1, 0x01 },
+        { "blk.1.ffn_down_shexp.weight",     bf16, { E, NFF },         1, 0x01 },
+        { "blk.1.ffn_gate_inp_shexp.weight", bf16, { 1, E },           1, 0x01 },
+        { "dflash.fc.weight",                bf16, { E, E },          -1, 0x33 },
+        { "dflash.draft_head.weight",        dh_enc, { dh_rows, E },  -1, 0x6d },
+    };
+    if (add_shortlist) {
+        specs.push_back({ "dflash.draft_vocab.ids", i32, { dh_rows }, -1, 0x02 });
+    }
+
+    std::vector<int64_t> ids;
+    for (const WSpec& s : specs) {
+        RadWriter::Weight rw{};
+        rw.name = s.name;
+        rw.enc = s.enc;
+        rw.rank = (uint32_t)s.shape.size();
+        for (size_t d = 0; d < s.shape.size(); ++d) rw.shape[d] = s.shape[d];
+        rw.layer = s.layer;
+        const int64_t idx = w.add_weight(rw);
+        if (idx < 0) return false;
+        ids.push_back(idx);
+    }
+    if (w.seal() != RAD_OK) return false;
+    for (size_t i = 0; i < specs.size(); ++i) {
+        for (int k = 0; k < specs[i].enc.n_planes; ++k) {
+            const int64_t nb = w.plane_bytes(ids[i], k);
+            std::vector<uint8_t> data((size_t)nb, (uint8_t)(specs[i].fill ^ (uint8_t)(k * 13)));
+            if (w.write_plane(ids[i], k, 0, data.data(), nb) != RAD_OK) return false;
+        }
+    }
+    return w.finish() == RAD_OK;
+}
+
+}  /* namespace */
+
+TEST(rad_graft_dflash2_replace_dflash) {
+    tiny::TempDir dir("graft_replace_df2");
+    REQUIRE(dir.ok());
+    const std::string base_u2     = dir / "base_u2.rad";
+    const std::string base_i8     = dir / "base_i8.rad";
+    const std::string base_bad    = dir / "base_bad_enc.rad";
+    const std::string base_q4_sl  = dir / "base_q4_shortlist.rad";
+    const std::string draft_tlwu  = dir / "draft_tlwu";
+    const std::string draft_tf    = dir / "draft_tf";
+    const std::string draft_q4    = dir / "draft_q4";
+    const std::string recipe_nohd = dir / "no_head.recipe";
+    const std::string recipe_u2   = dir / "u2_head.recipe";
+    const std::string recipe_i8   = dir / "i8_head.recipe";
+
+    REQUIRE(write_base_rad_with_dflash(base_u2, u2_head_enc(), 256, false));
+    REQUIRE(write_base_rad_with_dflash(base_i8, i8_head_enc(), 256, false));
+    REQUIRE(write_base_rad_with_dflash(base_bad, bad_rot_i8_head_enc(), 256, false));
+    REQUIRE(write_qwen4exp_base_with_dflash(base_q4_sl, u2_head_enc(), 128, true));
+    REQUIRE(write_draft_dir(draft_tlwu));
+    REQUIRE(write_tensorfold_draft_dir(draft_tf));
+    REQUIRE(write_qwen4exp_draft_dir(draft_q4, nullptr, "[0]", 1));
+
+    const std::string linears_recipe =
+        "dflash.fc.weight                rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search\n"
+        "dflash.blk.*.attn_q.weight      rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search\n"
+        "dflash.blk.*.attn_k.weight      rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search\n"
+        "dflash.blk.*.attn_v.weight      rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search\n"
+        "dflash.blk.*.attn_output.weight rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search\n"
+        "dflash.blk.*.ffn_gate_up.weight rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search\n"
+        "dflash.blk.*.ffn_down.weight    rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search\n";
+    REQUIRE(tiny::write_text(recipe_nohd, linears_recipe));
+    REQUIRE(tiny::write_text(
+        recipe_u2,
+        "dflash.draft_head.weight        rtn codes=u2 zero=u8 group=128 scale=f16 rule=search\n" +
+        linears_recipe));
+    REQUIRE(tiny::write_text(
+        recipe_i8,
+        "dflash.draft_head.weight        rtn codes=i8 group=128 scale=f16 clamp=sym\n" +
+        linears_recipe));
+
+    const std::vector<std::string> env = {
+        "ROCR_VISIBLE_DEVICES=99",
+        "OMP_WAIT_POLICY=passive",
+        "OMP_NUM_THREADS=2",
+        std::string("RADIANCE_HOME=") + RAD_E2E_HOME,
+    };
+
+    /* 1a. Default (no --replace-dflash) MUST still fail closed when base contains dflash.*. */
+    {
+        const std::string out_fail = dir / "out_no_flag.rad";
+        std::string log;
+        const int rc = tiny::run(
+            { RAD_GRAFT_DFLASH2_BIN, base_u2, "--draft", draft_tlwu, "--recipe", recipe_u2,
+              "--head", "auto", "--kernels", "libref", "-o", out_fail },
+            env, &log);
+        CHECK(rc != 0);
+        CHECK(log.find("--replace-dflash") != std::string::npos);
+        struct stat st{};
+        CHECK(::lstat(out_fail.c_str(), &st) != 0);
+    }
+
+    /* 1b. --replace-dflash --head auto raw-copies full-vocab U2 dflash.draft_head.weight verbatim,
+     *     strips stale dflash.* weights/metadata + old draft.* metadata, and preserves trunk,
+     *     vocab flags, and tokenizer.chat_template. */
+    {
+        const std::string out_u2 = dir / "out_replace_u2.rad";
+        std::string log;
+        const int rc = tiny::run(
+            { RAD_GRAFT_DFLASH2_BIN, base_u2, "--draft", draft_tlwu, "--recipe", recipe_u2,
+              "--replace-dflash", "--head", "auto", "--kernels", "libref", "-o", out_u2 },
+            env, &log);
+        if (rc != 0) std::fprintf(stderr, "replace U2 failed:\n%s\n", log.c_str());
+        REQUIRE_EQ(rc, 0);
+        CHECK(log.find("stripped_dflash=3") != std::string::npos);
+
+        RadFile base_f, out_f;
+        REQUIRE_EQ(base_f.open(base_u2.c_str()), RAD_OK);
+        REQUIRE_EQ(out_f.open(out_u2.c_str()), RAD_OK);
+
+        CHECK(out_f.find("dflash.stale_v1.weight") == nullptr);
+        CHECK(out_f.get_s("dflash.config_json", nullptr) == nullptr);
+        CHECK(out_f.get_s("dflash.version", nullptr) == nullptr);
+        CHECK(out_f.get_s("draft.stale_v1_key", nullptr) == nullptr);
+        CHECK_EQ(std::string(out_f.get_s("draft.architectures", "")),
+                 std::string("DFlash2DraftModel"));
+        CHECK_EQ(std::string(out_f.get_s("tokenizer.chat_template", "")),
+                 std::string("{% for m in messages %}{{ m.content }}{% endfor %}"));
+
+        const VocabSection vs = out_f.vocab();
+        REQUIRE(static_cast<bool>(vs));
+        CHECK_EQ(vs.h->flags, (uint64_t)RAD_VOCAB_IGNORE_MERGES);
+
+        const RadFileEntry* b_dh = base_f.find("dflash.draft_head.weight");
+        const RadFileEntry* o_dh = out_f.find("dflash.draft_head.weight");
+        REQUIRE(b_dh != nullptr && o_dh != nullptr);
+        CHECK_EQ(out_f.encoding(*o_dh).plane[0].dtype, (uint32_t)RAD_U2);
+        CHECK_EQ(entry_bytes(base_f, *b_dh), entry_bytes(out_f, *o_dh));
+
+        const RadFileEntry* b_out = base_f.find("output.weight");
+        const RadFileEntry* o_out = out_f.find("output.weight");
+        REQUIRE(b_out != nullptr && o_out != nullptr);
+        CHECK_EQ(entry_bytes(base_f, *b_out), entry_bytes(out_f, *o_out));
+    }
+
+    /* 1c. --replace-dflash --head shared strips old dflash.draft_head.weight cleanly. */
+    {
+        const std::string out_sh = dir / "out_replace_shared.rad";
+        std::string log;
+        const int rc = tiny::run(
+            { RAD_GRAFT_DFLASH2_BIN, base_u2, "--draft", draft_tlwu, "--recipe", recipe_u2,
+              "--replace-dflash", "--head", "shared", "--kernels", "libref", "-o", out_sh },
+            env, &log);
+        if (rc != 0) std::fprintf(stderr, "replace shared failed:\n%s\n", log.c_str());
+        REQUIRE_EQ(rc, 0);
+
+        RadFile out_f;
+        REQUIRE_EQ(out_f.open(out_sh.c_str()), RAD_OK);
+        CHECK(out_f.find("dflash.draft_head.weight") == nullptr);
+        CHECK(out_f.find("dflash.stale_v1.weight") == nullptr);
+        CHECK(out_f.find("dflash.fc.weight") != nullptr);
+    }
+
+    /* 1d. --replace-dflash --head auto with TensorFold-style target-head drafter
+     *     (use_target_head=true) MUST cleanly strip old dflash.draft_head.weight! */
+    {
+        const std::string out_tf = dir / "out_replace_tf.rad";
+        std::string log;
+        const int rc = tiny::run(
+            { RAD_GRAFT_DFLASH2_BIN, base_u2, "--draft", draft_tf, "--recipe", recipe_u2,
+              "--replace-dflash", "--head", "auto", "--kernels", "libref", "-o", out_tf },
+            env, &log);
+        if (rc != 0) std::fprintf(stderr, "replace TensorFold failed:\n%s\n", log.c_str());
+        REQUIRE_EQ(rc, 0);
+
+        RadFile out_f;
+        REQUIRE_EQ(out_f.open(out_tf.c_str()), RAD_OK);
+        CHECK(out_f.find("dflash.draft_head.weight") == nullptr);
+        CHECK(out_f.find("dflash.stale_v1.weight") == nullptr);
+        CHECK(out_f.find("dflash.fc.weight") != nullptr);
+        CHECK_EQ(std::string(out_f.get_s("draft.dflash_config.tap_mode", "")),
+                 std::string("block_readout"));
+    }
+
+    /* 1e. Explicit --head u2 with TensorFold-style target-head drafter fails closed. */
+    {
+        const std::string out_tf_fail = dir / "out_replace_tf_u2_fail.rad";
+        std::string log;
+        const int rc = tiny::run(
+            { RAD_GRAFT_DFLASH2_BIN, base_u2, "--draft", draft_tf, "--recipe", recipe_u2,
+              "--replace-dflash", "--head", "u2", "--kernels", "libref", "-o", out_tf_fail },
+            env, &log);
+        CHECK(rc != 0);
+        struct stat st{};
+        CHECK(::lstat(out_tf_fail.c_str(), &st) != 0);
+    }
+
+    /* 2a & 2b. Base with Gemma-4-style I8 (i8*f16[1x128]) dflash.draft_head.weight:
+     *          raw-copied byte-for-byte under --head auto and --head i8. */
+    for (const char* mode : { "auto", "i8" }) {
+        const std::string out_i8 = dir / (std::string("out_replace_i8_") + mode + ".rad");
+        std::string log;
+        const int rc = tiny::run(
+            { RAD_GRAFT_DFLASH2_BIN, base_i8, "--draft", draft_tlwu, "--recipe", recipe_i8,
+              "--replace-dflash", "--head", mode, "--kernels", "libref", "-o", out_i8 },
+            env, &log);
+        if (rc != 0) std::fprintf(stderr, "replace I8 (%s) failed:\n%s\n", mode, log.c_str());
+        REQUIRE_EQ(rc, 0);
+
+        RadFile base_f, out_f;
+        REQUIRE_EQ(base_f.open(base_i8.c_str()), RAD_OK);
+        REQUIRE_EQ(out_f.open(out_i8.c_str()), RAD_OK);
+        const RadFileEntry* b_dh = base_f.find("dflash.draft_head.weight");
+        const RadFileEntry* o_dh = out_f.find("dflash.draft_head.weight");
+        REQUIRE(b_dh != nullptr && o_dh != nullptr);
+        CHECK_EQ(out_f.encoding(*o_dh).plane[0].dtype, (uint32_t)RAD_I8);
+        CHECK_EQ(entry_bytes(base_f, *b_dh), entry_bytes(out_f, *o_dh));
+    }
+
+    /* 2c. Explicit --head u2 against an I8-only base fails closed. */
+    {
+        std::string log;
+        const int rc = tiny::run(
+            { RAD_GRAFT_DFLASH2_BIN, base_i8, "--draft", draft_tlwu, "--recipe", recipe_u2,
+              "--replace-dflash", "--head", "u2", "--plan-only", "--kernels", "libref" },
+            env, &log);
+        CHECK(rc != 0);
+    }
+
+    /* 2d. Recipe mismatch (base has i8*f16[1x128], recipe requires u2*f16[1x128]-u8[1x128])
+     *     fails closed under --head auto instead of silently copying mismatched encoding. */
+    {
+        std::string log;
+        const int rc = tiny::run(
+            { RAD_GRAFT_DFLASH2_BIN, base_i8, "--draft", draft_tlwu, "--recipe", recipe_u2,
+              "--replace-dflash", "--head", "auto", "--plan-only", "--kernels", "libref" },
+            env, &log);
+        CHECK(rc != 0);
+        CHECK(log.find("does not match recipe rule") != std::string::npos);
+    }
+
+    /* 3a. Base with incompatible rotated encoding (i8*bf16[1x128]/fwht128) is NEVER copied:
+     *     under --head auto on mistrallarge5 it strips and falls back to shared target head,
+     *     while explicit --head i8 fails closed. */
+    {
+        const std::string out_fb = dir / "out_replace_bad_enc_fb.rad";
+        std::string log;
+        const int rc = tiny::run(
+            { RAD_GRAFT_DFLASH2_BIN, base_bad, "--draft", draft_tlwu, "--recipe", recipe_nohd,
+              "--replace-dflash", "--head", "auto", "--kernels", "libref", "-o", out_fb },
+            env, &log);
+        if (rc != 0) std::fprintf(stderr, "replace bad_enc fallback failed:\n%s\n", log.c_str());
+        REQUIRE_EQ(rc, 0);
+
+        RadFile out_f;
+        REQUIRE_EQ(out_f.open(out_fb.c_str()), RAD_OK);
+        CHECK(out_f.find("dflash.draft_head.weight") == nullptr);
+        CHECK(out_f.find("dflash.stale_v1.weight") == nullptr);
+
+        std::string log2;
+        const int rc2 = tiny::run(
+            { RAD_GRAFT_DFLASH2_BIN, base_bad, "--draft", draft_tlwu, "--recipe", recipe_nohd,
+              "--replace-dflash", "--head", "i8", "--plan-only", "--kernels", "libref" },
+            env, &log2);
+        CHECK(rc2 != 0);
+    }
+
+    /* 3b. Shortlisted dflash.draft_head.weight on qwen4exp (requires draft_head) fails closed. */
+    {
+        std::string log;
+        const int rc = tiny::run(
+            { RAD_GRAFT_DFLASH2_BIN, base_q4_sl, "--draft", draft_q4, "--recipe", recipe_u2,
+              "--replace-dflash", "--head", "auto", "--plan-only", "--kernels", "libref" },
+            env, &log);
+        CHECK(rc != 0);
+    }
+}
+
+TEST(rad_graft_dflash2_mask_embedding_guard) {
+    tiny::TempDir dir("graft_mask_emb_guard");
+    REQUIRE(dir.ok());
+    const std::string base_rad      = dir / "base.rad";
+    const std::string draft_sidecar = dir / "draft_sidecar";
+    const std::string draft_inline  = dir / "draft_inline";
+    const std::string draft_extra   = dir / "draft_extra";
+    const std::string recipe        = dir / "graft.recipe";
+
+    REQUIRE(write_base_rad(base_rad));
+    REQUIRE(tiny::write_text(
+        recipe,
+        "dflash.fc.weight                rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search\n"
+        "dflash.blk.*.attn_q.weight      rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search\n"
+        "dflash.blk.*.attn_k.weight      rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search\n"
+        "dflash.blk.*.attn_v.weight      rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search\n"
+        "dflash.blk.*.attn_output.weight rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search\n"
+        "dflash.blk.*.ffn_gate_up.weight rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search\n"
+        "dflash.blk.*.ffn_down.weight    rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search\n"));
+
+    tiny::Rng rng(123);
+
+    /* Case 1: Separate mask_embedding.safetensors sidecar (like DominicVonk). */
+    REQUIRE(write_draft_dir(draft_sidecar));
+    {
+        std::vector<tiny::Tensor> me = {
+            tiny::noise("mask_embedding", { 128 }, rng, 0.05f, 0.1f, "BF16"),
+        };
+        REQUIRE(tiny::write_safetensors(draft_sidecar + "/mask_embedding.safetensors", me));
+    }
+
+    /* Case 2: Unconsumed mask_embedding tensor embedded directly inside model.safetensors. */
+    REQUIRE(write_draft_dir(draft_inline));
+    {
+        constexpr int64_t E = 128, FF = 256, V = 256, NH = 4, NKV = 1, HD = 32;
+        constexpr int64_t SEL_RANK = 32, TAPS = 2, GRP = 16, N_TAPS = 2;
+        constexpr int64_t CD = 2 * TAPS * (E / GRP);
+        auto mk = [&](std::string name, std::vector<int64_t> shape, float val = 0.05f) {
+            return tiny::noise(std::move(name), std::move(shape), rng, 0.02f, val, "BF16");
+        };
+        std::vector<tiny::Tensor> ts = {
+            mk("mask_embedding",                                   { E }, 0.5f),
+            mk("fc.weight",                                        { E, N_TAPS * E }),
+            mk("hidden_norm.weight",                               { E }, 1.0f),
+            mk("norm.weight",                                      { E }, 1.0f),
+            mk("candidate_selector.hidden_projection.weight",      { SEL_RANK, E }),
+            mk("candidate_selector.predecessor_codebook",          { V, SEL_RANK }),
+            mk("candidate_selector.successor_codebook",            { V, SEL_RANK }),
+            mk("layers.0.input_layernorm.weight",                  { E }, 1.0f),
+            mk("layers.0.post_attention_layernorm.weight",         { E }, 1.0f),
+            mk("layers.0.self_attn.q_norm.weight",                 { HD }, 1.0f),
+            mk("layers.0.self_attn.k_norm.weight",                 { HD }, 1.0f),
+            mk("layers.0.self_attn.q_proj.weight",                 { NH * HD, E }),
+            mk("layers.0.self_attn.k_proj.weight",                 { NKV * HD, E }),
+            mk("layers.0.self_attn.v_proj.weight",                 { NKV * HD, E }),
+            mk("layers.0.self_attn.o_proj.weight",                 { E, NH * HD }),
+            mk("layers.0.mlp.gate_proj.weight",                    { FF, E }),
+            mk("layers.0.mlp.up_proj.weight",                      { FF, E }),
+            mk("layers.0.mlp.down_proj.weight",                    { E, FF }),
+            mk("layers.0.attention_conv.kernel_projection.weight", { CD, E }),
+            mk("layers.0.attention_conv.base_kernel",              { 2, TAPS, E }),
+            mk("layers.0.mlp_conv.kernel_projection.weight",       { CD, E }),
+            mk("layers.0.mlp_conv.base_kernel",                    { 2, TAPS, E }),
+        };
+        REQUIRE(tiny::write_safetensors(draft_inline + "/model.safetensors", ts));
+    }
+
+    /* Case 3: Unindexed auxiliary safetensors file carrying model.mask_embedding.weight. */
+    REQUIRE(write_draft_dir(draft_extra));
+    {
+        std::vector<tiny::Tensor> aux = {
+            tiny::noise("model.mask_embedding.weight", { 128 }, rng, 0.05f, 0.1f, "BF16"),
+        };
+        REQUIRE(tiny::write_safetensors(draft_extra + "/aux_weights.safetensors", aux));
+    }
+
+    const std::vector<std::string> env = {
+        "ROCR_VISIBLE_DEVICES=99",
+        "OMP_WAIT_POLICY=passive",
+        "OMP_NUM_THREADS=2",
+        std::string("RADIANCE_HOME=") + RAD_E2E_HOME,
+    };
+
+    for (const std::string& d : { draft_sidecar, draft_inline, draft_extra }) {
+        std::string log;
+        const int rc = tiny::run(
+            { RAD_GRAFT_DFLASH2_BIN, base_rad, "--draft", d, "--recipe", recipe,
+              "--head", "shared", "--strip-mtp", "--plan-only", "--kernels", "libref" },
+            env, &log);
+        CHECK(rc != 0);
+        CHECK(log.find("mask_embedding") != std::string::npos);
+        CHECK(log.find("rad_block_dflash2") != std::string::npos);
+    }
+
+    /* Full graft (not just --plan-only) must also fail closed and publish no file. */
+    {
+        const std::string out_bad = dir / "out_mask_emb_fail.rad";
+        std::string log;
+        const int rc = tiny::run(
+            { RAD_GRAFT_DFLASH2_BIN, base_rad, "--draft", draft_sidecar, "--recipe", recipe,
+              "--head", "shared", "--strip-mtp", "--kernels", "libref", "-o", out_bad },
             env, &log);
         CHECK(rc != 0);
         struct stat st{};
