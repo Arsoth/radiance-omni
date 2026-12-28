@@ -144,15 +144,6 @@ std::string normalize_rel_path(std::string_view raw) {
 }
 
 #ifdef _WIN32
-std::wstring sym_utf8_to_wide(std::string_view s) {
-  if (s.empty()) return {};
-  const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-  if (n <= 0) return {};
-  std::wstring w(static_cast<size_t>(n), L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-  return w;
-}
-
 std::wstring sym_canonical_handle_path(HANDLE h) {
   wchar_t wout[4096];
   const DWORD n = GetFinalPathNameByHandleW(

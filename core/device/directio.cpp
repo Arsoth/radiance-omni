@@ -167,8 +167,8 @@ std::wstring dio_utf8_to_wide(const char* path) {
     return w;
 }
 
-int dio_win_open_handle(const char* path, DWORD access, bool want_create, bool want_trunc,
-                        bool want_direct, bool nofollow, DWORD* err_out) {
+int dio_win_open_handle(const char* path, DWORD access, bool want_create, bool want_excl,
+                        bool want_trunc, bool want_direct, bool nofollow, DWORD* err_out) {
     const std::wstring wpath = dio_utf8_to_wide(path);
     if (wpath.empty()) { if (err_out) *err_out = ERROR_INVALID_PARAMETER; return -1; }
     access |= FILE_READ_ATTRIBUTES;
@@ -180,7 +180,9 @@ int dio_win_open_handle(const char* path, DWORD access, bool want_create, bool w
      * verifying the target is not a reparse point (avoids clobbering symlinks). */
     DWORD disp = OPEN_EXISTING;
     bool deferred_trunc = false;
-    if (nofollow && want_trunc) {
+    if (want_create && want_excl) {
+        disp = CREATE_NEW;
+    } else if (nofollow && want_trunc) {
         disp = want_create ? OPEN_ALWAYS : OPEN_EXISTING;
         deferred_trunc = true;
     } else if (want_create && want_trunc) {
@@ -250,12 +252,12 @@ int DirectFile::open(const char* path, int flags) {
     const bool nofollow    = (flags & RAD_DIO_NOFOLLOW) != 0;
 
     DWORD err = 0;
-    fd_ = dio_win_open_handle(path, access, want_create, want_trunc, want_direct, nofollow, &err);
+    fd_ = dio_win_open_handle(path, access, want_create, false, want_trunc, want_direct, nofollow, &err);
     direct_ = want_direct && fd_ >= 0;
     if (want_direct && fd_ < 0 && (flags & RAD_DIO_ALLOW_BUFFERED) &&
         err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND &&
         err != ERROR_CANT_RESOLVE_FILENAME) {
-        fd_ = dio_win_open_handle(path, access, want_create, want_trunc, false, nofollow, &err);
+        fd_ = dio_win_open_handle(path, access, want_create, false, want_trunc, false, nofollow, &err);
         direct_ = false;
         if (fd_ >= 0)
             RAD_WARN("directio: %s could not open with FILE_FLAG_NO_BUFFERING; opened buffered.",
@@ -306,11 +308,11 @@ int DirectFile::open_named(const char* path, int flags) {
     const bool want_direct = (flags & RAD_DIO_BUFFERED) == 0;
 #ifdef _WIN32
     DWORD err = 0;
-    fd_ = dio_win_open_handle(path, GENERIC_READ | GENERIC_WRITE, CREATE_NEW, want_direct, true, &err);
+    fd_ = dio_win_open_handle(path, GENERIC_READ | GENERIC_WRITE, true, true, false, want_direct, true, &err);
     direct_ = want_direct && fd_ >= 0;
     if (want_direct && fd_ < 0 && err != ERROR_FILE_EXISTS && err != ERROR_ALREADY_EXISTS &&
         (flags & RAD_DIO_ALLOW_BUFFERED)) {
-        fd_ = dio_win_open_handle(path, GENERIC_READ | GENERIC_WRITE, CREATE_NEW, false, true, &err);
+        fd_ = dio_win_open_handle(path, GENERIC_READ | GENERIC_WRITE, true, true, false, false, true, &err);
         direct_ = false;
     }
     if (fd_ < 0) {

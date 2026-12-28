@@ -873,6 +873,7 @@ ssize_t rad_win_write(int fd, const void* buf, size_t count) {
     return static_cast<ssize_t>(_write(fd, buf, want));
 }
 
+extern "C++" {
 namespace {
 struct FlockRec {
     int      mode = 0;
@@ -891,6 +892,7 @@ std::unordered_map<int, FlockRec>& flock_state_map() {
 constexpr DWORD kFlockOffLo = 0xFFFFFFFFu;
 constexpr DWORD kFlockOffHi = 0x7FFFFFFFu;
 }  /* namespace */
+}  /* extern "C++" */
 
 int rad_win_close(int fd) {
     {
@@ -1745,6 +1747,7 @@ int rad_win_nanosleep(const struct timespec* req, struct timespec* rem) {
     return 0;
 }
 
+extern "C++" {
 namespace {
 struct RadWinThreadRec {
     HANDLE h = nullptr;
@@ -1765,7 +1768,10 @@ std::unordered_map<DWORD, RadWinThreadRec>& pthread_table() {
     static auto* tbl = new std::unordered_map<DWORD, RadWinThreadRec>();
     return *tbl;
 }
+}  /* namespace */
+}  /* extern "C++" */
 
+namespace {
 unsigned __stdcall rad_win_thread_trampoline(void* raw) {
     RadWinThreadStart* st = static_cast<RadWinThreadStart*>(raw);
     auto fn = st->fn;
