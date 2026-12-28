@@ -202,7 +202,7 @@ namespace {
 std::string hfget_beside_this_binary() {
     std::error_code ec;
     const fs::path exe = fs::read_symlink("/proc/self/exe", ec);
-    return (exe.parent_path() / ".." / "libexec" / "radiance" / "hfget.sh").lexically_normal();
+    return (exe.parent_path() / ".." / "libexec" / "radiance" / "hfget.sh").lexically_normal().string();
 }
 
 bool on_path(const char* tool) {

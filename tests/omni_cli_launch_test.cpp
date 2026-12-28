@@ -411,13 +411,17 @@ TEST(existing_disk_files_enforce_omni_magic_and_file_type) {
     REQUIRE(std::filesystem::create_directory(dir_omni));
     const std::string enotdir_path = valid_path + "/child.omni";
 
+    std::vector<std::string> bad_list = { sym_rad.string(), sym_dangling.string(), bad_ver,
+                                          fake_txt, empty_f, short_f, dir_omni.string(),
+                                          enotdir_path };
+#ifndef _WIN32
     /* FIFO named pipe.omni: must fail cleanly WITHOUT blocking open()/read(). */
     const auto fifo_omni = tmp.dir / "pipe.omni";
     REQUIRE_EQ(::mkfifo(fifo_omni.c_str(), 0600), 0);
+    bad_list.push_back(fifo_omni.string());
+#endif
 
-    for (const std::string& bad : { sym_rad.string(), sym_dangling.string(), bad_ver, fake_txt,
-                                    empty_f, short_f, dir_omni.string(), enotdir_path,
-                                    fifo_omni.string() }) {
+    for (const std::string& bad : bad_list) {
         const auto req = parse_vec({ "radiance", bad });
         REQUIRE(req.action == fleet::CliAction::DirectOmni);
         fleet::FleetConfig fc;

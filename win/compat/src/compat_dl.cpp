@@ -90,33 +90,60 @@ HMODULE try_load_one(const std::string& path_utf8, DWORD* out_err) {
     return h;
 }
 
+HMODULE try_noload_one(const std::string& path_utf8, DWORD* out_err) {
+    std::string norm = path_utf8;
+    for (char& c : norm) if (c == '/') c = '\\';
+    const std::wstring wpath = utf8_to_wide(norm.c_str());
+    if (wpath.empty()) {
+        if (out_err) *out_err = ERROR_INVALID_PARAMETER;
+        return nullptr;
+    }
+    HMODULE h = nullptr;
+    if (GetModuleHandleExW(0, wpath.c_str(), &h)) return h;
+    /* Also try basename in case caller passed a differently-normalized path to a loaded DLL. */
+    const size_t sep = norm.find_last_of('\\');
+    if (sep != std::string::npos && sep + 1 < norm.size()) {
+        const std::wstring wbase = utf8_to_wide(norm.c_str() + sep + 1);
+        if (!wbase.empty() && GetModuleHandleExW(0, wbase.c_str(), &h)) return h;
+    }
+    if (out_err) *out_err = GetLastError();
+    return nullptr;
+}
+
 }  /* namespace */
 
 extern "C" {
 
 void* dlopen(const char* filename, int flags) {
-    (void)flags;
     g_dl_has_err = false;
     if (!filename) {
-        HMODULE h = GetModuleHandleW(nullptr);
-        if (!h) set_dl_err_win("GetModuleHandleW", nullptr, GetLastError());
+        HMODULE h = nullptr;
+        if (!GetModuleHandleExW(0, nullptr, &h)) {
+            set_dl_err_win("GetModuleHandleExW", nullptr, GetLastError());
+            return nullptr;
+        }
         return reinterpret_cast<void*>(h);
     }
 
+    const bool noload = (flags & RTLD_NOLOAD) != 0;
+    auto probe = [&](const std::string& p, DWORD* e) -> HMODULE {
+        return noload ? try_noload_one(p, e) : try_load_one(p, e);
+    };
+
     DWORD err = 0;
-    HMODULE h = try_load_one(filename, &err);
+    HMODULE h = probe(filename, &err);
     if (!h) {
         /* Fallback: if caller passed a `.so` path (e.g. legacy test or config), try `.dll`. */
         const std::string p(filename);
         if (p.size() > 3 && p.compare(p.size() - 3, 3, ".so") == 0) {
             const std::string dll = p.substr(0, p.size() - 3) + ".dll";
             DWORD err2 = 0;
-            h = try_load_one(dll, &err2);
+            h = probe(dll, &err2);
             if (!h) err = err2;
         }
     }
     if (!h) {
-        set_dl_err_win("LoadLibraryW", filename, err);
+        set_dl_err_win(noload ? "GetModuleHandleExW" : "LoadLibraryW", filename, err);
         return nullptr;
     }
     return reinterpret_cast<void*>(h);

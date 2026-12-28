@@ -92,8 +92,7 @@ jobs:
             omni_tools_test `
             kernel_table_selftest `
             rad_suite_core `
-            rad_suite_format `
-            -- -k 20
+            rad_suite_format
 
       - name: Smoke-test radiance.exe, tools, and plugin schema dumps
         shell: pwsh
