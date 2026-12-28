@@ -4,6 +4,8 @@
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#undef near
+#undef far
 
 #ifndef SHUT_RD
 #define SHUT_RD   SD_RECEIVE

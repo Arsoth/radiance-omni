@@ -27,6 +27,8 @@
 #include <unistd.h>
 #ifdef _WIN32
 #include <windows.h>
+#undef near
+#undef far
 #endif
 
 namespace rad {

@@ -28,6 +28,11 @@
 #ifndef _CRT_NONSTDC_NO_DEPRECATE
 #define _CRT_NONSTDC_NO_DEPRECATE
 #endif
+/* Suppress UCRT's legacy 32-bit non-underscored POSIX names (read/write/lseek/open/close/stat)
+ * so our 64-bit POSIX shims in unistd.h / fcntl.h / sys/stat.h are selected unambiguously. */
+#ifndef _CRT_DECLARE_NONSTDC_NAMES
+#define _CRT_DECLARE_NONSTDC_NAMES 0
+#endif
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
 #endif
@@ -93,6 +98,9 @@ typedef unsigned int mode_t;
 #ifndef SIGUSR2
 #define SIGUSR2 12
 #endif
+#ifndef SIGXCPU
+#define SIGXCPU 24
+#endif
 
 /* Ensure errno values used across core/ exist on UCRT. */
 #ifndef ELOOP
@@ -129,6 +137,7 @@ int     rad_win_rename(const char* oldpath, const char* newpath);
 int     rad_win_unlink(const char* path);
 int     rad_win_kill(pid_t pid, int sig);
 int     rad_win_clock_gettime(int clk_id, struct timespec* tp);
+int     rad_win_nanosleep(const struct timespec* req, struct timespec* rem);
 
 #ifdef __cplusplus
 }
@@ -183,6 +192,20 @@ static inline int kill(pid_t pid, int sig) {
 static inline int clock_gettime(int clk_id, struct timespec* tp) {
     return rad_win_clock_gettime(clk_id, tp);
 }
+static inline int nanosleep(const struct timespec* req, struct timespec* rem) {
+    return rad_win_nanosleep(req, rem);
+}
+
+/* 64-bit stdio / string / CRT helpers replacing UCRT's suppressed non-stdc names. */
+static inline int     fileno(FILE* f) { return _fileno(f); }
+static inline FILE*   fdopen(int fd, const char* mode) { return _fdopen(fd, mode); }
+static inline FILE*   popen(const char* cmd, const char* mode) { return _popen(cmd, mode); }
+static inline int     pclose(FILE* f) { return _pclose(f); }
+static inline off_t   ftello(FILE* f) { return (off_t)_ftelli64(f); }
+static inline int     fseeko(FILE* f, off_t off, int whence) { return _fseeki64(f, (long long)off, whence); }
+static inline char*   strdup(const char* s) { return _strdup(s); }
+static inline int     putenv(const char* s) { return _putenv(s); }
+static inline void    tzset(void) { _tzset(); }
 
 /* dprintf variadic forwarding macro-free wrapper */
 #define dprintf rad_win_dprintf
@@ -190,6 +213,8 @@ static inline int clock_gettime(int clk_id, struct timespec* tp) {
 /* Provide strcasecmp / strncasecmp even when <strings.h> is not explicitly included. */
 static inline int strcasecmp(const char* a, const char* b) { return _stricmp(a, b); }
 static inline int strncasecmp(const char* a, const char* b, size_t n) { return _strnicmp(a, b, n); }
+static inline int stricmp(const char* a, const char* b) { return _stricmp(a, b); }
+static inline int strnicmp(const char* a, const char* b, size_t n) { return _strnicmp(a, b, n); }
 
 #endif /* _WIN32 */
 #endif /* RAD_WIN_PRELUDE_H */

@@ -55,6 +55,23 @@
 #define AT_FDCWD (-100)
 #endif
 
+#ifndef POSIX_FADV_NORMAL
+#define POSIX_FADV_NORMAL     0
+#define POSIX_FADV_RANDOM     1
+#define POSIX_FADV_SEQUENTIAL 2
+#define POSIX_FADV_WILLNEED   3
+#define POSIX_FADV_DONTNEED   4
+#define POSIX_FADV_NOREUSE    5
+#endif
+
+static inline int posix_fadvise(int fd, off_t offset, off_t len, int advice) {
+    (void)fd;
+    (void)offset;
+    (void)len;
+    (void)advice;
+    return 0;
+}
+
 #ifdef __cplusplus
 extern "C" {
 #endif

@@ -1950,7 +1950,7 @@ int omni_patch_recover(const std::string& target_omni_path, OmniPatchRecoverResu
         for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
             const std::string fn = entry.path().filename().string();
             if (fn.rfind(tmp_prefix, 0) == 0) {
-                if (::unlink(entry.path().c_str()) == 0) ++cleaned_tmps;
+                if (::unlink(entry.path().string().c_str()) == 0) ++cleaned_tmps;
             }
         }
     }

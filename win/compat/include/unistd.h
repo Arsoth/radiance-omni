@@ -35,6 +35,10 @@
 #define _SC_OPEN_MAX          4
 #endif
 
+#ifndef AT_FDCWD
+#define AT_FDCWD (-100)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -92,6 +96,14 @@ static inline ssize_t readlink(const char* path, char* buf, size_t bufsiz) {
     return rad_win_readlink(path, buf, bufsiz);
 }
 static inline int link(const char* oldpath, const char* newpath) {
+    return rad_win_link(oldpath, newpath);
+}
+static inline int linkat(int olddirfd, const char* oldpath, int newdirfd, const char* newpath,
+                         int flags) {
+    if (olddirfd != AT_FDCWD || newdirfd != AT_FDCWD || flags != 0) {
+        errno = ENOSYS;
+        return -1;
+    }
     return rad_win_link(oldpath, newpath);
 }
 static inline int symlink(const char* target, const char* linkpath) {

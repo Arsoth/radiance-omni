@@ -46,6 +46,8 @@
 #endif
 #ifdef _WIN32
 #include <windows.h>
+#undef near
+#undef far
 #include "sysinfo_win32.h"
 #endif
 #include <unistd.h>
@@ -4532,7 +4534,7 @@ int Fleet::run() {
                 if (match && pid > 0 && pid <= (long long)INT_MAX &&
                     kill((pid_t)pid, 0) != 0 && errno == ESRCH) {
                     struct stat st{};
-                    if (::lstat(it->path().c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+                    if (::lstat(it->path().string().c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
                         st.st_uid == ::geteuid()) {
                         std::error_code rec;
                         fs::remove(it->path(), rec);

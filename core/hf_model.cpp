@@ -1105,7 +1105,7 @@ bool path_creatable_or_writable(const fs::path& p) {
     fs::path cur = p;
     while (!cur.empty()) {
         if (fs::exists(cur, ec))
-            return ::access(cur.c_str(), W_OK | X_OK) == 0;
+            return ::access(cur.string().c_str(), W_OK | X_OK) == 0;
         const fs::path parent = cur.parent_path();
         if (parent == cur) break;
         cur = parent;
@@ -1126,7 +1126,7 @@ std::string strip_trailing_slashes(const char* p) {
 bool safe_tmp_fallback_dir(const fs::path& base, const fs::path& target) {
     const uid_t me = ::geteuid();
     struct stat bst{};
-    if (::stat(base.c_str(), &bst) != 0 || !S_ISDIR(bst.st_mode)) return false;
+    if (::stat(base.string().c_str(), &bst) != 0 || !S_ISDIR(bst.st_mode)) return false;
     const bool base_trusted = (bst.st_uid == me) ||
                               (bst.st_uid == 0 && (bst.st_mode & S_ISVTX) != 0);
     if (!base_trusted) return false;
@@ -1134,12 +1134,12 @@ bool safe_tmp_fallback_dir(const fs::path& base, const fs::path& target) {
     bool checked_writable = false;
     while (!cur.empty() && cur != base) {
         struct stat st{};
-        if (::lstat(cur.c_str(), &st) == 0) {
+        if (::lstat(cur.string().c_str(), &st) == 0) {
             if (!S_ISDIR(st.st_mode) || st.st_uid != me ||
                 (st.st_mode & (S_IWGRP | S_IWOTH)) != 0)
                 return false;
             if (!checked_writable) {
-                if (::access(cur.c_str(), W_OK | X_OK) != 0) return false;
+                if (::access(cur.string().c_str(), W_OK | X_OK) != 0) return false;
                 checked_writable = true;
             }
         } else if (errno != ENOENT) {
@@ -1149,7 +1149,7 @@ bool safe_tmp_fallback_dir(const fs::path& base, const fs::path& target) {
         if (parent == cur) break;
         cur = parent;
     }
-    return checked_writable || ::access(base.c_str(), W_OK | X_OK) == 0;
+    return checked_writable || ::access(base.string().c_str(), W_OK | X_OK) == 0;
 }
 
 /* Create a private 0700 directory (if absent) and verify with lstat() that it is a non-symlink

@@ -46,6 +46,10 @@
 #define S_IRWXO 0007u
 #endif
 
+#ifndef S_ISVTX
+#define S_ISVTX 01000u
+#endif
+
 struct stat {
     uint64_t        st_dev;
     uint64_t        st_ino;

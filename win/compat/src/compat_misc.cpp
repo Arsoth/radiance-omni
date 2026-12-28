@@ -42,6 +42,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 extern "C" BOOLEAN WINAPI SystemFunction036(PVOID RandomBuffer, ULONG RandomBufferLength);
@@ -1418,6 +1419,163 @@ void rewinddir(DIR* dirp) {
 }
 
 /* ------------------------------------------------------------------ pthread / sched / resource / random */
+
+int rad_win_nanosleep(const struct timespec* req, struct timespec* rem) {
+    (void)rem;
+    if (!req || req->tv_sec < 0 || req->tv_nsec < 0 || req->tv_nsec >= 1000000000L) {
+        errno = EINVAL;
+        return -1;
+    }
+    const int64_t total_100ns = static_cast<int64_t>(req->tv_sec) * 10000000LL +
+                                (static_cast<int64_t>(req->tv_nsec) + 99LL) / 100LL;
+    if (total_100ns <= 0) return 0;
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr,
+                                          CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                          TIMER_ALL_ACCESS);
+    if (!timer) timer = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+    if (timer) {
+        LARGE_INTEGER due{};
+        due.QuadPart = -total_100ns;
+        if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+            WaitForSingleObject(timer, INFINITE);
+            CloseHandle(timer);
+            return 0;
+        }
+        CloseHandle(timer);
+    }
+    const DWORD ms = static_cast<DWORD>((total_100ns + 9999LL) / 10000LL);
+    Sleep(ms > 0 ? ms : 1u);
+    return 0;
+}
+
+namespace {
+struct RadWinThreadRec {
+    HANDLE h = nullptr;
+    void*  retval = nullptr;
+};
+struct RadWinThreadStart {
+    void* (*fn)(void*) = nullptr;
+    void*  arg = nullptr;
+    bool   detached = false;
+};
+
+std::mutex& pthread_table_mu() {
+    static std::mutex mu;
+    return mu;
+}
+std::unordered_map<DWORD, RadWinThreadRec>& pthread_table() {
+    static std::unordered_map<DWORD, RadWinThreadRec> tbl;
+    return tbl;
+}
+
+unsigned __stdcall rad_win_thread_trampoline(void* raw) {
+    RadWinThreadStart* st = static_cast<RadWinThreadStart*>(raw);
+    auto fn = st->fn;
+    void* arg = st->arg;
+    const bool detached = st->detached;
+    delete st;
+    void* ret = fn(arg);
+    if (!detached) {
+        const DWORD tid = GetCurrentThreadId();
+        std::lock_guard<std::mutex> lk(pthread_table_mu());
+        auto it = pthread_table().find(tid);
+        if (it != pthread_table().end()) it->second.retval = ret;
+    }
+    return 0;
+}
+}  /* namespace */
+
+int rad_win_pthread_attr_init(pthread_attr_t* attr) {
+    if (!attr) return EINVAL;
+    attr->stacksize = 8u << 20;
+    attr->detachstate = PTHREAD_CREATE_JOINABLE;
+    return 0;
+}
+
+int rad_win_pthread_attr_destroy(pthread_attr_t* attr) {
+    return attr ? 0 : EINVAL;
+}
+
+int rad_win_pthread_attr_getstacksize(const pthread_attr_t* attr, size_t* stacksize) {
+    if (!attr || !stacksize) return EINVAL;
+    *stacksize = attr->stacksize;
+    return 0;
+}
+
+int rad_win_pthread_attr_setstacksize(pthread_attr_t* attr, size_t stacksize) {
+    if (!attr || stacksize < 16384u) return EINVAL;
+    attr->stacksize = stacksize;
+    return 0;
+}
+
+int rad_win_pthread_create(pthread_t* thread, const pthread_attr_t* attr,
+                           void* (*start_routine)(void*), void* arg) {
+    if (!thread || !start_routine) return EINVAL;
+    const size_t stacksize = attr ? attr->stacksize : 0u;
+    const bool detached = attr && (attr->detachstate == PTHREAD_CREATE_DETACHED);
+    auto* st = new (std::nothrow) RadWinThreadStart{ start_routine, arg, detached };
+    if (!st) return ENOMEM;
+    unsigned win_tid = 0;
+    const uintptr_t raw_h = _beginthreadex(
+        nullptr,
+        static_cast<unsigned>(std::min<size_t>(stacksize, 0x7fffffffu)),
+        &rad_win_thread_trampoline,
+        st,
+        CREATE_SUSPENDED,
+        &win_tid);
+    if (raw_h == 0) {
+        delete st;
+        return EAGAIN;
+    }
+    HANDLE h = reinterpret_cast<HANDLE>(raw_h);
+    if (!detached) {
+        std::lock_guard<std::mutex> lk(pthread_table_mu());
+        pthread_table()[static_cast<DWORD>(win_tid)] = RadWinThreadRec{ h, nullptr };
+    }
+    *thread = static_cast<pthread_t>(win_tid);
+    ResumeThread(h);
+    if (detached) CloseHandle(h);
+    return 0;
+}
+
+int rad_win_pthread_join(pthread_t thread, void** retval) {
+    const DWORD tid = static_cast<DWORD>(thread);
+    if (tid == GetCurrentThreadId()) return EDEADLK;
+    HANDLE h = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(pthread_table_mu());
+        auto it = pthread_table().find(tid);
+        if (it == pthread_table().end()) return EINVAL;
+        h = it->second.h;
+    }
+    if (WaitForSingleObject(h, INFINITE) != WAIT_OBJECT_0) return EINVAL;
+    void* ret = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(pthread_table_mu());
+        auto it = pthread_table().find(tid);
+        if (it != pthread_table().end()) {
+            ret = it->second.retval;
+            pthread_table().erase(it);
+        }
+    }
+    CloseHandle(h);
+    if (retval) *retval = ret;
+    return 0;
+}
+
+int rad_win_pthread_detach(pthread_t thread) {
+    const DWORD tid = static_cast<DWORD>(thread);
+    HANDLE h = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(pthread_table_mu());
+        auto it = pthread_table().find(tid);
+        if (it == pthread_table().end()) return EINVAL;
+        h = it->second.h;
+        pthread_table().erase(it);
+    }
+    CloseHandle(h);
+    return 0;
+}
 
 pthread_t rad_win_pthread_self(void) {
     return static_cast<pthread_t>(GetCurrentThreadId());

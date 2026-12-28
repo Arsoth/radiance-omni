@@ -22,13 +22,34 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" OR
 endif()
 
 # Locate VS LLVM OpenMP (libomp.lib / libomp.dll) when standard find_package(OpenMP) missed it.
+# IMPORTANT: Never add MSVC's VC/Tools/MSVC/.../include dir to OpenMP::OpenMP_CXX — MSVC's omp.h
+# is OpenMP 2.0 only and shadows LLVM's OpenMP 5.x omp.h (missing omp_sched_t / omp_set_schedule).
 function(rad_win_find_openmp)
+  get_filename_component(_cc_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+  get_filename_component(_cc_root "${_cc_dir}" DIRECTORY)
+  execute_process(
+    COMMAND "${CMAKE_CXX_COMPILER}" --print-resource-dir
+    OUTPUT_VARIABLE _res_dir
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
+  if(_res_dir)
+    file(TO_CMAKE_PATH "${_res_dir}" _res_dir)
+  endif()
+
+  find_path(_rad_omp_inc omp.h
+    HINTS "${_res_dir}/include" "${_cc_root}/include"
+    NO_DEFAULT_PATH)
+
   if(TARGET OpenMP::OpenMP_CXX)
+    # Strip any MSVC OpenMP 2.0 include dir that FindOpenMP may have attached, and use LLVM's.
+    if(_rad_omp_inc)
+      set_target_properties(OpenMP::OpenMP_CXX PROPERTIES
+        INTERFACE_INCLUDE_DIRECTORIES "${_rad_omp_inc}")
+    endif()
     # Try to find libomp.dll beside the found libomp.lib for runtime staging.
     if(NOT RAD_WIN_LIBOMP_DLL)
-      get_filename_component(_cc_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
       find_file(_rad_omp_dll NAMES libomp.dll
-        HINTS "${_cc_dir}" "${_cc_dir}/../bin"
+        HINTS "${_cc_dir}" "${_cc_root}/bin"
               "$ENV{llvmX64}"
               "C:/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/Llvm/x64/bin"
               "C:/Program Files/Microsoft Visual Studio/2022/Professional/VC/Tools/Llvm/x64/bin"
@@ -41,20 +62,15 @@ function(rad_win_find_openmp)
     return()
   endif()
 
-  get_filename_component(_cc_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
-  get_filename_component(_cc_root "${_cc_dir}" DIRECTORY)
   find_library(_rad_omp_lib NAMES libomp omp
     HINTS "${_cc_root}/lib" "${_cc_dir}/../lib"
           "C:/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/Llvm/x64/lib"
           "C:/Program Files/Microsoft Visual Studio/2022/Professional/VC/Tools/Llvm/x64/lib"
           "C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/Llvm/x64/lib"
           "C:/Program Files/LLVM/lib")
-  find_path(_rad_omp_inc omp.h
-    HINTS "${_cc_root}/include" "${_cc_root}/lib/clang"
-          "C:/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/Llvm/x64/lib/clang"
-          "C:/Program Files/LLVM/include")
   find_file(_rad_omp_dll NAMES libomp.dll
     HINTS "${_cc_dir}" "${_cc_root}/bin"
+          "$ENV{llvmX64}"
           "C:/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/Llvm/x64/bin"
           "C:/Program Files/Microsoft Visual Studio/2022/Professional/VC/Tools/Llvm/x64/bin"
           "C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/Llvm/x64/bin"

@@ -297,7 +297,7 @@ int omni_fsync_parent_dir(const std::string& file_path, std::string* err) {
     std::filesystem::path p(file_path);
     std::filesystem::path dir = p.parent_path();
     if (dir.empty()) dir = ".";
-    const int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    const int dfd = ::open(dir.string().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dfd < 0) {
         if (err) *err = dir.string() + ": open dir for fsync failed (" + std::strerror(errno) + ")";
         return RAD_E_IO;

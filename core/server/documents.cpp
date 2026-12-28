@@ -12,11 +12,14 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <functional>
+#include <mutex>
 #include <string_view>
 #include <thread>
 
@@ -32,9 +35,13 @@ std::string reader_beside_exe() {
     if (n <= 0) return "";
     buf[n] = 0;
     std::string dir(buf);
-    const size_t slash = dir.rfind('/');
+    const size_t slash = dir.find_last_of("/\\");
     if (slash == std::string::npos) return "";
+#ifdef _WIN32
+    const std::string p = dir.substr(0, slash) + "/rad-pdf.exe";
+#else
     const std::string p = dir.substr(0, slash) + "/rad-pdf";
+#endif
     return access(p.c_str(), X_OK) == 0 ? p : "";
 }
 
@@ -341,6 +348,84 @@ int DocReader::run(const std::vector<uint8_t>& pdf, int64_t page_pixels, int64_t
     in_r.reset();
     out_w.reset();
     err_w.reset();
+
+    PageStream ps;
+    ps.page_pixels = page_pixels;
+    ps.max_pages = max_pages;
+    ps.out = out;
+    std::string err_text;
+    bool timed_out = false, fault = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(o_.timeout_s);
+#ifdef _WIN32
+    /* Windows WSAPoll only accepts WinSock sockets, not anonymous pipe fds (and Windows has no
+     * SIGPIPE). Pump stdin/stderr on helper threads, read stdout synchronously, and enforce the
+     * deadline with a lightweight watchdog thread that terminates the child on timeout. */
+    std::atomic<bool> done_flag{false};
+    std::atomic<bool> timeout_flag{false};
+    std::mutex wd_mu;
+    std::condition_variable wd_cv;
+    std::thread watchdog([&]() {
+        std::unique_lock<std::mutex> lk(wd_mu);
+        if (!wd_cv.wait_until(lk, deadline, [&]() { return done_flag.load(); })) {
+            timeout_flag.store(true);
+            kill(pid, SIGKILL);
+        }
+    });
+    std::thread writer([&]() {
+        size_t sent = 0;
+        while (sent < pdf.size()) {
+            const ssize_t w = ::write(in_w.fd, pdf.data() + sent, pdf.size() - sent);
+            if (w > 0) sent += (size_t)w;
+            else if (w < 0 && errno == EINTR) continue;
+            else break;
+        }
+        in_w.reset();
+    });
+    std::thread err_reader([&]() {
+        uint8_t ebuf[4096];
+        for (;;) {
+            const ssize_t r = ::read(err_r.fd, ebuf, sizeof ebuf);
+            if (r > 0) {
+                if (err_text.size() < 4096) {
+                    const size_t take = std::min<size_t>((size_t)r, 4096 - err_text.size());
+                    err_text.append(reinterpret_cast<const char*>(ebuf), take);
+                }
+            } else if (r < 0 && errno == EINTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
+        err_r.reset();
+    });
+    {
+        uint8_t chunk[1 << 16];
+        for (;;) {
+            const ssize_t r = ::read(out_r.fd, chunk, sizeof chunk);
+            if (r > 0) {
+                ps.buf.insert(ps.buf.end(), chunk, chunk + r);
+                if (!ps.take()) { fault = true; break; }
+            } else if (r < 0 && errno == EINTR) {
+                continue;
+            } else {
+                break;
+            }
+        }
+        out_r.reset();
+    }
+    if (fault) kill(pid, SIGKILL);
+    {
+        std::lock_guard<std::mutex> lk(wd_mu);
+        done_flag.store(true);
+    }
+    wd_cv.notify_one();
+    watchdog.join();
+    writer.join();
+    err_reader.join();
+    timed_out = timeout_flag.load();
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+#else
     for (int fd : { in_w.fd, out_r.fd, err_r.fd }) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
 
     /* A write to a reader that died raises SIGPIPE, which would end the server: held back on this
@@ -350,14 +435,7 @@ int DocReader::run(const std::vector<uint8_t>& pdf, int64_t page_pixels, int64_t
     sigaddset(&pipe_set, SIGPIPE);
     pthread_sigmask(SIG_BLOCK, &pipe_set, &old_set);
 
-    PageStream ps;
-    ps.page_pixels = page_pixels;
-    ps.max_pages = max_pages;
-    ps.out = out;
-    std::string err_text;
     size_t sent = 0;
-    bool timed_out = false, fault = false;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(o_.timeout_s);
     uint8_t chunk[1 << 16];
     while (out_r.fd >= 0 || err_r.fd >= 0) {
         const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -398,6 +476,7 @@ int DocReader::run(const std::vector<uint8_t>& pdf, int64_t page_pixels, int64_t
     const struct timespec zero = { 0, 0 };
     while (sigtimedwait(&pipe_set, nullptr, &zero) > 0) {}
     pthread_sigmask(SIG_SETMASK, &old_set, nullptr);
+#endif
 
     while (!err_text.empty() && (err_text.back() == '\n' || err_text.back() == '\r'))
         err_text.pop_back();

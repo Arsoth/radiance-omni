@@ -3,6 +3,8 @@
 #ifdef _WIN32
 
 #include <winsock2.h>
+#undef near
+#undef far
 
 typedef unsigned long nfds_t;
 
