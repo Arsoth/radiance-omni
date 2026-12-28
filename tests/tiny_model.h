@@ -44,6 +44,12 @@ using Json = rad::Json;
 #include <fcntl.h>
 #include <poll.h>
 #include <spawn.h>
+#ifdef _WIN32
+#include <io.h>
+#include <windows.h>
+#undef near
+#undef far
+#endif
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -1407,8 +1413,18 @@ struct Child {
                     end - std::chrono::steady_clock::now()).count();
                 if (left <= 0) return false;
 #ifdef _WIN32
-                /* On Windows, poll() wraps WSAPoll (sockets only); check elapsed time per chunk. */
-                (void)left;
+                /* On Windows, poll() wraps WSAPoll (sockets only); use PeekNamedPipe to avoid
+                 * blocking indefinitely if a child hangs without closing stdout. */
+                HANDLE hp = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+                for (;;) {
+                    DWORD avail = 0;
+                    if (!PeekNamedPipe(hp, nullptr, 0, nullptr, &avail, nullptr)) break;
+                    if (avail > 0) break;
+                    const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        end - std::chrono::steady_clock::now()).count();
+                    if (rem <= 0) return false;
+                    Sleep(rem > 5 ? 5u : static_cast<DWORD>(rem));
+                }
 #else
                 pollfd p{ fd, POLLIN, 0 };
                 if (poll(&p, 1, (int)left) == 0) return false;

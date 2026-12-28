@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -112,22 +113,47 @@ std::vector<LockSpan>& lock_spans() {
 }
 
 size_t g_ws_locked_total = 0;
+SIZE_T g_ws_min_base = 0;
+SIZE_T g_ws_max_base = 0;
+bool   g_ws_base_init = false;
 
-void adjust_working_set(size_t delta_add, size_t delta_sub) {
+void sync_working_set(size_t target_locked) {
     HANDLE proc = GetCurrentProcess();
-    SIZE_T ws_min = 0, ws_max = 0;
-    DWORD flags = 0;
-    if (!GetProcessWorkingSetSizeEx(proc, &ws_min, &ws_max, &flags)) return;
+    if (!g_ws_base_init) {
+        DWORD flags = 0;
+        if (!GetProcessWorkingSetSizeEx(proc, &g_ws_min_base, &g_ws_max_base, &flags)) return;
+        g_ws_base_init = true;
+    }
     constexpr SIZE_T kHeadroom = 16u << 20;
-    if (delta_add > 0) {
-        const SIZE_T need_min = ws_min + delta_add + kHeadroom;
-        const SIZE_T need_max = std::max(ws_max, need_min + kHeadroom);
-        (void)SetProcessWorkingSetSizeEx(proc, need_min, need_max,
-                                         QUOTA_LIMITS_HARDWS_MIN_DISABLE |
-                                         QUOTA_LIMITS_HARDWS_MAX_DISABLE);
-    } else if (delta_sub > 0 && ws_min > delta_sub + kHeadroom) {
-        const SIZE_T new_min = ws_min - delta_sub;
-        (void)SetProcessWorkingSetSizeEx(proc, new_min, ws_max, flags);
+    const SIZE_T need_min = g_ws_min_base + target_locked + (target_locked > 0 ? kHeadroom : 0);
+    const SIZE_T need_max = std::max(g_ws_max_base, need_min + kHeadroom);
+    (void)SetProcessWorkingSetSizeEx(proc, need_min, need_max,
+                                     QUOTA_LIMITS_HARDWS_MIN_DISABLE |
+                                     QUOTA_LIMITS_HARDWS_MAX_DISABLE);
+}
+
+void reconcile_lock_spans_unlocked(uintptr_t lo, uintptr_t hi) {
+    size_t freed = 0;
+    auto& spans = lock_spans();
+    std::vector<LockSpan> next;
+    next.reserve(spans.size());
+    for (const LockSpan& s : spans) {
+        const uintptr_t s_lo = s.base;
+        const uintptr_t s_hi = s.base + s.len;
+        if (s_hi <= lo || s_lo >= hi) {
+            next.push_back(s);
+            continue;
+        }
+        const uintptr_t cut_lo = std::max(s_lo, lo);
+        const uintptr_t cut_hi = std::min(s_hi, hi);
+        freed += static_cast<size_t>(cut_hi - cut_lo);
+        if (s_lo < cut_lo) next.push_back(LockSpan{s_lo, static_cast<size_t>(cut_lo - s_lo)});
+        if (cut_hi < s_hi) next.push_back(LockSpan{cut_hi, static_cast<size_t>(s_hi - cut_hi)});
+    }
+    spans.swap(next);
+    if (freed > 0) {
+        g_ws_locked_total = (freed < g_ws_locked_total) ? (g_ws_locked_total - freed) : 0;
+        sync_working_set(g_ws_locked_total);
     }
 }
 
@@ -197,14 +223,15 @@ void* mmap(void* addr, size_t length, int prot, int flags, int fd, off_t offset)
         return MAP_FAILED;
     }
 
+    const uint64_t pg   = page_size();
     const uint64_t gran = alloc_granularity();
     const uint64_t uoff = static_cast<uint64_t>(offset);
-    const uint64_t aligned_off = uoff & ~(gran - 1u);
-    const uint64_t delta = uoff - aligned_off;
-    if (aligned_off >= static_cast<uint64_t>(fsz.QuadPart)) {
+    if ((uoff & (pg - 1u)) != 0 || uoff >= static_cast<uint64_t>(fsz.QuadPart)) {
         errno = EINVAL;
         return MAP_FAILED;
     }
+    const uint64_t aligned_off = uoff & ~(gran - 1u);
+    const uint64_t delta = uoff - aligned_off;
     if (length > std::numeric_limits<size_t>::max() - static_cast<size_t>(delta)) {
         errno = ENOMEM;
         return MAP_FAILED;
@@ -276,8 +303,7 @@ void* mmap(void* addr, size_t length, int prot, int flags, int fd, off_t offset)
 }
 
 int munmap(void* addr, size_t length) {
-    (void)length;
-    if (!addr) {
+    if (!addr || length == 0) {
         errno = EINVAL;
         return -1;
     }
@@ -288,21 +314,26 @@ int munmap(void* addr, size_t length) {
         auto it = map_table().find(addr);
         if (it != map_table().end()) {
             rec = it->second;
-            map_table().erase(it);
             found = true;
         }
     }
     if (found) {
-        if (rec.is_file_view) {
-            if (!UnmapViewOfFile(rec.view_base)) {
-                errno = win_err_to_errno(GetLastError());
-                return -1;
-            }
-            return 0;
-        }
-        if (!VirtualFree(rec.view_base, 0, MEM_RELEASE)) {
+        BOOL ok = rec.is_file_view
+            ? UnmapViewOfFile(rec.view_base)
+            : VirtualFree(rec.view_base, 0, MEM_RELEASE);
+        if (!ok) {
             errno = win_err_to_errno(GetLastError());
             return -1;
+        }
+        {
+            std::lock_guard<std::mutex> lk(map_mu());
+            map_table().erase(addr);
+        }
+        {
+            std::lock_guard<std::mutex> lk(lock_mu());
+            const uintptr_t lo = reinterpret_cast<uintptr_t>(rec.view_base);
+            const uintptr_t hi = lo + rec.mapped_bytes;
+            if (hi > lo) reconcile_lock_spans_unlocked(lo, hi);
         }
         return 0;
     }
@@ -318,8 +349,11 @@ int mprotect(void* addr, size_t length, int prot) {
         errno = EINVAL;
         return -1;
     }
-    const DWORD wp = prot_to_page_protect(prot, false);
     uintptr_t cur = reinterpret_cast<uintptr_t>(addr);
+    if (length > std::numeric_limits<uintptr_t>::max() - cur) {
+        errno = ENOMEM;
+        return -1;
+    }
     const uintptr_t end = cur + length;
     while (cur < end) {
         MEMORY_BASIC_INFORMATION mbi{};
@@ -329,6 +363,13 @@ int mprotect(void* addr, size_t length, int prot) {
         }
         const uintptr_t reg_end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
         const size_t chunk = static_cast<size_t>(std::min(end, reg_end) - cur);
+        const bool is_cow_file =
+            (mbi.Type == MEM_MAPPED) &&
+            (mbi.AllocationProtect == PAGE_READONLY ||
+             mbi.AllocationProtect == PAGE_WRITECOPY ||
+             mbi.AllocationProtect == PAGE_EXECUTE_READ ||
+             mbi.AllocationProtect == PAGE_EXECUTE_WRITECOPY);
+        const DWORD wp = prot_to_page_protect(prot, is_cow_file);
         if (mbi.State == MEM_RESERVE) {
             if (prot != PROT_NONE) {
                 if (!VirtualAlloc(reinterpret_cast<void*>(cur), chunk, MEM_COMMIT, wp)) {
@@ -372,9 +413,10 @@ int mlock(const void* addr, size_t len) {
     const size_t span = static_cast<size_t>(hi - lo);
 
     std::lock_guard<std::mutex> lk(lock_mu());
-    adjust_working_set(span, 0);
+    sync_working_set(g_ws_locked_total + span);
     if (!VirtualLock(reinterpret_cast<void*>(lo), span)) {
         const DWORD err = GetLastError();
+        sync_working_set(g_ws_locked_total);
         errno = (err == ERROR_WORKING_SET_QUOTA || err == ERROR_NOT_ENOUGH_QUOTA)
                     ? ENOMEM
                     : win_err_to_errno(err);
@@ -408,28 +450,7 @@ int munlock(const void* addr, size_t len) {
         }
     }
     /* Reconcile tracked lock spans (handles exact AND partial munlock without leaking g_ws_locked_total). */
-    size_t freed = 0;
-    auto& spans = lock_spans();
-    std::vector<LockSpan> next;
-    next.reserve(spans.size());
-    for (const LockSpan& s : spans) {
-        const uintptr_t s_lo = s.base;
-        const uintptr_t s_hi = s.base + s.len;
-        if (s_hi <= lo || s_lo >= hi) {
-            next.push_back(s);
-            continue;
-        }
-        const uintptr_t cut_lo = std::max(s_lo, lo);
-        const uintptr_t cut_hi = std::min(s_hi, hi);
-        freed += static_cast<size_t>(cut_hi - cut_lo);
-        if (s_lo < cut_lo) next.push_back(LockSpan{s_lo, static_cast<size_t>(cut_lo - s_lo)});
-        if (cut_hi < s_hi) next.push_back(LockSpan{cut_hi, static_cast<size_t>(s_hi - cut_hi)});
-    }
-    spans.swap(next);
-    if (freed > 0) {
-        g_ws_locked_total = (freed < g_ws_locked_total) ? (g_ws_locked_total - freed) : 0;
-        adjust_working_set(0, freed);
-    }
+    reconcile_lock_spans_unlocked(lo, hi);
     return 0;
 }
 
@@ -449,12 +470,14 @@ int mincore(void* addr, size_t length, unsigned char* vec) {
         return -1;
     }
     const size_t pg = static_cast<size_t>(page_size());
-    const size_t npages = (length + pg - 1) / pg;
+    const uintptr_t raw = reinterpret_cast<uintptr_t>(addr);
+    const uintptr_t base = raw & ~(static_cast<uintptr_t>(pg) - 1u);
+    const size_t lead = static_cast<size_t>(raw - base);
+    const size_t npages = (lead + length + pg - 1) / pg;
     std::memset(vec, 0, npages);
     /* Query actual residency via QueryWorkingSetEx in chunks of 256 pages. */
     constexpr size_t kBatch = 256;
     PSAPI_WORKING_SET_EX_INFORMATION info[kBatch];
-    const uintptr_t base = reinterpret_cast<uintptr_t>(addr) & ~(static_cast<uintptr_t>(pg) - 1u);
     for (size_t i = 0; i < npages; i += kBatch) {
         const size_t n = std::min(kBatch, npages - i);
         for (size_t k = 0; k < n; ++k) {
@@ -474,36 +497,49 @@ int mincore(void* addr, size_t length, unsigned char* vec) {
 
 int memfd_create(const char* name, unsigned int flags) {
     (void)name;
-    (void)flags;
-    wchar_t tmp_dir[MAX_PATH + 1];
-    const DWORD dlen = GetTempPathW(MAX_PATH, tmp_dir);
-    if (dlen == 0 || dlen > MAX_PATH) {
+    wchar_t tmp_dir[4096];
+    const DWORD dlen = GetTempPathW(static_cast<DWORD>(sizeof(tmp_dir) / sizeof(tmp_dir[0])), tmp_dir);
+    if (dlen == 0 || dlen >= sizeof(tmp_dir) / sizeof(tmp_dir[0])) {
         errno = EIO;
         return -1;
     }
-    wchar_t tmp_file[MAX_PATH + 1];
-    if (GetTempFileNameW(tmp_dir, L"rad", 0, tmp_file) == 0) {
-        errno = EIO;
-        return -1;
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = (flags & MFD_CLOEXEC) ? FALSE : TRUE;
+
+    LARGE_INTEGER ctr{};
+    for (int attempt = 0; attempt < 128; ++attempt) {
+        QueryPerformanceCounter(&ctr);
+        wchar_t fname[96];
+        std::swprintf(fname, sizeof(fname) / sizeof(fname[0]), L"rad-memfd-%lu-%llx-%d.tmp",
+                      static_cast<unsigned long>(GetCurrentProcessId()),
+                      static_cast<unsigned long long>(ctr.QuadPart), attempt);
+        std::wstring full(tmp_dir, dlen);
+        if (!full.empty() && full.back() != L'\\') full.push_back(L'\\');
+        full += fname;
+        HANDLE h = CreateFileW(full.c_str(),
+                               GENERIC_READ | GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               &sa,
+                               CREATE_NEW,
+                               FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
+                               nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_FILE_EXISTS) continue;
+            errno = win_err_to_errno(err);
+            return -1;
+        }
+        const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_RDWR | _O_BINARY);
+        if (fd < 0) {
+            CloseHandle(h);
+            errno = EMFILE;
+            return -1;
+        }
+        return fd;
     }
-    HANDLE h = CreateFileW(tmp_file,
-                           GENERIC_READ | GENERIC_WRITE,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr,
-                           CREATE_ALWAYS,
-                           FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
-                           nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        errno = win_err_to_errno(GetLastError());
-        return -1;
-    }
-    const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_RDWR | _O_BINARY);
-    if (fd < 0) {
-        CloseHandle(h);
-        errno = EMFILE;
-        return -1;
-    }
-    return fd;
+    errno = EEXIST;
+    return -1;
 }
 
 }  /* extern "C" */

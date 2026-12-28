@@ -51,13 +51,14 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #ifdef _WIN32
+#include <windows.h>
+#undef near
+#undef far
 #include "sysinfo_win32.h"
 #endif
 
 #ifndef _WIN32
-#ifndef _WIN32
 extern char** environ;
-#endif
 #endif
 
 #ifndef RAD_OMNI_ENGINE_SEMVER
@@ -541,8 +542,26 @@ std::string parse_next_link_header(const std::string& headers) {
 }
 
 /* Resolve curl from explicit operator override (RADIANCE_CURL_BIN, must be absolute) or trusted
- * system locations first to avoid PATH hijacking. */
+ * system locations first to avoid PATH / CWD hijacking (critical on Windows where bare "curl"
+ * searches CWD before System32). */
 std::string find_trusted_curl() {
+#ifdef _WIN32
+    if (const char* env = std::getenv("RADIANCE_CURL_BIN"); env && env[0]) {
+        const bool is_abs =
+            (std::isalpha(static_cast<unsigned char>(env[0])) && env[1] == ':' &&
+             (env[2] == '\\' || env[2] == '/')) ||
+            (env[0] == '\\' && env[1] == '\\');
+        if (is_abs && ::access(env, X_OK) == 0) return std::string(env);
+    }
+    wchar_t sysdir[MAX_PATH + 1] = {};
+    const UINT n = GetSystemDirectoryW(sysdir, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        const fs::path sys_curl = fs::path(std::wstring(sysdir, n)) / L"curl.exe";
+        const std::string s = sys_curl.string();
+        if (::access(s.c_str(), X_OK) == 0) return s;
+    }
+    return {};
+#else
     if (const char* env = std::getenv("RADIANCE_CURL_BIN"); env && env[0] == '/') {
         if (::access(env, X_OK) == 0) return std::string(env);
     }
@@ -550,6 +569,7 @@ std::string find_trusted_curl() {
         if (::access(p, X_OK) == 0) return p;
     }
     return {};
+#endif
 }
 
 /* Spawn curl via posix_spawn with mandatory hardening flags (ZERO shell, ZERO argv secrets,
@@ -1117,7 +1137,14 @@ bool path_creatable_or_writable(const fs::path& p) {
 
 std::string strip_trailing_slashes(const char* p) {
     std::string b(p);
+#ifdef _WIN32
+    while (b.size() > 1 && (b.back() == '/' || b.back() == '\\')) {
+        if (b.size() == 3 && b[1] == ':') break;
+        b.pop_back();
+    }
+#else
     while (b.size() > 1 && b.back() == '/') b.pop_back();
+#endif
     return b;
 }
 
@@ -1177,6 +1204,10 @@ std::string join_subpath(const char* base, const char* sub) {
  * with mode 0700 and lstat-verify them before handing `dest` to hfget.sh. */
 bool prepare_download_root(const std::string& root) {
     const char* tmp = std::getenv("TMPDIR");
+#ifdef _WIN32
+    if (!tmp || !*tmp) tmp = std::getenv("TEMP");
+    if (!tmp || !*tmp) tmp = std::getenv("TMP");
+#endif
     const std::string norm_base = strip_trailing_slashes((tmp && *tmp) ? tmp : "/tmp");
     const std::string uid_root = join_subpath(
         norm_base.c_str(), ("/radiance-" + std::to_string((unsigned long)::geteuid())).c_str());

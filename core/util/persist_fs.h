@@ -34,11 +34,30 @@
 namespace rad {
 namespace persist {
 
+inline bool is_path_sep(char c) {
+#ifdef _WIN32
+    return c == '/' || c == '\\';
+#else
+    return c == '/';
+#endif
+}
+
+inline size_t find_last_sep(const std::string& path) {
+#ifdef _WIN32
+    return path.find_last_of("/\\");
+#else
+    return path.find_last_of('/');
+#endif
+}
+
 /* Parent directory of `path`, or "." when `path` has no slash. */
 inline std::string parent_dir_of(const std::string& path) {
-    const size_t slash = path.find_last_of("/\\");
+    const size_t slash = find_last_sep(path);
     if (slash == std::string::npos) return ".";
     if (slash == 0) return "/";
+#ifdef _WIN32
+    if (slash == 2 && path[1] == ':') return path.substr(0, 3);
+#endif
     return path.substr(0, slash);
 }
 
@@ -68,7 +87,7 @@ inline bool fsync_parent_dir(const std::string& path, const char* tag) {
  * exclusive flock on the fd so concurrent sweep_stale_tmp_files() skips active writers. */
 inline int open_atomic_tmp(const std::string& path, std::string* tmp_path_out, int* errno_out) {
     if (errno_out) *errno_out = 0;
-    if (path.empty() || path.back() == '/') {
+    if (path.empty() || is_path_sep(path.back())) {
         if (errno_out) *errno_out = EINVAL;
         return -1;
     }
@@ -135,9 +154,9 @@ inline void unlink_if_same_inode(const std::string& path, const struct stat& exp
  * owned by geteuid() on which a non-blocking exclusive flock succeeds (skipping any temp file
  * actively being written by another live process). Returns number of stale files removed. */
 inline int sweep_stale_tmp_files(const std::string& path, const char* tag) {
-    if (path.empty() || path.back() == '/') return 0;
+    if (path.empty() || is_path_sep(path.back())) return 0;
     const std::string dir = parent_dir_of(path);
-    const size_t slash = path.find_last_of('/');
+    const size_t slash = find_last_sep(path);
     const std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
     const std::string prefix = base + ".tmp.";
     const size_t want_len = prefix.size() + 6u;
@@ -148,7 +167,7 @@ inline int sweep_stale_tmp_files(const std::string& path, const char* tag) {
     while (struct dirent* ent = ::readdir(d)) {
         const std::string name(ent->d_name);
         if (name.size() != want_len || name.compare(0, prefix.size(), prefix) != 0) continue;
-        const std::string full = (dir == "/" ? "/" : (dir + "/")) + name;
+        const std::string full = (is_path_sep(dir.back()) ? dir : (dir + "/")) + name;
         const int fd = ::open(full.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
         if (fd < 0) continue;
         struct stat st{};
@@ -174,7 +193,7 @@ inline int sweep_stale_tmp_files(const std::string& path, const char* tag) {
  * writable) starting with `expected_magic[0..magic_len)`. */
 inline bool verify_overwrite_safe(const std::string& path, const char* expected_magic,
                                   size_t magic_len) {
-    if (path.empty() || path.back() == '/') return false;
+    if (path.empty() || is_path_sep(path.back())) return false;
     char buf[16];
     if (magic_len > sizeof(buf)) return false;
     struct stat st{};
@@ -207,10 +226,11 @@ inline bool verify_overwrite_safe(const std::string& path, const char* expected_
 /* Returns true if `path` refers to a directory component (empty, trailing `/`, `.`, `..`,
  * or ending with `/.` or `/..`). */
 inline bool is_directory_like_path(const std::string& path) {
-    if (path.empty() || path.back() == '/') return true;
+    if (path.empty() || is_path_sep(path.back())) return true;
     if (path == "." || path == "..") return true;
-    if (path.size() >= 2 && path.compare(path.size() - 2, 2, "/.") == 0) return true;
-    if (path.size() >= 3 && path.compare(path.size() - 3, 3, "/..") == 0) return true;
+    if (path.size() >= 2 && is_path_sep(path[path.size() - 2]) && path.back() == '.') return true;
+    if (path.size() >= 3 && is_path_sep(path[path.size() - 3]) &&
+        path[path.size() - 2] == '.' && path.back() == '.') return true;
     return false;
 }
 
@@ -221,14 +241,19 @@ inline std::string canonical_target_path(const std::string& path) {
     if (path.empty()) return std::string();
     char real_full[PATH_MAX];
     if (::realpath(path.c_str(), real_full)) return std::string(real_full);
-    const size_t slash = path.find_last_of('/');
-    const std::string dir = (slash == std::string::npos) ? "." : (slash == 0 ? "/" : path.substr(0, slash));
+    const size_t slash = find_last_sep(path);
+    const std::string dir = parent_dir_of(path);
     const std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
     char real_dir[PATH_MAX];
     if (::realpath(dir.c_str(), real_dir)) {
         std::string r(real_dir);
-        if (r.size() > 1 && r.back() == '/') r.pop_back();
-        return (r == "/" ? "/" : (r + "/")) + base;
+        if (r.size() > 1 && is_path_sep(r.back())) {
+#ifdef _WIN32
+            if (!(r.size() == 3 && r[1] == ':'))
+#endif
+                r.pop_back();
+        }
+        return (is_path_sep(r.back()) ? r : (r + "/")) + base;
     }
     return path;
 }

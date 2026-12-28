@@ -11,11 +11,14 @@
 #include <unistd.h>
 #ifdef _WIN32
 #include <windows.h>
+#undef near
+#undef far
 #endif
 
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cwchar>
 #include <filesystem>
 #include <set>
 #include <sstream>
@@ -158,13 +161,57 @@ std::wstring sym_canonical_handle_path(HANDLE h) {
   return std::wstring(wout, n);
 }
 
+bool sym_is_dos_reserved_name(std::string_view seg) {
+  const size_t dot = seg.find('.');
+  std::string_view stem = (dot == std::string_view::npos) ? seg : seg.substr(0, dot);
+  if (stem.size() < 3 || stem.size() > 4) return false;
+  char up[5] = {};
+  for (size_t i = 0; i < stem.size(); ++i) {
+    up[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(stem[i])));
+  }
+  const std::string_view u(up, stem.size());
+  if (u == "CON" || u == "PRN" || u == "AUX" || u == "NUL") return true;
+  if (u.size() == 4 && (u.substr(0, 3) == "COM" || u.substr(0, 3) == "LPT") &&
+      u[3] >= '1' && u[3] <= '9') {
+    return true;
+  }
+  return false;
+}
+
+std::wstring sym_utf8_to_wide_strict(std::string_view s) {
+  if (s.empty()) return {};
+  const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(),
+                                    static_cast<int>(s.size()), nullptr, 0);
+  if (n <= 0) return {};
+  std::wstring w(static_cast<size_t>(n), L'\0');
+  if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(),
+                          static_cast<int>(s.size()), w.data(), n) != n) {
+    return {};
+  }
+  return w;
+}
+
+std::string sym_wide_to_utf8_rel(const std::wstring& w) {
+  if (w.empty()) return {};
+  const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                                    nullptr, 0, nullptr, nullptr);
+  if (n <= 0) return {};
+  std::string s(static_cast<size_t>(n), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                      s.data(), n, nullptr, nullptr);
+  for (char& c : s) {
+    if (c == '\\') c = '/';
+  }
+  return s;
+}
+
 bool read_confined_file_win(const fs::path& real_root, std::string_view rel_path,
                             size_t max_bytes, std::string& out, uint64_t& dev_out,
                             uint64_t& ino_out, bool& not_found) {
   out.clear();
   not_found = false;
   if (rel_path.empty() || rel_path.find('\0') != std::string_view::npos) return false;
-  std::vector<std::string> segs;
+  std::vector<std::wstring> wsegs;
   size_t start = 0;
   while (start <= rel_path.size()) {
     const size_t slash = rel_path.find('/', start);
@@ -172,15 +219,21 @@ bool read_confined_file_win(const fs::path& real_root, std::string_view rel_path
         (slash == std::string_view::npos)
             ? rel_path.substr(start)
             : rel_path.substr(start, slash - start);
+    /* Reject traversal, trailing dots/spaces (Win32 alias rewriting), DOS device names,
+     * ADS colons, backslashes, and invalid UTF-8. */
     if (seg.empty() || seg == "." || seg == ".." ||
+        seg.back() == '.' || seg.back() == ' ' ||
+        sym_is_dos_reserved_name(seg) ||
         seg.find('\\') != std::string_view::npos || seg.find(':') != std::string_view::npos) {
       return false;
     }
-    segs.emplace_back(seg);
+    std::wstring wseg = sym_utf8_to_wide_strict(seg);
+    if (wseg.empty()) return false;
+    wsegs.push_back(std::move(wseg));
     if (slash == std::string_view::npos) break;
     start = slash + 1;
   }
-  if (segs.empty()) return false;
+  if (wsegs.empty()) return false;
 
   HANDLE hroot = CreateFileW(real_root.c_str(), FILE_READ_ATTRIBUTES,
                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -191,9 +244,12 @@ bool read_confined_file_win(const fs::path& real_root, std::string_view rel_path
   if (canon_root.empty()) return false;
   if (canon_root.back() != L'\\') canon_root.push_back(L'\\');
 
-  fs::path cur = real_root;
-  for (size_t i = 0; i + 1 < segs.size(); ++i) {
-    cur /= sym_utf8_to_wide(segs[i]);
+  /* Build path directly on the verbatim `\\?\` canonical root so Win32 never rewrites trailing
+   * dots/spaces, 8.3 short names, or DOS device names. */
+  std::wstring cur = canon_root;
+  for (size_t i = 0; i + 1 < wsegs.size(); ++i) {
+    if (i > 0) cur.push_back(L'\\');
+    cur.append(wsegs[i]);
     const DWORD attr = GetFileAttributesW(cur.c_str());
     if (attr == INVALID_FILE_ATTRIBUTES) {
       const DWORD err = GetLastError();
@@ -205,9 +261,10 @@ bool read_confined_file_win(const fs::path& real_root, std::string_view rel_path
       return false;
     }
   }
-  cur /= sym_utf8_to_wide(segs.back());
+  if (wsegs.size() > 1) cur.push_back(L'\\');
+  cur.append(wsegs.back());
 
-  HANDLE hf = CreateFileW(cur.c_str(), GENERIC_READ,
+  HANDLE hf = CreateFileW(cur.c_str(), GENERIC_READ | FILE_READ_ATTRIBUTES,
                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                           nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
   if (hf == INVALID_HANDLE_VALUE) {
@@ -217,14 +274,22 @@ bool read_confined_file_win(const fs::path& real_root, std::string_view rel_path
   }
   struct HandleClose { HANDLE h; ~HandleClose() { CloseHandle(h); } } hc{hf};
 
+  if (GetFileType(hf) != FILE_TYPE_DISK) return false;
   BY_HANDLE_FILE_INFORMATION bi{};
   if (!GetFileInformationByHandle(hf, &bi)) return false;
   if ((bi.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
     return false;
   }
   const std::wstring canon_file = sym_canonical_handle_path(hf);
+  /* Case-sensitive prefix check on canonical \\?\ paths (closes per-dir case-sensitivity
+   * sibling bypasses), plus post-open is_secret_path() re-validation on the resolved relative
+   * path (closes intra-root junction / 8.3 short-name secret bypasses). */
   if (canon_file.size() <= canon_root.size() ||
-      _wcsnicmp(canon_file.c_str(), canon_root.c_str(), canon_root.size()) != 0) {
+      std::wcsncmp(canon_file.c_str(), canon_root.c_str(), canon_root.size()) != 0) {
+    return false;
+  }
+  const std::string canon_rel = sym_wide_to_utf8_rel(canon_file.substr(canon_root.size()));
+  if (canon_rel.empty() || SymCoprocessor::is_secret_path(canon_rel)) {
     return false;
   }
   const uint64_t fsize = (static_cast<uint64_t>(bi.nFileSizeHigh) << 32) | bi.nFileSizeLow;
@@ -1728,6 +1793,15 @@ bool SymCoprocessor::reindex() {
       it.disable_recursion_pending();
       continue; // reject all symlinks (zero escape, zero duplicate alias)
     }
+#ifdef _WIN32
+    /* MSVC STL may classify NTFS junctions/mount points as directory rather than symlink;
+     * explicitly reject all Win32 reparse points before descending. */
+    const DWORD wattr = GetFileAttributesW(entry.path().c_str());
+    if (wattr == INVALID_FILE_ATTRIBUTES || (wattr & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+      it.disable_recursion_pending();
+      continue;
+    }
+#endif
     const std::string rel =
         entry.path().lexically_relative(real_root).generic_string();
     const std::string norm = normalize_rel_path(rel);

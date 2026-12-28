@@ -70,4 +70,5 @@ endforeach()
 # the include root that radiance::abi provides.
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/common/
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/radiance/arch
+        COMPONENT sdk
         FILES_MATCHING PATTERN "*.h")

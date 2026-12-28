@@ -351,17 +351,22 @@ int OmniFile::open_fd(int fd, const std::string& path, bool verify_all_sections,
                 reinterpret_cast<HANDLE>(osfh), wout,
                 static_cast<DWORD>(sizeof(wout) / sizeof(wout[0])), FILE_NAME_NORMALIZED);
             if (wn > 0 && wn < sizeof(wout) / sizeof(wout[0])) {
-                const wchar_t* wp = wout;
-                DWORD wlen = wn;
-                if (wlen > 4 && std::wcsncmp(wp, L"\\\\?\\", 4) == 0) {
-                    wp += 4;
-                    wlen -= 4;
+                std::wstring norm_w;
+                if (wn > 8 && std::wcsncmp(wout, L"\\\\?\\UNC\\", 8) == 0) {
+                    norm_w = L"\\\\";
+                    norm_w.append(wout + 8, wn - 8);
+                } else if (wn > 4 && std::wcsncmp(wout, L"\\\\?\\", 4) == 0) {
+                    norm_w.assign(wout + 4, wn - 4);
+                } else {
+                    norm_w.assign(wout, wn);
                 }
-                const int u8n = WideCharToMultiByte(CP_UTF8, 0, wp, static_cast<int>(wlen),
+                const int u8n = WideCharToMultiByte(CP_UTF8, 0, norm_w.data(),
+                                                    static_cast<int>(norm_w.size()),
                                                     nullptr, 0, nullptr, nullptr);
                 if (u8n > 0) {
                     std::string real_path(static_cast<size_t>(u8n), '\0');
-                    WideCharToMultiByte(CP_UTF8, 0, wp, static_cast<int>(wlen),
+                    WideCharToMultiByte(CP_UTF8, 0, norm_w.data(),
+                                        static_cast<int>(norm_w.size()),
                                         real_path.data(), u8n, nullptr, nullptr);
                     if (real_path != path && check_rb(real_path)) {
                         return fail(RAD_E_STATE,

@@ -18,6 +18,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -70,9 +71,25 @@ std::wstring quote_arg(const std::wstring& arg) {
 
 std::wstring build_env_block(char* const envp[]) {
     if (!envp) return {};
-    std::wstring block;
+    std::vector<std::wstring> entries;
     for (size_t i = 0; envp[i] != nullptr; ++i) {
-        block += utf8_to_wide(envp[i]);
+        if (envp[i][0] == '\0') continue;
+        std::wstring w = utf8_to_wide(envp[i]);
+        if (!w.empty()) entries.push_back(std::move(w));
+    }
+    /* CreateProcessW requires Unicode environment blocks to be sorted case-insensitively by name. */
+    std::sort(entries.begin(), entries.end(), [](const std::wstring& a, const std::wstring& b) {
+        const size_t ea = a.find(L'=');
+        const size_t eb = b.find(L'=');
+        const size_t la = (ea == std::wstring::npos) ? a.size() : ea;
+        const size_t lb = (eb == std::wstring::npos) ? b.size() : eb;
+        const int cmp = _wcsnicmp(a.c_str(), b.c_str(), std::min(la, lb));
+        if (cmp != 0) return cmp < 0;
+        return la < lb;
+    });
+    std::wstring block;
+    for (const std::wstring& e : entries) {
+        block += e;
         block.push_back(L'\0');
     }
     if (block.empty()) block.push_back(L'\0');
@@ -80,7 +97,13 @@ std::wstring build_env_block(char* const envp[]) {
     return block;
 }
 
+constexpr DWORD kRadKillSigMask = 0xE0524100u;
+
 int ntstatus_to_wait_status(DWORD exit_code) {
+    /* Private signal sentinel emitted by rad_win_kill(): decode directly as WIFSIGNALED. */
+    if ((exit_code & 0xFFFFFF00u) == kRadKillSigMask) {
+        return static_cast<int>(exit_code & 0x7fu);
+    }
     /* Map common NTSTATUS crash codes to POSIX signal status bits. */
     switch (exit_code) {
     case 0xC0000005u: /* STATUS_ACCESS_VIOLATION */
@@ -96,6 +119,8 @@ int ntstatus_to_wait_status(DWORD exit_code) {
     case 0xC000013Au: /* STATUS_CONTROL_C_EXIT */
         return 2;  /* SIGINT */
     default:
+        /* Never misreport an unmapped NTSTATUS crash (>= 0x80000000) as normal exit 0! */
+        if (exit_code >= 0x80000000u) return 6; /* SIGABRT */
         return static_cast<int>((exit_code & 0xffu) << 8);
     }
 }
@@ -109,6 +134,15 @@ int spawn_impl(pid_t* out_pid, const char* path, bool search_path,
 
     std::wstring app_w = utf8_to_wide(path);
     for (wchar_t& c : app_w) if (c == L'/') c = L'\\';
+    if (search_path && app_w.find(L'\\') == std::wstring::npos && app_w.find(L':') == std::wstring::npos) {
+        wchar_t resolved[4096];
+        const DWORD rn = SearchPathW(nullptr, app_w.c_str(), L".exe",
+                                     static_cast<DWORD>(sizeof(resolved) / sizeof(resolved[0])),
+                                     resolved, nullptr);
+        if (rn > 0 && rn < sizeof(resolved) / sizeof(resolved[0])) {
+            app_w.assign(resolved, rn);
+        }
+    }
 
     std::wstring cmdline;
     for (size_t i = 0; argv[i] != nullptr; ++i) {
@@ -146,19 +180,31 @@ int spawn_impl(pid_t* out_pid, const char* path, bool search_path,
     if (fa) {
         for (size_t i = 0; i < fa->count; ++i) {
             const rad_win_spawn_action_t& a = fa->actions[i];
-            if (a.kind == 0 && a.newfd >= 0 && a.newfd <= 2) {
+            if (a.kind == 0) {
                 /* dup2(a.fd, a.newfd) */
-                const intptr_t osfh = _get_osfhandle(a.fd);
-                if (osfh == -1) { cleanup_std(); return EBADF; }
+                if (a.newfd < 0 || a.newfd > 2) { cleanup_std(); return ENOSYS; }
+                HANDLE src_h = INVALID_HANDLE_VALUE;
+                if (a.fd >= 0 && a.fd <= 2 && std_owned[a.fd]) {
+                    src_h = std_handles[a.fd];
+                } else {
+                    const intptr_t osfh = _get_osfhandle(a.fd);
+                    if (osfh == -1) { cleanup_std(); return EBADF; }
+                    src_h = reinterpret_cast<HANDLE>(osfh);
+                }
+                if (!src_h || src_h == INVALID_HANDLE_VALUE) { cleanup_std(); return EBADF; }
                 HANDLE dup_h = nullptr;
-                if (!DuplicateHandle(GetCurrentProcess(), reinterpret_cast<HANDLE>(osfh),
+                if (!DuplicateHandle(GetCurrentProcess(), src_h,
                                      GetCurrentProcess(), &dup_h, 0, TRUE, DUPLICATE_SAME_ACCESS)) {
                     cleanup_std();
                     return EBADF;
                 }
                 set_std(a.newfd, dup_h, true);
-            } else if (a.kind == 2 && a.fd >= 0 && a.fd <= 2 && a.path) {
+            } else if (a.kind == 1) {
+                /* close(a.fd) */
+                if (a.fd >= 0 && a.fd <= 2) set_std(a.fd, INVALID_HANDLE_VALUE, false);
+            } else if (a.kind == 2 && a.path) {
                 /* open(a.path, a.oflag, a.mode) -> a.fd */
+                if (a.fd < 0 || a.fd > 2) { cleanup_std(); return ENOSYS; }
                 const int tmp_fd = rad_win_open(a.path, a.oflag, a.mode);
                 if (tmp_fd < 0) { cleanup_std(); return errno ? errno : EIO; }
                 HANDLE dup_h = nullptr;
@@ -182,6 +228,7 @@ int spawn_impl(pid_t* out_pid, const char* path, bool search_path,
                                 GetCurrentProcess(), &dup_h, 0, TRUE, DUPLICATE_SAME_ACCESS)) {
                 set_std(i, dup_h, true);
             } else {
+                std_handles[i] = INVALID_HANDLE_VALUE;
                 continue;
             }
         }
@@ -197,22 +244,30 @@ int spawn_impl(pid_t* out_pid, const char* path, bool search_path,
     si.StartupInfo.hStdOutput = std_handles[1];
     si.StartupInfo.hStdError  = std_handles[2];
 
+    /* Fail closed if PROC_THREAD_ATTRIBUTE_HANDLE_LIST cannot be installed (never fall back to
+     * bInheritHandles=TRUE without HANDLE_LIST, which would leak unrelated parent handles). */
     std::vector<uint8_t> attr_buf;
     bool have_attr_list = false;
     if (!inherit_list.empty()) {
         SIZE_T sz = 0;
         InitializeProcThreadAttributeList(nullptr, 1, 0, &sz);
-        if (sz > 0) {
-            attr_buf.resize(sz);
-            si.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
-            if (InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &sz) &&
-                UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                                          inherit_list.data(),
-                                          inherit_list.size() * sizeof(HANDLE), nullptr, nullptr)) {
-                have_attr_list = true;
-            } else {
-                si.lpAttributeList = nullptr;
-            }
+        if (sz == 0) {
+            cleanup_std();
+            return EIO;
+        }
+        attr_buf.resize(sz);
+        si.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+        if (!InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &sz)) {
+            cleanup_std();
+            return EIO;
+        }
+        have_attr_list = true;
+        if (!UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                       inherit_list.data(),
+                                       inherit_list.size() * sizeof(HANDLE), nullptr, nullptr)) {
+            DeleteProcThreadAttributeList(si.lpAttributeList);
+            cleanup_std();
+            return EIO;
         }
     }
 
@@ -225,7 +280,9 @@ int spawn_impl(pid_t* out_pid, const char* path, bool search_path,
     cmd_mut.push_back(L'\0');
 
     PROCESS_INFORMATION pi{};
-    const LPCWSTR app_arg = search_path ? nullptr : app_w.c_str();
+    const LPCWSTR app_arg = (!search_path || app_w.find(L'\\') != std::wstring::npos)
+                                ? app_w.c_str()
+                                : nullptr;
     const BOOL ok = CreateProcessW(
         app_arg,
         cmd_mut.data(),
@@ -358,7 +415,58 @@ int posix_spawnp(pid_t* pid, const char* file,
 }
 
 pid_t waitpid(pid_t pid, int* status, int options) {
-    HANDLE h = nullptr;
+    const DWORD timeout = (options & WNOHANG) ? 0u : INFINITE;
+    if (pid == -1) {
+        std::vector<pid_t> pids;
+        std::vector<HANDLE> handles;
+        {
+            std::lock_guard<std::mutex> lk(proc_mu());
+            if (proc_table().empty()) {
+                errno = ECHILD;
+                return -1;
+            }
+            for (const auto& kv : proc_table()) {
+                if (handles.size() >= MAXIMUM_WAIT_OBJECTS) break;
+                HANDLE dup_h = nullptr;
+                if (DuplicateHandle(GetCurrentProcess(), kv.second, GetCurrentProcess(), &dup_h,
+                                    SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0)) {
+                    pids.push_back(kv.first);
+                    handles.push_back(dup_h);
+                }
+            }
+        }
+        if (handles.empty()) {
+            errno = ECHILD;
+            return -1;
+        }
+        const DWORD wr = WaitForMultipleObjects(static_cast<DWORD>(handles.size()), handles.data(),
+                                                FALSE, timeout);
+        for (HANDLE dh : handles) CloseHandle(dh);
+        if (wr == WAIT_TIMEOUT) return 0;
+        if (wr >= WAIT_OBJECT_0 && wr < WAIT_OBJECT_0 + handles.size()) {
+            const pid_t done_pid = pids[wr - WAIT_OBJECT_0];
+            HANDLE own_h = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(proc_mu());
+                auto it = proc_table().find(done_pid);
+                if (it == proc_table().end()) {
+                    errno = ECHILD;
+                    return -1;
+                }
+                own_h = it->second;
+                proc_table().erase(it);
+            }
+            DWORD ec = 0;
+            GetExitCodeProcess(own_h, &ec);
+            if (status) *status = ntstatus_to_wait_status(ec);
+            CloseHandle(own_h);
+            return done_pid;
+        }
+        errno = ECHILD;
+        return -1;
+    }
+
+    HANDLE wait_h = nullptr;
     {
         std::lock_guard<std::mutex> lk(proc_mu());
         auto it = proc_table().find(pid);
@@ -366,23 +474,37 @@ pid_t waitpid(pid_t pid, int* status, int options) {
             errno = ECHILD;
             return -1;
         }
-        h = it->second;
+        if (!DuplicateHandle(GetCurrentProcess(), it->second, GetCurrentProcess(), &wait_h,
+                             SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0)) {
+            errno = ECHILD;
+            return -1;
+        }
     }
-    const DWORD timeout = (options & WNOHANG) ? 0u : INFINITE;
-    const DWORD wr = WaitForSingleObject(h, timeout);
-    if (wr == WAIT_TIMEOUT) return 0;
+    const DWORD wr = WaitForSingleObject(wait_h, timeout);
+    if (wr == WAIT_TIMEOUT) {
+        CloseHandle(wait_h);
+        return 0;
+    }
+    HANDLE own_h = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(proc_mu());
+        auto it = proc_table().find(pid);
+        if (it != proc_table().end()) {
+            own_h = it->second;
+            proc_table().erase(it);
+        }
+    }
     if (wr != WAIT_OBJECT_0) {
+        CloseHandle(wait_h);
+        if (own_h) CloseHandle(own_h);
         errno = ECHILD;
         return -1;
     }
     DWORD ec = 0;
-    GetExitCodeProcess(h, &ec);
+    GetExitCodeProcess(wait_h, &ec);
     if (status) *status = ntstatus_to_wait_status(ec);
-    CloseHandle(h);
-    {
-        std::lock_guard<std::mutex> lk(proc_mu());
-        proc_table().erase(pid);
-    }
+    CloseHandle(wait_h);
+    if (own_h) CloseHandle(own_h);
     return pid;
 }
 
@@ -394,7 +516,7 @@ int rad_win_kill(pid_t pid, int sig) {
     if (sig == 0) {
         HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
         if (!h) {
-            errno = ESRCH;
+            errno = (GetLastError() == ERROR_ACCESS_DENIED) ? EPERM : ESRCH;
             return -1;
         }
         DWORD ec = 0;
@@ -408,13 +530,14 @@ int rad_win_kill(pid_t pid, int sig) {
     }
     HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, static_cast<DWORD>(pid));
     if (!h) {
-        errno = ESRCH;
+        errno = (GetLastError() == ERROR_ACCESS_DENIED) ? EPERM : ESRCH;
         return -1;
     }
-    const BOOL ok = TerminateProcess(h, 128u + static_cast<UINT>(sig & 0x7f));
+    const BOOL ok = TerminateProcess(h, kRadKillSigMask | static_cast<DWORD>(sig & 0x7f));
+    const DWORD err = ok ? 0 : GetLastError();
     CloseHandle(h);
     if (!ok) {
-        errno = EPERM;
+        errno = (err == ERROR_ACCESS_DENIED) ? EPERM : ESRCH;
         return -1;
     }
     return 0;

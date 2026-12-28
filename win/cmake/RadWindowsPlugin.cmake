@@ -10,6 +10,10 @@ endif()
 
 include_guard(GLOBAL)
 
+# Record this module's install/source directory at include time (inside functions,
+# CMAKE_CURRENT_LIST_DIR evaluates to the caller's CMakeLists.txt directory!).
+set(_RAD_WIN_PLUGIN_MODULE_DIR "${CMAKE_CURRENT_LIST_DIR}")
+
 # Verify Clang GNU driver (clang.exe / clang++.exe targeting x86_64-pc-windows-msvc).
 # MSVC cl.exe rejects C99 compound literals in C++ across arch/* and lacks OpenMP 4+ collapse/simd.
 if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" OR
@@ -125,8 +129,8 @@ function(rad_win_plugin tgt kind)
     return()
   endif()
   set(_hook "${RAD_WIN_DELAYLOAD_HOOK}")
-  if(NOT _hook AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/rad_delayload_hook.cpp")
-    set(_hook "${CMAKE_CURRENT_LIST_DIR}/rad_delayload_hook.cpp")
+  if(NOT _hook AND EXISTS "${_RAD_WIN_PLUGIN_MODULE_DIR}/rad_delayload_hook.cpp")
+    set(_hook "${_RAD_WIN_PLUGIN_MODULE_DIR}/rad_delayload_hook.cpp")
   endif()
   if(NOT EXISTS "${_hook}")
     message(FATAL_ERROR "rad_win_plugin(${tgt}): missing rad_delayload_hook.cpp at '${_hook}'")

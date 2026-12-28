@@ -1015,12 +1015,40 @@ int h_vmem_commit_host(void* addr, int64_t bytes) {
 /* The pages move with mremap, through a spare range, so each keeps its bytes and its kind. */
 int h_vmem_swap(void* a, void* b, int64_t bytes) {
     if (!a || !b || bytes <= 0) return RAD_E_INVAL;
+    if (a == b) return RAD_OK;
     const size_t n = (size_t)bytes;
 #ifdef _WIN32
-    std::vector<uint8_t> tmp(n);
-    std::memcpy(tmp.data(), a, n);
-    std::memcpy(a, b, n);
-    std::memcpy(b, tmp.data(), n);
+    auto verify_committed = [](const void* base, size_t len) -> bool {
+        uintptr_t cur = reinterpret_cast<uintptr_t>(base);
+        const uintptr_t end = cur + len;
+        if (end < cur) return false;
+        while (cur < end) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi)) != sizeof(mbi))
+                return false;
+            if (mbi.State != MEM_COMMIT || mbi.RegionSize == 0) return false;
+            const uintptr_t next = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+            if (next <= cur) return false;
+            cur = next;
+        }
+        return true;
+    };
+    if (!verify_committed(a, n) || !verify_committed(b, n)) {
+        device_set_error("vmem_swap(%p, %p, %lld): uncommitted range", a, b, (long long)bytes);
+        return RAD_E_INVAL;
+    }
+    /* Fixed 64 KiB chunk swap: zero heap allocation, zero std::bad_alloc risk. */
+    uint8_t buf[65536];
+    auto* pa = static_cast<uint8_t*>(a);
+    auto* pb = static_cast<uint8_t*>(b);
+    size_t off = 0;
+    while (off < n) {
+        const size_t chunk = std::min<size_t>(sizeof(buf), n - off);
+        std::memcpy(buf, pa + off, chunk);
+        std::memcpy(pa + off, pb + off, chunk);
+        std::memcpy(pb + off, buf, chunk);
+        off += chunk;
+    }
 #else
     void* t = ::mmap(nullptr, n, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (t == MAP_FAILED) return RAD_E_NOMEM;

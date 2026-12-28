@@ -138,6 +138,7 @@ jobs:
             throw "rad-avx-check reported zero-row kernel failure"
           }
           Write-Host "libavx vs libref parity passed across $($levelMatches.Count) ISA levels (0 failures)!"
+          exit 0
 
       - name: Verify out-of-tree plugin SDK build (find_package(radiance))
         shell: pwsh

@@ -70,8 +70,9 @@ target_compile_definitions(rad_win_compat INTERFACE
 target_compile_options(rad_win_compat INTERFACE
   $<$<COMPILE_LANGUAGE:C,CXX,HIP>:-D_DLL>
   $<$<COMPILE_LANGUAGE:C,CXX,HIP>:-D_MT>
+  $<$<AND:$<COMPILE_LANGUAGE:C,CXX,HIP>,$<CONFIG:Debug>>:-D_DEBUG>
   $<$<COMPILE_LANGUAGE:C,CXX,HIP>:-Xclang>
-  $<$<COMPILE_LANGUAGE:C,CXX,HIP>:--dependent-lib=msvcrt>
+  $<$<COMPILE_LANGUAGE:C,CXX,HIP>:$<IF:$<CONFIG:Debug>,--dependent-lib=msvcrtd,--dependent-lib=msvcrt>>
   $<$<COMPILE_LANGUAGE:C,CXX,HIP>:-include>
   $<$<COMPILE_LANGUAGE:C,CXX,HIP>:$<BUILD_INTERFACE:${RAD_WIN_PRELUDE}>$<INSTALL_INTERFACE:$<INSTALL_PREFIX>/${CMAKE_INSTALL_INCLUDEDIR}/radiance/win_compat/rad_win_prelude.h>>)
 target_link_libraries(rad_win_compat PUBLIC
@@ -81,7 +82,8 @@ target_link_libraries(rad_win_compat PUBLIC
   psapi
   advapi32)
 if(RAD_WIN_BUILTINS_LIB)
-  target_link_libraries(rad_win_compat PUBLIC "${RAD_WIN_BUILTINS_LIB}")
+  # BUILD_INTERFACE only: installed SDK consumers resolve compiler-rt via rad_win_find_builtins().
+  target_link_libraries(rad_win_compat PUBLIC $<BUILD_INTERFACE:${RAD_WIN_BUILTINS_LIB}>)
 endif()
 
 # ------------------------------------------------------------------ Host ABI .def & virtual .lib
@@ -99,6 +101,7 @@ function(_rad_win_extract_host_exports out_var)
     if(NOT EXISTS "${_hdr}")
       message(FATAL_ERROR "RadWindows: missing ABI header ${_hdr}")
     endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_hdr}")
     file(READ "${_hdr}" _txt)
     # 1. Strip /* ... */ block comments (using sentinel so non-greedy matching is exact in CMake).
     string(REPLACE "${_rad_sentinel}" "" _txt "${_txt}")
@@ -178,21 +181,23 @@ if(NOT RAD_WIN_LIB_TOOL)
   message(FATAL_ERROR "RadWindows: could not find llvm-lib, lld-link, or lib.exe to build radiance_host.lib")
 endif()
 
-get_filename_component(_rad_lib_tool_name "${RAD_WIN_LIB_TOOL}" NAME_WE)
-if(_rad_lib_tool_name STREQUAL "lld-link")
-  set(_rad_lib_cmd "${RAD_WIN_LIB_TOOL}" "/lib" "/def:${RAD_WIN_IMPLIB_DEF}" "/machine:x64" "/out:${RAD_WIN_HOST_LIB}")
-else()
-  set(_rad_lib_cmd "${RAD_WIN_LIB_TOOL}" "/def:${RAD_WIN_IMPLIB_DEF}" "/machine:x64" "/out:${RAD_WIN_HOST_LIB}")
-endif()
-execute_process(
-  COMMAND ${_rad_lib_cmd}
-  RESULT_VARIABLE _rad_lib_rc
-  OUTPUT_VARIABLE _rad_lib_out
-  ERROR_VARIABLE  _rad_lib_err)
-if(NOT _rad_lib_rc EQUAL 0 OR NOT EXISTS "${RAD_WIN_HOST_LIB}")
-  message(FATAL_ERROR
-    "RadWindows: failed to generate ${RAD_WIN_HOST_LIB} via ${_rad_lib_cmd} (rc=${_rad_lib_rc}):\n"
-    "${_rad_lib_out}\n${_rad_lib_err}")
+if(NOT EXISTS "${RAD_WIN_HOST_LIB}" OR "${RAD_WIN_IMPLIB_DEF}" IS_NEWER_THAN "${RAD_WIN_HOST_LIB}")
+  get_filename_component(_rad_lib_tool_name "${RAD_WIN_LIB_TOOL}" NAME_WE)
+  if(_rad_lib_tool_name STREQUAL "lld-link")
+    set(_rad_lib_cmd "${RAD_WIN_LIB_TOOL}" "/lib" "/def:${RAD_WIN_IMPLIB_DEF}" "/machine:x64" "/out:${RAD_WIN_HOST_LIB}")
+  else()
+    set(_rad_lib_cmd "${RAD_WIN_LIB_TOOL}" "/def:${RAD_WIN_IMPLIB_DEF}" "/machine:x64" "/out:${RAD_WIN_HOST_LIB}")
+  endif()
+  execute_process(
+    COMMAND ${_rad_lib_cmd}
+    RESULT_VARIABLE _rad_lib_rc
+    OUTPUT_VARIABLE _rad_lib_out
+    ERROR_VARIABLE  _rad_lib_err)
+  if(NOT _rad_lib_rc EQUAL 0 OR NOT EXISTS "${RAD_WIN_HOST_LIB}")
+    message(FATAL_ERROR
+      "RadWindows: failed to generate ${RAD_WIN_HOST_LIB} via ${_rad_lib_cmd} (rc=${_rad_lib_rc}):\n"
+      "${_rad_lib_out}\n${_rad_lib_err}")
+  endif()
 endif()
 
 add_library(rad_win_host_imports INTERFACE)
@@ -225,7 +230,7 @@ function(rad_win_host_exports tgt)
     return()
   endif()
   set_target_properties(${tgt} PROPERTIES _RAD_WIN_EXPORTS_APPLIED TRUE)
-  target_link_options(${tgt} PRIVATE "-Wl,/DEF:${RAD_WIN_EXE_DEF}")
+  target_link_options(${tgt} PRIVATE "LINKER:/DEF:${RAD_WIN_EXE_DEF}")
 endfunction()
 
 # Collect all targets recursively under a directory.
@@ -242,26 +247,52 @@ function(_rad_win_collect_targets dir out_var)
 endfunction()
 
 # Recursively check whether `tgt` links `rad_core` (directly or transitively).
-function(_rad_win_links_core tgt out_var)
-  get_target_property(_libs ${tgt} LINK_LIBRARIES)
-  if(NOT _libs)
+function(_rad_win_links_core_rec tgt visited_var out_var)
+  set(_visited "${${visited_var}}")
+  if("${tgt}" IN_LIST _visited)
     set(${out_var} FALSE PARENT_SCOPE)
     return()
   endif()
-  foreach(_l IN LISTS _libs)
+  list(APPEND _visited "${tgt}")
+  set(${visited_var} "${_visited}" PARENT_SCOPE)
+
+  set(_all_libs "")
+  get_target_property(_ll ${tgt} LINK_LIBRARIES)
+  if(_ll)
+    list(APPEND _all_libs ${_ll})
+  endif()
+  get_target_property(_ill ${tgt} INTERFACE_LINK_LIBRARIES)
+  if(_ill)
+    list(APPEND _all_libs ${_ill})
+  endif()
+  foreach(_l IN LISTS _all_libs)
     if(_l STREQUAL "rad_core" OR _l MATCHES "WHOLE_ARCHIVE,rad_core" OR _l STREQUAL "rad_tool_shared")
       set(${out_var} TRUE PARENT_SCOPE)
       return()
+    endif()
+    if(TARGET "${_l}")
+      _rad_win_links_core_rec("${_l}" _visited _sub_found)
+      set(${visited_var} "${_visited}" PARENT_SCOPE)
+      if(_sub_found)
+        set(${out_var} TRUE PARENT_SCOPE)
+        return()
+      endif()
     endif()
   endforeach()
   set(${out_var} FALSE PARENT_SCOPE)
 endfunction()
 
+function(_rad_win_links_core tgt out_var)
+  set(_visited "")
+  _rad_win_links_core_rec("${tgt}" _visited _found)
+  set(${out_var} "${_found}" PARENT_SCOPE)
+endfunction()
+
 # Finalize all Windows targets after all subdirectories are configured:
 #   - Executables: 8 MiB stack (`/STACK:8388608`), `binmode.obj`, UTF-8/long-path manifest,
 #     `rad_win_compat`, and `/DEF:radiance_host_exe.def` when `ENABLE_EXPORTS ON` + links `rad_core`.
-#   - Stage `libomp.dll` into `bin/`, `tests/`, and `radiance_home/kernels/` so OpenMP plugins and
-#     executables launch cleanly without needing VS LLVM on PATH.
+#   - Stage `libomp.dll` into `bin/` and `tests/` (never inside `radiance_home/kernels/` so the
+#     plugin loader does not attempt to load `libomp.dll` as a Radiance kernel plugin).
 function(rad_windows_finalize)
   if(NOT WIN32)
     return()

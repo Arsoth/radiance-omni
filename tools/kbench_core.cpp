@@ -1129,7 +1129,11 @@ void RefCache::put(uint64_t key, const std::vector<Digest>& outs) {
     FILE* f = std::fopen(tmp.c_str(), "wb");
     bool ok = f && std::fwrite(b.data(), 1, b.size(), f) == b.size();
     if (f) ok = (std::fclose(f) == 0) && ok;
+#ifdef _WIN32
+    if (ok) ok = rad_win_rename(tmp.c_str(), final_path.c_str()) == 0;
+#else
     if (ok) ok = ::rename(tmp.c_str(), final_path.c_str()) == 0;
+#endif
     if (!ok) {
         ::unlink(tmp.c_str());
         if (!warned_) {

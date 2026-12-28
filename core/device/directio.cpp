@@ -66,7 +66,6 @@ int64_t pread_some(int fd, void* dst, int64_t bytes, int64_t off) {
         }
         if (got == 0) break;
         done += got;
-        if (got < want) break;
     }
     CloseHandle(ev);
     return done;
@@ -168,13 +167,30 @@ std::wstring dio_utf8_to_wide(const char* path) {
     return w;
 }
 
-int dio_win_open_handle(const char* path, DWORD access, DWORD disp, bool want_direct,
-                        bool nofollow, DWORD* err_out) {
+int dio_win_open_handle(const char* path, DWORD access, bool want_create, bool want_trunc,
+                        bool want_direct, bool nofollow, DWORD* err_out) {
     const std::wstring wpath = dio_utf8_to_wide(path);
     if (wpath.empty()) { if (err_out) *err_out = ERROR_INVALID_PARAMETER; return -1; }
+    access |= FILE_READ_ATTRIBUTES;
     DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED;
     if (want_direct) flags |= FILE_FLAG_NO_BUFFERING;
     if (nofollow)    flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+
+    /* Never combine CREATE_ALWAYS / TRUNCATE_EXISTING with FILE_FLAG_OPEN_REPARSE_POINT before
+     * verifying the target is not a reparse point (avoids clobbering symlinks). */
+    DWORD disp = OPEN_EXISTING;
+    bool deferred_trunc = false;
+    if (nofollow && want_trunc) {
+        disp = want_create ? OPEN_ALWAYS : OPEN_EXISTING;
+        deferred_trunc = true;
+    } else if (want_create && want_trunc) {
+        disp = CREATE_ALWAYS;
+    } else if (want_create) {
+        disp = OPEN_ALWAYS;
+    } else if (want_trunc) {
+        disp = TRUNCATE_EXISTING;
+    }
+
     HANDLE h = CreateFileW(wpath.c_str(), access,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, disp, flags, nullptr);
@@ -184,10 +200,25 @@ int dio_win_open_handle(const char* path, DWORD access, DWORD disp, bool want_di
     }
     if (nofollow) {
         BY_HANDLE_FILE_INFORMATION bi{};
-        if (GetFileInformationByHandle(h, &bi) &&
-            (bi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        if (!GetFileInformationByHandle(h, &bi)) {
+            const DWORD err = GetLastError();
+            CloseHandle(h);
+            if (err_out) *err_out = err;
+            return -1;
+        }
+        if (bi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
             CloseHandle(h);
             if (err_out) *err_out = ERROR_CANT_RESOLVE_FILENAME;
+            return -1;
+        }
+    }
+    if (deferred_trunc) {
+        FILE_END_OF_FILE_INFO eof{};
+        eof.EndOfFile.QuadPart = 0;
+        if (!SetFileInformationByHandle(h, FileEndOfFileInfo, &eof, sizeof(eof))) {
+            const DWORD err = GetLastError();
+            CloseHandle(h);
+            if (err_out) *err_out = err;
             return -1;
         }
     }
@@ -214,19 +245,17 @@ int DirectFile::open(const char* path, int flags) {
     const bool want_direct = (flags & RAD_DIO_BUFFERED) == 0;
 #ifdef _WIN32
     const DWORD access = want_write ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ;
-    DWORD disp = OPEN_EXISTING;
-    if ((flags & RAD_DIO_CREATE) && (flags & RAD_DIO_TRUNC)) disp = CREATE_ALWAYS;
-    else if (flags & RAD_DIO_CREATE)                         disp = OPEN_ALWAYS;
-    else if (flags & RAD_DIO_TRUNC)                          disp = TRUNCATE_EXISTING;
-    const bool nofollow = (flags & RAD_DIO_NOFOLLOW) != 0;
+    const bool want_create = (flags & RAD_DIO_CREATE) != 0;
+    const bool want_trunc  = (flags & RAD_DIO_TRUNC) != 0;
+    const bool nofollow    = (flags & RAD_DIO_NOFOLLOW) != 0;
 
     DWORD err = 0;
-    fd_ = dio_win_open_handle(path, access, disp, want_direct, nofollow, &err);
+    fd_ = dio_win_open_handle(path, access, want_create, want_trunc, want_direct, nofollow, &err);
     direct_ = want_direct && fd_ >= 0;
     if (want_direct && fd_ < 0 && (flags & RAD_DIO_ALLOW_BUFFERED) &&
         err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND &&
         err != ERROR_CANT_RESOLVE_FILENAME) {
-        fd_ = dio_win_open_handle(path, access, disp, false, nofollow, &err);
+        fd_ = dio_win_open_handle(path, access, want_create, want_trunc, false, nofollow, &err);
         direct_ = false;
         if (fd_ >= 0)
             RAD_WARN("directio: %s could not open with FILE_FLAG_NO_BUFFERING; opened buffered.",

@@ -185,9 +185,59 @@ TEST(plugin_load_and_delayload_binding) {
 #if defined(__x86_64__) || defined(_M_X64)
     CHECK(reg.plugin("libavx") != nullptr);
 #endif
+    const size_t n_kernels = reg.plugins().size();
     const int arc = reg.load_dir(std::string(home) + "/architectures", {});
     CHECK_EQ(arc, RAD_OK);
+    CHECK(reg.plugins().size() >= n_kernels);
     CHECK(!reg.plugins().empty());
+}
+
+/* 6. Regression checks from dual clean-context review:
+ *   - mmap(offset >= file_size) fails cleanly with MAP_FAILED (no OOB pointer)
+ *   - readlink() on a regular file returns -1 with errno == EINVAL
+ *   - flock() remains mutually exclusive even after fclose(fdopen(fd)) reuses the same fd integer */
+TEST(review_regression_guards) {
+    const std::string p = radtest::tmp_path("reg_guard.bin");
+    {
+        const int fd = ::open(p.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        REQUIRE(fd >= 0);
+        char buf[4096] = {};
+        REQUIRE_EQ(::write(fd, buf, sizeof(buf)), (ssize_t)sizeof(buf));
+        void* bad = ::mmap(nullptr, 4096, PROT_READ, MAP_PRIVATE, fd, 8192);
+        CHECK(bad == MAP_FAILED);
+        ::close(fd);
+    }
+    {
+        char rbuf[256] = {};
+        errno = 0;
+        CHECK_EQ(::readlink(p.c_str(), rbuf, sizeof(rbuf)), (ssize_t)-1);
+        CHECK_EQ(errno, EINVAL);
+    }
+    {
+        /* Acquire LOCK_EX on fd1, wrap with fdopen and close via fclose (bypassing rad_win_close),
+         * then verify a second independent holder's LOCK_EX is STILL enforced on a reused fd! */
+        const int fd1 = ::open(p.c_str(), O_RDWR | O_CLOEXEC);
+        REQUIRE(fd1 >= 0);
+        CHECK_EQ(::flock(fd1, LOCK_EX | LOCK_NB), 0);
+        FILE* f1 = ::fdopen(fd1, "r+b");
+        REQUIRE(f1 != nullptr);
+        CHECK_EQ(std::fclose(f1), 0);
+
+        const int holder = ::open(p.c_str(), O_RDWR | O_CLOEXEC);
+        REQUIRE(holder >= 0);
+        CHECK_EQ(::flock(holder, LOCK_EX | LOCK_NB), 0);
+
+        const int contender = ::open(p.c_str(), O_RDWR | O_CLOEXEC);
+        REQUIRE(contender >= 0);
+        errno = 0;
+        CHECK_EQ(::flock(contender, LOCK_EX | LOCK_NB), -1);
+        CHECK(errno == EWOULDBLOCK || errno == EAGAIN);
+
+        CHECK_EQ(::flock(holder, LOCK_UN), 0);
+        ::close(contender);
+        ::close(holder);
+    }
+    ::unlink(p.c_str());
 }
 
 RAD_TEST_MAIN()

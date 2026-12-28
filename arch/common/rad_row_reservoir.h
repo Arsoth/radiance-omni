@@ -197,7 +197,11 @@ public:
         const bool okw = std::fwrite(hdr, 1, sizeof hdr, f) == sizeof hdr &&
                          std::fwrite(data_.data(), 1, bytes, f) == bytes;
         const bool okc = std::fclose(f) == 0;
+#ifdef _WIN32
+        if (!okw || !okc || rad_win_rename(stage, path) != 0) {
+#else
         if (!okw || !okc || std::rename(stage, path) != 0) {
+#endif
             std::remove(stage);
             std::fprintf(stderr, "radiance: calibration write to %s %s\n", path,
                          okw && okc ? "could not be placed" : "was short");

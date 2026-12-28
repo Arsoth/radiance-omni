@@ -238,7 +238,11 @@ inline bool calib_write_host_to(const char* dir, const float* h, int64_t k, long
     const bool okw = std::fwrite(hdr, 1, sizeof hdr, f) == sizeof hdr &&
                      std::fwrite(h, 4, n, f) == n;
     std::fclose(f);
+#ifdef _WIN32
+    if (!okw || rad_win_rename(stage, path) != 0) {
+#else
     if (!okw || std::rename(stage, path) != 0) {
+#endif
         std::remove(stage);
         std::fprintf(stderr, "radiance: calibration write to %s %s\n", path,
                      okw ? "could not be placed" : "was short");

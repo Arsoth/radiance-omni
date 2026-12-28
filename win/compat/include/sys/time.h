@@ -9,6 +9,8 @@
 #ifdef _WIN32
 
 #include <winsock2.h>
+#undef near
+#undef far
 #include <stdint.h>
 
 struct timezone {

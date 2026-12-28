@@ -11,6 +11,9 @@
 #include <sys/stat.h>
 #ifdef _WIN32
 #include <windows.h>
+#include <psapi.h>
+#undef near
+#undef far
 #endif
 
 #include <algorithm>
@@ -34,7 +37,11 @@ Fn dl_fn(void* h, const char* name) {
 }
 
 std::string stem_of(const std::string& path) {
+#ifdef _WIN32
     size_t slash = path.find_last_of("/\\");
+#else
+    size_t slash = path.rfind('/');
+#endif
     std::string base = slash == std::string::npos ? path : path.substr(slash + 1);
     if (base.size() > 3 && base.compare(base.size() - 3, 3, ".so") == 0)
         base.resize(base.size() - 3);
@@ -48,41 +55,102 @@ std::string stem_of(const std::string& path) {
 
 #ifdef _WIN32
 /* Eagerly validate every PE delay-import referencing virtual `radiance_host.dll` against the
- * running host executable's export table (reproducing POSIX RTLD_NOW fail-fast semantics). */
+ * running host executable's export table (reproducing POSIX RTLD_NOW fail-fast semantics).
+ * All offsets/RVAs/strings are strictly bounds-checked against SizeOfImage (fail-closed on
+ * malformed PE structures so a crafted plugin DLL cannot crash the host). */
 bool validate_pe_host_delay_imports(void* handle, std::string* missing_sym) {
-    auto* base = reinterpret_cast<const uint8_t*>(handle);
-    if (!base) return true;
+    auto fail_corrupt = [&](const char* reason) -> bool {
+        if (missing_sym) *missing_sym = reason;
+        return false;
+    };
+    if (!handle) return fail_corrupt("<null module handle>");
+    MODULEINFO mi{};
+    if (!GetModuleInformation(GetCurrentProcess(), reinterpret_cast<HMODULE>(handle),
+                              &mi, sizeof(mi)) ||
+        !mi.lpBaseOfDll || mi.SizeOfImage < sizeof(IMAGE_DOS_HEADER)) {
+        return fail_corrupt("<unreadable PE module>");
+    }
+    const auto* base = reinterpret_cast<const uint8_t*>(mi.lpBaseOfDll);
+    const size_t img_size = static_cast<size_t>(mi.SizeOfImage);
+    auto in_bounds = [&](uint64_t rva, uint64_t need) -> bool {
+        return rva <= img_size && need <= img_size - rva;
+    };
+    auto bounded_cstr = [&](uint64_t rva, const char** out_str) -> bool {
+        if (rva >= img_size) return false;
+        const char* p = reinterpret_cast<const char*>(base + rva);
+        const size_t avail = img_size - static_cast<size_t>(rva);
+        const void* nul = std::memchr(p, '\0', avail);
+        if (!nul) return false;
+        *out_str = p;
+        return true;
+    };
+
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return true;
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return true;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) {
+        return fail_corrupt("<invalid PE DOS header>");
+    }
+    const uint64_t lfanew = static_cast<uint64_t>(dos->e_lfanew);
+    if (!in_bounds(lfanew, sizeof(IMAGE_NT_HEADERS64))) {
+        return fail_corrupt("<truncated PE NT headers>");
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE ||
+        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        return fail_corrupt("<invalid PE32+ signature>");
+    }
+    if (nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT) {
+        return true;
+    }
     const IMAGE_DATA_DIRECTORY& dir =
         nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT];
     if (dir.VirtualAddress == 0 || dir.Size == 0) return true;
+    if (!in_bounds(dir.VirtualAddress, dir.Size)) {
+        return fail_corrupt("<delay-import directory out of image bounds>");
+    }
 
     HMODULE exe = GetModuleHandleW(nullptr);
-    if (!exe) return true;
+    if (!exe) return fail_corrupt("<missing host executable handle>");
 
-    const auto* desc = reinterpret_cast<const IMAGE_DELAYLOAD_DESCRIPTOR*>(base + dir.VirtualAddress);
-    for (; desc->DllNameRVA != 0; ++desc) {
-        const char* dll = reinterpret_cast<const char*>(base + desc->DllNameRVA);
-        if (!dll || _stricmp(dll, "radiance_host.dll") != 0) continue;
-        if (desc->ImportNameTableRVA == 0) continue;
-        const auto* thunk = reinterpret_cast<const IMAGE_THUNK_DATA*>(
-            base + desc->ImportNameTableRVA);
-        for (; thunk->u1.AddressOfData != 0; ++thunk) {
-            if (IMAGE_SNAP_BY_ORDINAL(thunk->u1.Ordinal)) {
-                const WORD ord = IMAGE_ORDINAL(thunk->u1.Ordinal);
+    const size_t max_descs = static_cast<size_t>(dir.Size) / sizeof(IMAGE_DELAYLOAD_DESCRIPTOR);
+    const auto* descs = reinterpret_cast<const IMAGE_DELAYLOAD_DESCRIPTOR*>(base + dir.VirtualAddress);
+    for (size_t di = 0; di < max_descs; ++di) {
+        const IMAGE_DELAYLOAD_DESCRIPTOR& desc = descs[di];
+        if (desc.DllNameRVA == 0) break;
+        /* Only RVA-based descriptors (dlattrRva == 1) are valid in PE32+ images. */
+        if ((desc.Attributes.AllAttributes & 1u) == 0) {
+            return fail_corrupt("<non-RVA delay-import descriptor>");
+        }
+        const char* dll = nullptr;
+        if (!bounded_cstr(desc.DllNameRVA, &dll)) {
+            return fail_corrupt("<unterminated delay-import DLL name>");
+        }
+        if (_stricmp(dll, "radiance_host.dll") != 0) continue;
+        if (desc.ImportNameTableRVA == 0) continue;
+
+        uint64_t thunk_rva = desc.ImportNameTableRVA;
+        for (size_t ti = 0; ti < 65536u; ++ti, thunk_rva += sizeof(IMAGE_THUNK_DATA64)) {
+            if (!in_bounds(thunk_rva, sizeof(IMAGE_THUNK_DATA64))) {
+                return fail_corrupt("<delay-import thunk table out of bounds>");
+            }
+            const auto* thunk = reinterpret_cast<const IMAGE_THUNK_DATA64*>(base + thunk_rva);
+            if (thunk->u1.AddressOfData == 0) break;
+            if (IMAGE_SNAP_BY_ORDINAL64(thunk->u1.Ordinal)) {
+                const WORD ord = IMAGE_ORDINAL64(thunk->u1.Ordinal);
                 if (!GetProcAddress(exe, MAKEINTRESOURCEA(ord))) {
                     if (missing_sym) *missing_sym = fmt("ordinal #%u", (unsigned)ord);
                     return false;
                 }
             } else {
-                const auto* ibn = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(
-                    base + thunk->u1.AddressOfData);
-                const char* sym = reinterpret_cast<const char*>(ibn->Name);
+                const uint64_t ibn_rva = thunk->u1.AddressOfData;
+                if (!in_bounds(ibn_rva, sizeof(WORD) + 1u)) {
+                    return fail_corrupt("<delay-import name entry out of bounds>");
+                }
+                const char* sym = nullptr;
+                if (!bounded_cstr(ibn_rva + sizeof(WORD), &sym)) {
+                    return fail_corrupt("<unterminated delay-import symbol name>");
+                }
                 if (!GetProcAddress(exe, sym)) {
-                    if (missing_sym) *missing_sym = sym ? sym : "<null>";
+                    if (missing_sym) *missing_sym = sym;
                     return false;
                 }
             }

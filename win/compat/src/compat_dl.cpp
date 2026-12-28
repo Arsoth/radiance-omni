@@ -5,12 +5,14 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <psapi.h>
 
 #include <dlfcn.h>
 
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -35,11 +37,10 @@ void set_dl_err_win(const char* what, const char* path, DWORD code) {
             detail.pop_back();
     }
     if (msg) LocalFree(msg);
-    char buf[256];
-    std::snprintf(buf, sizeof(buf), "%s(%s) failed (Win32 error %lu%s%s)",
-                  what, path ? path : "", (unsigned long)code,
-                  detail.empty() ? "" : ": ", detail.c_str());
-    set_dl_err(buf);
+    std::string out = std::string(what ? what : "") + "(" + (path ? path : "") +
+                      ") failed (Win32 error " + std::to_string(static_cast<unsigned long>(code)) +
+                      (detail.empty() ? "" : (": " + detail)) + ")";
+    set_dl_err(out);
 }
 
 std::wstring utf8_to_wide(const char* s) {
@@ -70,19 +71,31 @@ HMODULE try_load_one(const std::string& path_utf8, DWORD* out_err) {
     }
 
     const bool has_sep = norm.find('\\') != std::string::npos || norm.find(':') != std::string::npos;
+    std::wstring load_path = wpath;
+    if (has_sep) {
+        /* LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR requires an absolute path (fails with
+         * ERROR_INVALID_PARAMETER on relative paths containing '\\'). */
+        wchar_t full[4096];
+        const DWORD fn = GetFullPathNameW(wpath.c_str(),
+                                          static_cast<DWORD>(sizeof(full) / sizeof(full[0])),
+                                          full, nullptr);
+        if (fn > 0 && fn < sizeof(full) / sizeof(full[0])) {
+            load_path.assign(full, fn);
+        }
+    }
+
     DWORD old_mode = 0;
     const BOOL mode_ok = SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &old_mode);
 
     HMODULE h = nullptr;
     if (has_sep) {
-        h = LoadLibraryExW(wpath.c_str(), nullptr,
+        h = LoadLibraryExW(load_path.c_str(), nullptr,
                            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
         if (!h) {
-            h = LoadLibraryExW(wpath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+            h = LoadLibraryExW(load_path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
         }
-    }
-    if (!h) {
-        h = LoadLibraryW(wpath.c_str());
+    } else {
+        h = LoadLibraryW(load_path.c_str());
     }
     const DWORD err = h ? 0 : GetLastError();
     if (mode_ok) SetThreadErrorMode(old_mode, nullptr);
@@ -98,14 +111,13 @@ HMODULE try_noload_one(const std::string& path_utf8, DWORD* out_err) {
         if (out_err) *out_err = ERROR_INVALID_PARAMETER;
         return nullptr;
     }
+    wchar_t full[4096];
+    const DWORD fn = GetFullPathNameW(wpath.c_str(),
+                                      static_cast<DWORD>(sizeof(full) / sizeof(full[0])),
+                                      full, nullptr);
     HMODULE h = nullptr;
+    if (fn > 0 && fn < sizeof(full) / sizeof(full[0]) && GetModuleHandleExW(0, full, &h)) return h;
     if (GetModuleHandleExW(0, wpath.c_str(), &h)) return h;
-    /* Also try basename in case caller passed a differently-normalized path to a loaded DLL. */
-    const size_t sep = norm.find_last_of('\\');
-    if (sep != std::string::npos && sep + 1 < norm.size()) {
-        const std::wstring wbase = utf8_to_wide(norm.c_str() + sep + 1);
-        if (!wbase.empty() && GetModuleHandleExW(0, wbase.c_str(), &h)) return h;
-    }
     if (out_err) *out_err = GetLastError();
     return nullptr;
 }
@@ -155,13 +167,33 @@ void* dlsym(void* handle, const char* symbol) {
         set_dl_err("dlsym: null symbol");
         return nullptr;
     }
-    HMODULE h = nullptr;
     if (handle == RTLD_DEFAULT || handle == nullptr || handle == RTLD_NEXT) {
-        h = GetModuleHandleW(nullptr);
-    } else {
-        h = reinterpret_cast<HMODULE>(handle);
+        const bool skip_self = (handle == RTLD_NEXT);
+        HMODULE self_exe = GetModuleHandleW(nullptr);
+        if (!skip_self && self_exe) {
+            if (FARPROC p = GetProcAddress(self_exe, symbol)) return reinterpret_cast<void*>(p);
+        }
+        DWORD needed = 0;
+        std::vector<HMODULE> mods(128);
+        if (EnumProcessModules(GetCurrentProcess(), mods.data(),
+                               static_cast<DWORD>(mods.size() * sizeof(HMODULE)), &needed)) {
+            if (needed > mods.size() * sizeof(HMODULE)) {
+                mods.resize(needed / sizeof(HMODULE));
+                if (!EnumProcessModules(GetCurrentProcess(), mods.data(),
+                                        static_cast<DWORD>(mods.size() * sizeof(HMODULE)), &needed)) {
+                    needed = 0;
+                }
+            }
+            const size_t count = needed / sizeof(HMODULE);
+            for (size_t i = 0; i < count; ++i) {
+                if (skip_self && mods[i] == self_exe) continue;
+                if (FARPROC p = GetProcAddress(mods[i], symbol)) return reinterpret_cast<void*>(p);
+            }
+        }
+        set_dl_err_win("GetProcAddress", symbol, ERROR_PROC_NOT_FOUND);
+        return nullptr;
     }
-    FARPROC p = GetProcAddress(h, symbol);
+    FARPROC p = GetProcAddress(reinterpret_cast<HMODULE>(handle), symbol);
     if (!p) {
         set_dl_err_win("GetProcAddress", symbol, GetLastError());
         return nullptr;

@@ -47,10 +47,12 @@
 #include <errno.h>
 #include <malloc.h>
 
-/* 64-bit off_t defined before UCRT <sys/types.h> so large >4 GiB .rad/.omni files work cleanly. */
+/* 64-bit off_t defined before UCRT <sys/types.h> so large >4 GiB .rad/.omni files work cleanly,
+ * while keeping UCRT's 32-bit `long _off_t` so UCRT `struct _stat64i32` (used by vendor/cpp-httplib)
+ * preserves exact binary layout with ucrtbase.dll. */
 #ifndef _OFF_T_DEFINED
 #define _OFF_T_DEFINED
-typedef long long _off_t;
+typedef long _off_t;
 typedef long long off_t;
 #endif
 
