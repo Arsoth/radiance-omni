@@ -2506,18 +2506,18 @@ extern "C" int bw_rad_recurrent_state_edit(const RadArgs* a, RadStream s) {
         return RAD_E_SHAPE;
 
     int64_t head_elems = 0, layer_elems = 0, hk_elems = 0, total_b = 0;
-    if (__builtin_mul_overflow(V, K, &head_elems) ||
-        __builtin_mul_overflow(H, head_elems, &layer_elems) ||
-        __builtin_mul_overflow(H, K, &hk_elems) ||
-        __builtin_mul_overflow(L, layer_elems, &total_b))
+    if (bw::bw_checked_mul_i64(V, K, &head_elems) ||
+        bw::bw_checked_mul_i64(H, head_elems, &layer_elems) ||
+        bw::bw_checked_mul_i64(H, K, &hk_elems) ||
+        bw::bw_checked_mul_i64(L, layer_elems, &total_b))
         return RAD_E_SHAPE;
     if (state->stride[3] != 1 || state->stride[2] != K || state->stride[1] != head_elems ||
         (L > 1 && state->stride[0] < layer_elems))
         return RAD_E_STRIDE;
     if (L > 1) {
         int64_t span = 0, end_off = 0;
-        if (__builtin_mul_overflow(L - 1, state->stride[0], &span) ||
-            __builtin_add_overflow(span, layer_elems, &end_off))
+        if (bw::bw_checked_mul_i64(L - 1, state->stride[0], &span) ||
+            bw::bw_checked_add_i64(span, layer_elems, &end_off))
             return RAD_E_STRIDE;
     }
     if (bias->stride[3] != 1 || bias->stride[2] != K || bias->stride[1] != head_elems ||

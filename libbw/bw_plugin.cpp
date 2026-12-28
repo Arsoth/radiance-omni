@@ -16,8 +16,10 @@
 
 #include <cstdio>
 #include <cstring>
+#ifndef _WIN32
 #include <dirent.h>
 #include <sys/stat.h>
+#endif
 
 extern "C" uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
 RAD_PLUGIN_ABI_LAYOUT_EXPORT
@@ -61,6 +63,7 @@ extern "C" int rad_plugin_open(void) {
     (void)cudaGetLastError();
 #endif
 
+#ifndef _WIN32
     struct stat st {};
     if (stat("/dev/nvidiactl", &st) == 0) return RAD_OK;
 
@@ -87,6 +90,9 @@ extern "C" int rad_plugin_open(void) {
     }
     closedir(d);
     return has_amd_gpu ? RAD_E_UNSUPPORTED : RAD_OK;
+#else
+    return RAD_OK;
+#endif
 }
 
 extern "C" void rad_plugin_close(void) {

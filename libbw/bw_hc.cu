@@ -998,8 +998,8 @@ extern "C" int bw_rad_hc_project(const RadArgs* a, RadStream s) {
     const int64_t cond_stride = ((16 + 2 * n + 15) & ~15ll);
     if (has_cond) {
         int64_t tbl_need = 0, p2_min = 0;
-        if (__builtin_mul_overflow(cond_slots, cond_stride, &tbl_need) ||
-            __builtin_add_overflow(tbl_need, 512ll * cond_slots, &p2_min))
+        if (bw::bw_checked_mul_i64(cond_slots, cond_stride, &tbl_need) ||
+            bw::bw_checked_add_i64(tbl_need, 512ll * cond_slots, &p2_min))
             return RAD_E_SHAPE;
         (void)p2_min;
         if (rad_tensor_numel(cond_on) < rows ||

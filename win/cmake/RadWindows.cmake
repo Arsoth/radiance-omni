@@ -44,8 +44,9 @@ add_compile_options(
   $<$<COMPILE_LANGUAGE:C,CXX,HIP>:-include>
   $<$<COMPILE_LANGUAGE:C,CXX,HIP>:${RAD_WIN_PRELUDE}>)
 
-# Keep compatibility headers ahead of UCRT system headers (as SYSTEM so zero warnings leak).
-include_directories(BEFORE SYSTEM "${RAD_WIN_COMPAT_INC}")
+# Keep compatibility headers ahead of UCRT system headers (as SYSTEM so zero warnings leak),
+# strictly language-gated to C/CXX/HIP so nvcc (-ccbin cl.exe) never sees POSIX shims with #include_next.
+include_directories(BEFORE SYSTEM "$<$<COMPILE_LANGUAGE:C,CXX,HIP>:${RAD_WIN_COMPAT_INC}>")
 
 # ------------------------------------------------------------------ rad_win_compat library
 add_library(rad_win_compat STATIC
@@ -59,8 +60,8 @@ set_target_properties(rad_win_compat PROPERTIES
   EXPORT_NAME win_compat
   POSITION_INDEPENDENT_CODE ON)
 target_include_directories(rad_win_compat SYSTEM PUBLIC
-  $<BUILD_INTERFACE:${RAD_WIN_COMPAT_INC}>
-  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/radiance/win_compat>)
+  $<$<COMPILE_LANGUAGE:C,CXX,HIP>:$<BUILD_INTERFACE:${RAD_WIN_COMPAT_INC}>>
+  $<$<COMPILE_LANGUAGE:C,CXX,HIP>:$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/radiance/win_compat>>)
 target_include_directories(rad_win_compat PUBLIC
   $<BUILD_INTERFACE:${RAD_WIN_DIR}/os>)
 # Force-include prelude and compat headers for out-of-tree plugin consumers via INTERFACE properties.
@@ -328,6 +329,51 @@ function(rad_windows_finalize)
       configure_file("${RAD_WIN_LIBOMP_DLL}" "${_stage_dir}/libomp.dll" COPYONLY)
     endforeach()
     install(FILES "${RAD_WIN_LIBOMP_DLL}" DESTINATION "${CMAKE_INSTALL_BINDIR}")
+  endif()
+
+  # Stage NVIDIA CUDA EULA Attachment A redistributable runtime DLLs beside radiance.exe /
+  # bw_selftest.exe (never inside radiance_home/kernels/ so the plugin loader never tries to
+  # load them as Radiance plugins).
+  if(RAD_CUDA_FOUND)
+    set(_rad_cuda_dll_hints "")
+    if(DEFINED CUDAToolkit_BIN_DIR AND CUDAToolkit_BIN_DIR)
+      list(APPEND _rad_cuda_dll_hints "${CUDAToolkit_BIN_DIR}")
+    endif()
+    if(DEFINED CUDAToolkit_ROOT AND CUDAToolkit_ROOT)
+      list(APPEND _rad_cuda_dll_hints "${CUDAToolkit_ROOT}/bin" "${CUDAToolkit_ROOT}/bin/x64")
+    endif()
+    if(DEFINED ENV{CUDA_PATH} AND NOT "$ENV{CUDA_PATH}" STREQUAL "")
+      list(APPEND _rad_cuda_dll_hints "$ENV{CUDA_PATH}/bin" "$ENV{CUDA_PATH}/bin/x64")
+    endif()
+    if(DEFINED ENV{CUDA_HOME} AND NOT "$ENV{CUDA_HOME}" STREQUAL "")
+      list(APPEND _rad_cuda_dll_hints "$ENV{CUDA_HOME}/bin" "$ENV{CUDA_HOME}/bin/x64")
+    endif()
+    foreach(_cuda_dll IN ITEMS cudart64_12.dll cublasLt64_12.dll cublas64_12.dll)
+      string(MAKE_C_IDENTIFIER "RAD_WIN_CUDA_DLL_${_cuda_dll}" _dll_var)
+      unset(${_dll_var} CACHE)
+      find_file(${_dll_var} NAMES "${_cuda_dll}" HINTS ${_rad_cuda_dll_hints})
+      if(${_dll_var} AND EXISTS "${${_dll_var}}")
+        message(STATUS "radiance(win): staging CUDA runtime DLL ${${_dll_var}}")
+        foreach(_stage_dir "${CMAKE_BINARY_DIR}/bin" "${CMAKE_BINARY_DIR}/tests")
+          file(MAKE_DIRECTORY "${_stage_dir}")
+          configure_file("${${_dll_var}}" "${_stage_dir}/${_cuda_dll}" COPYONLY)
+        endforeach()
+        install(FILES "${${_dll_var}}" DESTINATION "${CMAKE_INSTALL_BINDIR}")
+      else()
+        message(FATAL_ERROR
+          "RadWindows: RAD_CUDA_FOUND is ON but required CUDA redistributable '${_cuda_dll}' "
+          "was not found in: ${_rad_cuda_dll_hints}")
+      endif()
+    endforeach()
+
+    # Install NVIDIA CUDA Toolkit EULA notice when present in the toolkit root.
+    find_file(_rad_cuda_eula NAMES EULA.txt
+      HINTS "${CUDAToolkit_ROOT}" "$ENV{CUDA_PATH}" "$ENV{CUDA_HOME}")
+    if(_rad_cuda_eula AND EXISTS "${_rad_cuda_eula}")
+      install(FILES "${_rad_cuda_eula}"
+              DESTINATION "${CMAKE_INSTALL_DOCDIR}/third_party"
+              RENAME NVIDIA_CUDA_EULA.txt)
+    endif()
   endif()
 endfunction()
 

@@ -10,6 +10,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cmath>
@@ -19,6 +20,36 @@
 #include "bw_plugin.h"
 
 namespace bw {
+
+/* Portable checked signed 64-bit arithmetic (returns true on overflow, matching
+ * GCC/Clang __builtin_{add,mul}_overflow while compiling cleanly under nvcc -ccbin cl.exe). */
+static inline bool bw_checked_add_i64(int64_t a, int64_t b, int64_t* out) {
+    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) return true;
+    *out = a + b;
+    return false;
+}
+
+static inline bool bw_checked_mul_i64(int64_t a, int64_t b, int64_t* out) {
+    if (a == 0 || b == 0) {
+        *out = 0;
+        return false;
+    }
+    if (a > 0) {
+        if (b > 0) {
+            if (a > INT64_MAX / b) return true;
+        } else {
+            if (b < INT64_MIN / a) return true;
+        }
+    } else {
+        if (b > 0) {
+            if (a < INT64_MIN / b) return true;
+        } else {
+            if (b < INT64_MAX / a) return true;
+        }
+    }
+    *out = a * b;
+    return false;
+}
 
 /* Drain any stale sticky cudart error before launching a kernel so an earlier recovered query
  * (e.g. cudaEventQuery -> cudaErrorNotReady) can never poison a healthy launch. */
