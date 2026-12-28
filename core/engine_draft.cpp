@@ -393,17 +393,19 @@ int Engine::step_state_init() {
             rad_dev_alloc(kCastMaxSeqSlots * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED));
         float* oh = static_cast<float*>(
             rad_dev_alloc(kCastMaxSeqSlots * (int64_t)sizeof(float), RAD_MEM_HOST_PINNED));
+        float* mh = static_cast<float*>(
+            rad_dev_alloc(kCastMaxSeqSlots * (int64_t)sizeof(float), RAD_MEM_HOST_PINNED));
         int32_t* orh = nullptr;
         if (cvec_.cast_factorized_output_route) {
             orh = static_cast<int32_t*>(
                 rad_dev_alloc(kCastMaxSeqSlots * (int64_t)sizeof(int32_t), RAD_MEM_HOST_PINNED));
         }
         const bool orh_ok = !cvec_.cast_factorized_output_route || orh != nullptr;
-        if (!ds && rh && oh && orh_ok) {
+        if (!ds && rh && oh && mh && orh_ok) {
             if (rad_stream_create(&ds, 0) >= 0) owned = true;
             else ds = nullptr;
         }
-        if (rh && oh && orh_ok && ds &&
+        if (rh && oh && mh && orh_ok && ds &&
             rad_event_create_local(&er) >= 0 && rad_event_create(&ed) >= 0) {
             d2h_stream_        = ds;
             d2h_stream_owned_  = owned;
@@ -412,6 +414,7 @@ int Engine::step_state_init() {
             cast_routes_h_     = rh;
             cast_out_routes_h_ = orh;
             cast_ood_h_        = oh;
+            cast_margin_h_     = mh;
         } else {
             if (owned && ds) rad_stream_destroy(ds);
             if (er) rad_event_destroy(er);
@@ -419,6 +422,7 @@ int Engine::step_state_init() {
             if (rh) rad_dev_free(rh, RAD_MEM_HOST_PINNED);
             if (orh) rad_dev_free(orh, RAD_MEM_HOST_PINNED);
             if (oh) rad_dev_free(oh, RAD_MEM_HOST_PINNED);
+            if (mh) rad_dev_free(mh, RAD_MEM_HOST_PINNED);
         }
         if (cvec_.cast_factorized_output_route) {
             bool seed_ok = true;
@@ -717,10 +721,12 @@ void Engine::step_state_fini() {
         }
     }
     if (cast_ood_h_)        { rad_dev_free(cast_ood_h_,        RAD_MEM_HOST_PINNED); cast_ood_h_        = nullptr; }
+    if (cast_margin_h_)     { rad_dev_free(cast_margin_h_,     RAD_MEM_HOST_PINNED); cast_margin_h_     = nullptr; }
     cast_route_pending_.clear();
-    cast_route_has_ood_ = false;
-    cast_route_has_out_ = false;
-    cast_route_on_d2h_  = false;
+    cast_route_has_ood_    = false;
+    cast_route_has_out_    = false;
+    cast_route_has_margin_ = false;
+    cast_route_on_d2h_     = false;
     cast_out_seeds_.clear();
     cast_out_valid_seq_.fill(0);
 }

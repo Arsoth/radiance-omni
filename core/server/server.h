@@ -176,6 +176,10 @@ struct Deps {
 
     /* Opt-in Zero-VRAM Pure-CPU Loop-Breaker telemetry (`--loop-breaker off|on|c1`). */
     std::function<LoopBreakerCounters()> loop_breaker_stats;
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY: Arm C LPTune one-shot recurrent state-edit telemetry (`--state-edit`). */
+    std::function<StateEditCounters()> state_edit_stats;
+#endif
 };
 
 struct ServerOptions {

@@ -5304,6 +5304,9 @@ HttpResponse Server::handle_metrics(const HttpRequest& req) {
     if (deps_.sched) metrics_.sample(deps_.sched->metrics());
     if (deps_.handoff.stats) metrics_.sample_handoff(deps_.handoff.stats());
     if (deps_.loop_breaker_stats) metrics_.sample_loop_breaker(deps_.loop_breaker_stats());
+#ifdef RAD_OMNI_ONLY
+    if (deps_.state_edit_stats) metrics_.sample_state_edit(deps_.state_edit_stats());
+#endif
     metrics_.set_queue_depth(in_flight_.load(std::memory_order_relaxed));
     HttpResponse r;
     r.status = 200;

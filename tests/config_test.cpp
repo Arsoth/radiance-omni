@@ -872,6 +872,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--state-edit-scale", { "0.5" } },
         { "--state-edit-route-gate", { "on" } },
         { "--state-edit-routes", { "reason,agentic,coding_math_reason,agentic_tools,code_tech,math_general,code_review" } },
+        { "--state-edit-min-margin", { "0.75" } },
         { "--state-edit-skip-nothink", { "on" } },
 #endif
         { "--lpm-sibling-window", { "16" } },

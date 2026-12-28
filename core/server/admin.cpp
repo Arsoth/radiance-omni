@@ -811,6 +811,29 @@ HttpResponse Server::handle_server_info(const HttpRequest& req) {
         o["loop_breaker"] = std::move(lbj);
     }
 #ifdef RAD_OMNI_ONLY
+    if (deps_.state_edit_stats) {
+        const StateEditCounters se = deps_.state_edit_stats();
+        json sej;
+        sej["enabled"] = se.active;
+        if (se.active) {
+            sej["adapter"]               = se.adapter;
+            sej["eff_scale"]             = se.eff_scale;
+            sej["route_gate"]            = se.route_gate;
+            sej["routes"]                = se.routes;
+            sej["min_margin"]            = se.min_margin;
+            sej["skip_nothink"]          = se.skip_nothink;
+            sej["applied_total"]         = se.applied;
+            sej["skipped_route_total"]   = se.skipped_route;
+            sej["skipped_nothink_total"] = se.skipped_nothink;
+            sej["skipped_other_total"]   = se.skipped_other;
+        }
+        if (o.contains("engine") && o["engine"].is_object()) {
+            o["engine"]["state_edit"] = sej;
+        }
+        o["state_edit"] = std::move(sej);
+    }
+#endif
+#ifdef RAD_OMNI_ONLY
     /* OMNI-ONLY — DO NOT UPSTREAM: resolved Smart Auto-Defaults transparency object.
      * Contains only canonical setting keys, scalar values, source enums, and flag hints --
      * strictly zero host filesystem paths or secrets, safe for both admin and read-only callers. */

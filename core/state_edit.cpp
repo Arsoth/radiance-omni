@@ -410,9 +410,11 @@ std::vector<std::string> state_edit_parse_routes(const std::string& csv) {
 }
 
 void StateEditSeqTracker::configure(bool route_gated, bool skip_nothink,
-                                    const std::string& routes_csv) {
+                                    const std::string& routes_csv,
+                                    float min_margin) {
     route_gated_   = route_gated;
     skip_nothink_  = skip_nothink;
+    min_margin_    = (std::isfinite(min_margin) && min_margin > 0.0f) ? min_margin : 0.0f;
     target_routes_ = state_edit_parse_routes(routes_csv);
     /* Fail closed: if route_gated_ is true and target_routes_ is empty, match zero routes. */
 }
@@ -427,6 +429,8 @@ void StateEditSeqTracker::on_prefill_chunk(uint64_t seq, int32_t ctx_len, bool r
         e.applied       = false;
         e.has_route     = false;
         e.cast_route_id = -2;
+        e.has_margin    = false;
+        e.cast_margin   = -1.0f;
     }
 }
 
@@ -436,13 +440,33 @@ void StateEditSeqTracker::on_preempt(uint64_t seq) {
         it->second.applied       = false;
         it->second.has_route     = false;
         it->second.cast_route_id = -2;
+        it->second.has_margin    = false;
+        it->second.cast_margin   = -1.0f;
     }
 }
 
-void StateEditSeqTracker::on_cast_route(uint64_t seq, int32_t route_id) {
+void StateEditSeqTracker::on_cast_route(uint64_t seq, int32_t route_id,
+                                        float margin, bool has_margin) {
     Entry& e = entries_[seq];
     e.has_route     = true;
     e.cast_route_id = route_id;
+    e.has_margin    = has_margin && std::isfinite(margin);
+    e.cast_margin   = e.has_margin ? margin : -1.0f;
+}
+
+bool StateEditSeqTracker::latched_route(uint64_t seq, int32_t* out_route_id,
+                                        float* out_margin, bool* out_has_margin) const {
+    auto it = entries_.find(seq);
+    if (it == entries_.end() || !it->second.has_route) {
+        if (out_route_id) *out_route_id = -2;
+        if (out_margin) *out_margin = -1.0f;
+        if (out_has_margin) *out_has_margin = false;
+        return false;
+    }
+    if (out_route_id) *out_route_id = it->second.cast_route_id;
+    if (out_margin) *out_margin = it->second.cast_margin;
+    if (out_has_margin) *out_has_margin = it->second.has_margin;
+    return true;
 }
 
 bool StateEditSeqTracker::matches_route(int32_t route_id,
@@ -455,23 +479,45 @@ bool StateEditSeqTracker::matches_route(int32_t route_id,
     return false;
 }
 
+StateEditDecision StateEditSeqTracker::evaluate(uint64_t seq,
+                                                bool is_prefill,
+                                                bool produces_token,
+                                                bool is_running,
+                                                bool thinking_disabled,
+                                                const std::vector<std::string>& route_names,
+                                                bool eff_scale_zero,
+                                                bool skipped_other_req) const {
+    if (!is_prefill || !produces_token) return StateEditDecision::IgnoreNotEligible;
+
+    auto it = entries_.find(seq);
+    if (it != entries_.end() && it->second.applied) return StateEditDecision::IgnoreNotEligible;
+
+    if (!is_running || eff_scale_zero || skipped_other_req) return StateEditDecision::SkippedOther;
+    if (skip_nothink_ && thinking_disabled) return StateEditDecision::SkippedNothink;
+
+    if (!route_gated_) return StateEditDecision::Apply;
+
+    /* Route-gated mode: fail-closed unless a latched CAST route explicitly matches target_routes_
+     * and (when min_margin_ > 0) carries a finite router margin >= min_margin_. */
+    if (it == entries_.end() || !it->second.has_route) return StateEditDecision::SkippedRoute;
+    if (!matches_route(it->second.cast_route_id, route_names)) return StateEditDecision::SkippedRoute;
+    if (min_margin_ > 0.0f) {
+        if (!it->second.has_margin || !std::isfinite(it->second.cast_margin) ||
+            it->second.cast_margin < min_margin_) {
+            return StateEditDecision::SkippedRoute;
+        }
+    }
+    return StateEditDecision::Apply;
+}
+
 bool StateEditSeqTracker::should_apply(uint64_t seq,
                                        bool is_prefill,
                                        bool produces_token,
                                        bool is_running,
                                        bool thinking_disabled,
                                        const std::vector<std::string>& route_names) const {
-    if (!is_prefill || !produces_token || !is_running) return false;
-    if (skip_nothink_ && thinking_disabled) return false;
-
-    auto it = entries_.find(seq);
-    if (it != entries_.end() && it->second.applied) return false;
-
-    if (!route_gated_) return true;
-
-    /* Route-gated mode: fail-closed unless a latched CAST route explicitly matches target_routes_. */
-    if (it == entries_.end() || !it->second.has_route) return false;
-    return matches_route(it->second.cast_route_id, route_names);
+    return evaluate(seq, is_prefill, produces_token, is_running, thinking_disabled, route_names) ==
+           StateEditDecision::Apply;
 }
 
 void StateEditSeqTracker::mark_applied(uint64_t seq) {

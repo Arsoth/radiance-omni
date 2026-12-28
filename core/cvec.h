@@ -68,10 +68,16 @@ inline constexpr int     kCastMaxRoutes      = 16;
 inline constexpr int     kCastMaxExperts     = 16;
 inline constexpr int     kCastMaxTokenGates  = 4;
 inline constexpr int     kCastMaxOodRank     = 128;
-/* Factorized dual-slot (THINK_ROUTE + OUTPUT_ROUTE) trailing metadata block appended past the end
- * of CastDevice ONLY when `cast.factorized_output_route == true` (zero ABI break, zero shift of
- * any existing OOD / token-gate offsets). */
+/* Trailing metadata block appended past the end of CastDevice (zero ABI break, zero shift of
+ * any existing OOD / token-gate offsets):
+ *   - "HAT2" (`kCastFactMetaMagic`):   [route_margin[256] (optional)] [out_route[256]] [meta[16]]
+ *   - "HAT3" (`kCastMarginOnlyMagic`): [route_margin[256]] [meta[16]]
+ * When `meta[5] == kCastMarginMetaMagic ("MARG")` and `meta[6] == 256`, `hc_cast_route` records
+ * each slot's exact FP32 router decision margin (`top1 - top2` / top-2 effective margin, or `-1`
+ * on OOD/empty-eligible abstention) for `RADIANCE_CAST_TRACE` and `--state-edit-min-margin`. */
 inline constexpr int32_t kCastFactMetaMagic      = 0x48415432; /* "HAT2" */
+inline constexpr int32_t kCastMarginOnlyMagic    = 0x48415433; /* "HAT3" */
+inline constexpr int32_t kCastMarginMetaMagic    = 0x4D415247; /* "MARG" */
 inline constexpr int     kCastFactMetaElems      = 16;         /* 64B aligned */
 inline constexpr size_t  kCastOutRouteCacheCap   = 4096;
 
@@ -1409,10 +1415,11 @@ struct CastDevice {
     const int32_t* rmap = nullptr;
     int32_t*       seq_route = nullptr;
     int32_t*       seq_out_route = nullptr; /* non-null only when cast_factorized_output_route == true */
+    float*         seq_margin = nullptr;    /* [kCastMaxSeqSlots] exact FP32 CAST decision margin */
     /* Total int32 elements addressable from `seq_route` (exported in low 32 bits of
-     * `RadControlVector::cast_max_slots`). Legacy non-factorized bundles stay `256 + 4096`;
-     * factorized bundles extend past `seq_out_route + fact_meta[16]` while `rad_block_hc.h` and
-     * all kernels clamp per-token routing `tok_cap` to `HC_CAST_PER_TOK_CAP = 4096`. */
+     * `RadControlVector::cast_max_slots`). Extends past `[seq_margin] [seq_out_route] meta[16]`
+     * while `rad_block_hc.h` and all kernels clamp per-token routing `tok_cap` to
+     * `HC_CAST_PER_TOK_CAP = 4096`. */
     int64_t        seq_total_elems = kCastMaxSeqSlots + kCastPerTokCap;
     float*         ood_dist = nullptr;
     float*         gate_state = nullptr;

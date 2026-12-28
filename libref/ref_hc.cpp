@@ -558,11 +558,18 @@ static inline float ref_i32_bits_to_f32(int32_t bits) {
     return f;
 }
 
+static inline int32_t ref_f32_to_i32_bits(float f) {
+    int32_t bits = 0;
+    std::memcpy(&bits, &f, sizeof(bits));
+    return bits;
+}
+
 static inline int32_t ref_cast_select_route(const double* scores, int n_routes,
                                             const float* bias, bool has_meta,
                                             uint32_t head_mask, uint32_t ctx_bits,
                                             float min_margin, float soft_margin,
-                                            float top2_min_score) {
+                                            float top2_min_score,
+                                            float* out_margin = nullptr) {
     int best1_r = -1, best2_r = -1, n_elig = 0;
     double best1_s = -1e30, best2_s = -1e30, best3_s = -1e30;
     for (int c = 0; c < n_routes; ++c) {
@@ -586,7 +593,10 @@ static inline int32_t ref_cast_select_route(const double* scores, int n_routes,
             best3_s = sc;
         }
     }
-    if (n_elig <= 0 || best1_r < 0) return -1;
+    if (n_elig <= 0 || best1_r < 0) {
+        if (out_margin) *out_margin = -1.0f;
+        return -1;
+    }
     bool top2_active = false;
     if (has_meta && top2_min_score > 0.0f && n_elig >= 2 && best2_r >= 0 &&
         best2_s >= (double)top2_min_score) {
@@ -598,6 +608,7 @@ static inline int32_t ref_cast_select_route(const double* scores, int n_routes,
         : (top2_active
             ? ((n_elig >= 3) ? (best1_s - best3_s) : (best1_s - 0.0))
             : (best1_s - best2_s));
+    if (out_margin) *out_margin = (float)margin;
     int best = best1_r;
     if (n_elig > 1 && margin < (double)min_margin) best = -1;
     if (best < 0) return -1;
@@ -682,13 +693,24 @@ int ref_hc_cast_route(const RadArgs* a, RadStream) {
     }
     const int32_t* fmeta = (max_slots >= 16) ? (sr + (max_slots - 16)) : nullptr;
     const bool fact_hdr_ok = (fmeta != nullptr && fmeta[0] == 0x48415432);
-    const int out_slots = fact_hdr_ok ? fmeta[4] : 0;
-    int32_t* sr_out = (fact_hdr_ok && out_slots > 0 && out_slots <= max_slots - 16)
+    const bool any_hdr_ok  = (fmeta != nullptr && (fmeta[0] == 0x48415432 || fmeta[0] == 0x48415433));
+    const int out_slots = (fact_hdr_ok && fmeta[4] > 0 && fmeta[4] <= max_slots - 16) ? fmeta[4] : 0;
+    int32_t* sr_out = (fact_hdr_ok && out_slots > 0)
                           ? (sr + (max_slots - 16 - out_slots))
                           : nullptr;
-    if (sr_out) {
-        const int64_t non_out = max_slots - 16 - out_slots;
-        if (seq_slots > non_out) seq_slots = non_out;
+    const int margin_slots = (any_hdr_ok && fmeta[5] == 0x4D415247 && fmeta[6] > 0 &&
+                              (int64_t)out_slots + (int64_t)fmeta[6] <= max_slots - 16)
+                                 ? fmeta[6] : 0;
+    int32_t* sr_margin = (margin_slots > 0)
+                             ? (sr + (max_slots - 16 - out_slots - margin_slots))
+                             : nullptr;
+    if (any_hdr_ok) {
+        const int64_t non_trailer = max_slots - 16 - out_slots - margin_slots;
+        if (seq_slots > non_trailer) seq_slots = non_trailer;
+        if (!tok && tr) {
+            const int64_t avail_tok = non_trailer - 256;
+            tok_cap = std::min<int64_t>(tok_cap, avail_tok > 0 ? avail_tok : 0);
+        }
     }
     const uint32_t think_head_mask  = fact_hdr_ok ? ((uint32_t)fmeta[1] & 0xFFFFu) : 0xFFFFu;
     const uint32_t output_head_mask = fact_hdr_ok ? ((uint32_t)fmeta[2] & 0xFFFFu) : 0xFFFFu;
@@ -770,7 +792,10 @@ int ref_hc_cast_route(const RadArgs* a, RadStream) {
             if (write_slot && ood_out && slot < ood_cap) ood_out[slot] = (float)d_ood;
             if (tau_ood > 0.0 && d_ood > tau_ood) {
                 if (write_tok)  tr[r]        = -1;
-                if (write_slot) sr[slot]     = -1;
+                if (write_slot) {
+                    sr[slot] = -1;
+                    if (sr_margin && slot < margin_slots) sr_margin[slot] = ref_f32_to_i32_bits(-1.0f);
+                }
                 if (write_out)  sr_out[slot] = -1;
                 continue;
             }
@@ -784,12 +809,16 @@ int ref_hc_cast_route(const RadArgs* a, RadStream) {
             scores[c] = (double)bias[c] + acc * inv_norm;
         }
         if (write_tok || write_slot) {
+            float sel_margin = -1.0f;
             const int32_t out_val = ref_cast_select_route(
                 scores, (int)n_routes, bias, has_meta,
                 fact_mode ? think_head_mask : 0xFFFFu, turn_ctx,
-                min_margin, soft_margin, top2_min_score);
+                min_margin, soft_margin, top2_min_score, &sel_margin);
             if (write_tok)  tr[r]    = out_val;
-            if (write_slot) sr[slot] = out_val;
+            if (write_slot) {
+                sr[slot] = out_val;
+                if (sr_margin && slot < margin_slots) sr_margin[slot] = ref_f32_to_i32_bits(sel_margin);
+            }
         }
         if (write_out) {
             sr_out[slot] = ref_cast_select_route(
@@ -956,13 +985,21 @@ int ref_hc_cast_add(const RadArgs* a, RadStream) {
     }
     const int32_t* fmeta = (max_slots >= 16) ? (sr + (max_slots - 16)) : nullptr;
     const bool fact_hdr_ok = (fmeta != nullptr && fmeta[0] == 0x48415432);
-    const int out_slots = fact_hdr_ok ? fmeta[4] : 0;
-    const int32_t* sr_out = (fact_hdr_ok && out_slots > 0 && out_slots <= max_slots - 16)
+    const bool any_hdr_ok  = (fmeta != nullptr && (fmeta[0] == 0x48415432 || fmeta[0] == 0x48415433));
+    const int out_slots = (fact_hdr_ok && fmeta[4] > 0 && fmeta[4] <= max_slots - 16) ? fmeta[4] : 0;
+    const int32_t* sr_out = (fact_hdr_ok && out_slots > 0)
                                 ? (sr + (max_slots - 16 - out_slots))
                                 : nullptr;
-    if (sr_out) {
-        const int64_t non_out = max_slots - 16 - out_slots;
-        if (seq_slots > non_out) seq_slots = non_out;
+    const int margin_slots = (any_hdr_ok && fmeta[5] == 0x4D415247 && fmeta[6] > 0 &&
+                              (int64_t)out_slots + (int64_t)fmeta[6] <= max_slots - 16)
+                                 ? fmeta[6] : 0;
+    if (any_hdr_ok) {
+        const int64_t non_trailer = max_slots - 16 - out_slots - margin_slots;
+        if (seq_slots > non_trailer) seq_slots = non_trailer;
+        if (!tok && tr) {
+            const int64_t avail_tok = non_trailer - 256;
+            tok_cap = std::min<int64_t>(tok_cap, avail_tok > 0 ? avail_tok : 0);
+        }
     }
     const RadTensor* gu_t = (a->n_t > 6 && a->t[6].data) ? &a->t[6] : nullptr;
     const RadTensor* gt_t = (a->n_t > 7 && a->t[7].data) ? &a->t[7] : nullptr;

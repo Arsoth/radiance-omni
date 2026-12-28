@@ -4502,14 +4502,16 @@ bool control_vector_upload_cast(const ControlVector& cv, int rank, CastDevice* o
         tail = off_ood + kCastOodDistBytes;
     }
     const bool need_fact = cv.cast_factorized_output_route;
+    const int64_t off_margin = align64(tail);
+    const int64_t b_margin   = (int64_t)kCastMaxSeqSlots * 4;
     int64_t off_out_route = 0;
-    int64_t seq_total_elems = kCastMaxSeqSlots + kCastPerTokCap;
+    int64_t off_meta      = off_margin + b_margin;
     if (need_fact) {
-        off_out_route = align64(tail);
-        const int64_t b_out_block = (int64_t)(kCastMaxSeqSlots + kCastFactMetaElems) * 4;
-        tail = off_out_route + b_out_block;
-        seq_total_elems = (off_out_route - off_seq) / 4 + kCastMaxSeqSlots + kCastFactMetaElems;
+        off_out_route = off_margin + b_margin;
+        off_meta      = off_out_route + (int64_t)kCastMaxSeqSlots * 4;
     }
+    tail = off_meta + (int64_t)kCastFactMetaElems * 4;
+    const int64_t seq_total_elems = (off_meta - off_seq) / 4 + kCastFactMetaElems;
     const int64_t total = align64(tail);
 
     std::vector<uint8_t> staging((size_t) total, 0);
@@ -4524,10 +4526,15 @@ bool control_vector_upload_cast(const ControlVector& cv, int rank, CastDevice* o
         for (int64_t i = 0; i < n_sc; ++i) sc_init[i] = std::nanf("");
         std::memcpy(staging.data() + off_gate_tbl, cv.cast_gate_tbl.data(), (size_t) b_gate_tbl);
     }
+    {
+        int32_t* m_init = (int32_t*)(staging.data() + off_margin);
+        const int32_t neg1_bits = f32_to_i32_bits(-1.0f);
+        for (int i = 0; i < kCastMaxSeqSlots; ++i) m_init[i] = neg1_bits;
+    }
+    int32_t* fmeta = (int32_t*)(staging.data() + off_meta);
     if (need_fact) {
         int32_t* out_init = (int32_t*)(staging.data() + off_out_route);
         for (int i = 0; i < kCastMaxSeqSlots; ++i) out_init[i] = -1;
-        int32_t* fmeta = out_init + kCastMaxSeqSlots;
         fmeta[0] = kCastFactMetaMagic;
         fmeta[1] = (int32_t) cv.cast_think_route_mask;
         fmeta[2] = (int32_t) cv.cast_output_route_mask;
@@ -4535,7 +4542,11 @@ bool control_vector_upload_cast(const ControlVector& cv, int rank, CastDevice* o
                        ? f32_to_i32_bits(cv.cast_output_min_margin)
                        : -1;
         fmeta[4] = kCastMaxSeqSlots;
+    } else {
+        fmeta[0] = kCastMarginOnlyMagic;
     }
+    fmeta[5] = kCastMarginMetaMagic;
+    fmeta[6] = kCastMaxSeqSlots;
 
     void* d = rad_dev_alloc(total, RAD_MEM_DEVICE);
     if (!d) {
@@ -4563,6 +4574,7 @@ bool control_vector_upload_cast(const ControlVector& cv, int rank, CastDevice* o
     out->rmap        = (const int32_t*)(p + off_rmap);
     out->seq_route       = (int32_t*)(p + off_seq);
     out->seq_out_route   = need_fact ? (int32_t*)(p + off_out_route) : nullptr;
+    out->seq_margin      = (float*)(p + off_margin);
     out->seq_total_elems = seq_total_elems;
     out->ood_dist        = (need_ood || need_gates) ? (float*)(p + off_ood) : nullptr;
     out->gate_state  = need_gates ? (float*)(p + off_gate_state) : nullptr;

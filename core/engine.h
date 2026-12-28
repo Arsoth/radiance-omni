@@ -363,6 +363,23 @@ public:
 #endif
     };
     LoopBreakerStats loop_breaker_stats() const;
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: Arm C LPTune one-shot recurrent state-edit telemetry. */
+    struct StateEditStats {
+        bool        active          = false;
+        std::string adapter;
+        float       eff_scale       = 0.0f;
+        bool        route_gate      = false;
+        std::string routes;
+        float       min_margin      = 0.0f;
+        bool        skip_nothink    = false;
+        int64_t     applied         = 0;
+        int64_t     skipped_route   = 0;
+        int64_t     skipped_nothink = 0;
+        int64_t     skipped_other   = 0;
+    };
+    StateEditStats state_edit_stats() const;
+#endif
 
 private:
     friend struct EngineBaseWeightsTestAccess;
@@ -1558,6 +1575,9 @@ private:
     float                            state_edit_eps_               = 1e-12f;
     bool                             state_edit_active_            = false;
     std::atomic<int64_t>             state_edit_applied_count_{0};
+    std::atomic<int64_t>             state_edit_skipped_route_count_{0};
+    std::atomic<int64_t>             state_edit_skipped_nothink_count_{0};
+    std::atomic<int64_t>             state_edit_skipped_other_count_{0};
     int  state_edit_bringup();
     void state_edit_fini();
     bool state_edit_pending_in_plan(const StepPlan& plan) const;
@@ -1713,10 +1733,12 @@ private:
     bool      cast_out_seed_busy_[2] = { false, false };
     int       cast_out_seed_buf_ = 0;
     float*    cast_ood_h_     = nullptr;
+    float*    cast_margin_h_  = nullptr;
     std::vector<CastRouteEvent> cast_route_pending_;
-    bool      cast_route_has_ood_ = false;
-    bool      cast_route_has_out_ = false;
-    bool      cast_route_on_d2h_  = false;
+    bool      cast_route_has_ood_    = false;
+    bool      cast_route_has_out_    = false;
+    bool      cast_route_has_margin_ = false;
+    bool      cast_route_on_d2h_     = false;
     CastOutRouteCache                       cast_out_route_cache_{};
     std::array<uint64_t, kCastMaxSeqSlots>  cast_out_valid_seq_{};
     std::vector<CastOutRouteSeed>           cast_out_seeds_;

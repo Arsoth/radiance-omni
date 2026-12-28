@@ -4475,9 +4475,12 @@ int Engine::state_edit_bringup() {
     state_edit_eps_       = eps;
     state_edit_tracker_.clear();
     state_edit_tracker_.configure(cfg_.state_edit_route_gate, cfg_.state_edit_skip_nothink,
-                                  cfg_.state_edit_routes);
+                                  cfg_.state_edit_routes, cfg_.state_edit_min_margin);
     state_edit_active_    = true;
     state_edit_applied_count_.store(0, std::memory_order_relaxed);
+    state_edit_skipped_route_count_.store(0, std::memory_order_relaxed);
+    state_edit_skipped_nothink_count_.store(0, std::memory_order_relaxed);
+    state_edit_skipped_other_count_.store(0, std::memory_order_relaxed);
 
     if (cfg_.state_edit_route_gate) {
         if (cvec_.has_cast()) {
@@ -4486,6 +4489,10 @@ int Engine::state_edit_bringup() {
             RAD_WARN("state_edit: --state-edit-route-gate on requested without a loaded CAST "
                      "router; route-gated edits will stay inactive (fail-closed)");
         }
+    } else if (cfg_.state_edit_min_margin > 0.0f) {
+        RAD_WARN("state_edit: --state-edit-min-margin %.4g has no effect while "
+                 "--state-edit-route-gate is off",
+                 (double)cfg_.state_edit_min_margin);
     }
 
     /* Release host float copies now that per-rank device copies are uploaded. */
@@ -4495,7 +4502,8 @@ int Engine::state_edit_bringup() {
     state_edit_adapter_.gain.shrink_to_fit();
 
     RAD_INFO("state_edit: ACTIVE %s (%lld layers, %lld heads, %lldx%lld, eff_scale=%.4g, "
-             "eps=%.1e, route_gate=%s[%s], skip_nothink=%s, kv_group=%s, batched=%d, kernel=%s)",
+             "eps=%.1e, route_gate=%s[%s], min_margin=%.4g, skip_nothink=%s, kv_group=%s, "
+             "batched=%d, kernel=%s)",
              state_edit_adapter_.adapter_name.c_str(),
              (long long)state_edit_adapter_.n_layers,
              (long long)state_edit_adapter_.n_head_all,
@@ -4505,6 +4513,7 @@ int Engine::state_edit_bringup() {
              (double)state_edit_eps_,
              cfg_.state_edit_route_gate ? "on" : "off",
              cfg_.state_edit_routes.c_str(),
+             (double)state_edit_tracker_.min_margin(),
              cfg_.state_edit_skip_nothink ? "on" : "off",
              kvg0.name.c_str(),
              state_edit_contiguous_layers_ ? 1 : 0,
@@ -4553,10 +4562,40 @@ void Engine::state_edit_prepare_step(const StepPlan& plan) {
 int Engine::state_edit_post_commit(const StepPlan& plan, bool have_tp_lock,
                                    const std::vector<int>& tp_cards, bool* out_launched) {
     if (out_launched) *out_launched = false;
-    if (!state_edit_active_ || state_edit_eff_scale_ == 0.0f || state_edit_kv_group_ < 0 ||
-        ranks_.empty() || !ranks_[0])
+    if (!state_edit_active_ || state_edit_kv_group_ < 0 || ranks_.empty() || !ranks_[0])
         return RAD_OK;
 
+    bool any_prefill_tok = false;
+    for (const StepEntry& e : plan.e) {
+        if (e.is_prefill && e.produces_token) { any_prefill_tok = true; break; }
+    }
+    if (!any_prefill_tok) return RAD_OK;
+
+    static const bool cast_trace_on = []() {
+        const char* e = std::getenv("RADIANCE_CAST_TRACE");
+        return e && *e && std::strcmp(e, "0") != 0;
+    }();
+    auto trace_decision = [&](uint64_t seq, const char* what) {
+        if (!cast_trace_on) return;
+        int32_t rid = -2;
+        float   mgn = -1.0f;
+        bool    has_m = false;
+        state_edit_tracker_.latched_route(seq, &rid, &mgn, &has_m);
+        const char* rnm = (rid >= 0 && (size_t)rid < cvec_.cast_route_names.size())
+                              ? cvec_.cast_route_names[(size_t)rid].c_str()
+                              : (rid == -1 ? "none" : "unlatched");
+        if (has_m) {
+            RAD_INFO("state_edit: seq=%llu decision=%s route=%d (%s) margin=%.4f (min_margin=%.4f)",
+                     (unsigned long long)seq, what, (int)rid, rnm,
+                     (double)mgn, (double)state_edit_tracker_.min_margin());
+        } else {
+            RAD_INFO("state_edit: seq=%llu decision=%s route=%d (%s) (min_margin=%.4f)",
+                     (unsigned long long)seq, what, (int)rid, rnm,
+                     (double)state_edit_tracker_.min_margin());
+        }
+    };
+
+    const bool eff_scale_zero = (state_edit_eff_scale_ == 0.0f);
     struct PendingEdit {
         uint64_t seq  = 0;
         int32_t  slot = -1;
@@ -4568,39 +4607,68 @@ int Engine::state_edit_post_commit(const StepPlan& plan, bool have_tp_lock,
             /* Resolve via Scheduler's live table (never dereference e.req after commit()). */
             const Request* r = sched_.live_req_locked(e.slot, e.seq);
             const bool is_running = (r != nullptr && r->state == ReqState::Running);
+            const bool skipped_other_req = (r != nullptr && (r->parcel_out || r->embed));
+
+            bool think_off = false;
+            if (is_running && !skipped_other_req && !eff_scale_zero) {
+                ReasoningSpan rspan = r->sp.reasoning;
+                if (!rspan.has_close_seq()) {
+                    if (cast_cfg_.explicit_reasoning.has_close_seq())
+                        rspan.copy_close_from(cast_cfg_.explicit_reasoning, /*update_single=*/true);
+                    else if (cast_cfg_.default_reasoning.has_close_seq())
+                        rspan.copy_close_from(cast_cfg_.default_reasoning, /*update_single=*/true);
+                    else if (loop_breaker_default_span_.has_close_seq())
+                        rspan.copy_close_from(loop_breaker_default_span_, /*update_single=*/true);
+                }
+                if (rspan.effective_open_len() == 0) {
+                    if (cast_cfg_.explicit_reasoning.effective_open_len() > 0)
+                        rspan.copy_open_from(cast_cfg_.explicit_reasoning, /*update_single=*/true);
+                    else if (cast_cfg_.default_reasoning.effective_open_len() > 0)
+                        rspan.copy_open_from(cast_cfg_.default_reasoning, /*update_single=*/true);
+                    else if (loop_breaker_default_span_.effective_open_len() > 0)
+                        rspan.copy_open_from(loop_breaker_default_span_, /*update_single=*/true);
+                }
+                think_off =
+                    (r->reasoning_effort == "off" || r->reasoning_effort == "none" ||
+                     reasoning_prompt_closed_think(r->prompt, rspan));
+            }
+
+            const StateEditDecision dec = state_edit_tracker_.evaluate(
+                e.seq, e.is_prefill, e.produces_token, is_running, think_off,
+                cvec_.cast_route_names, eff_scale_zero, skipped_other_req);
+            if (dec == StateEditDecision::IgnoreNotEligible) {
+                if (!is_running) state_edit_tracker_.on_finish(e.seq);
+                continue;
+            }
+            if (dec == StateEditDecision::SkippedRoute) {
+                state_edit_skipped_route_count_.fetch_add(1, std::memory_order_relaxed);
+                trace_decision(e.seq, "skipped_route");
+                if (!is_running) state_edit_tracker_.on_finish(e.seq);
+                continue;
+            }
+            if (dec == StateEditDecision::SkippedNothink) {
+                state_edit_skipped_nothink_count_.fetch_add(1, std::memory_order_relaxed);
+                trace_decision(e.seq, "skipped_nothink");
+                if (!is_running) state_edit_tracker_.on_finish(e.seq);
+                continue;
+            }
+            if (dec == StateEditDecision::SkippedOther) {
+                state_edit_skipped_other_count_.fetch_add(1, std::memory_order_relaxed);
+                trace_decision(e.seq, "skipped_other");
+                if (!is_running) state_edit_tracker_.on_finish(e.seq);
+                continue;
+            }
             if (!is_running) {
                 state_edit_tracker_.on_finish(e.seq);
                 continue;
             }
-            /* Skip disaggregated prefill parcels (exported async by export_pump_loop) & embeds. */
-            if (r->parcel_out || r->embed) continue;
-
-            ReasoningSpan rspan = r->sp.reasoning;
-            if (!rspan.has_close_seq()) {
-                if (cast_cfg_.explicit_reasoning.has_close_seq())
-                    rspan.copy_close_from(cast_cfg_.explicit_reasoning, /*update_single=*/true);
-                else if (cast_cfg_.default_reasoning.has_close_seq())
-                    rspan.copy_close_from(cast_cfg_.default_reasoning, /*update_single=*/true);
-                else if (loop_breaker_default_span_.has_close_seq())
-                    rspan.copy_close_from(loop_breaker_default_span_, /*update_single=*/true);
-            }
-            if (rspan.effective_open_len() == 0) {
-                if (cast_cfg_.explicit_reasoning.effective_open_len() > 0)
-                    rspan.copy_open_from(cast_cfg_.explicit_reasoning, /*update_single=*/true);
-                else if (cast_cfg_.default_reasoning.effective_open_len() > 0)
-                    rspan.copy_open_from(cast_cfg_.default_reasoning, /*update_single=*/true);
-                else if (loop_breaker_default_span_.effective_open_len() > 0)
-                    rspan.copy_open_from(loop_breaker_default_span_, /*update_single=*/true);
-            }
-            const bool think_off =
-                (r->reasoning_effort == "off" || r->reasoning_effort == "none" ||
-                 reasoning_prompt_closed_think(r->prompt, rspan));
-            if (!state_edit_tracker_.should_apply(e.seq, e.is_prefill, e.produces_token,
-                                                  is_running, think_off, cvec_.cast_route_names)) {
-                continue;
-            }
             const int32_t slot = ranks_[0]->kv.state_slot(e.seq, state_edit_kv_group_);
-            if (slot >= 0) edits.push_back(PendingEdit{ e.seq, slot });
+            if (slot >= 0) {
+                edits.push_back(PendingEdit{ e.seq, slot });
+            } else {
+                state_edit_skipped_other_count_.fetch_add(1, std::memory_order_relaxed);
+                trace_decision(e.seq, "skipped_no_slot");
+            }
         }
         return RAD_OK;
     });
@@ -4642,6 +4710,7 @@ int Engine::state_edit_post_commit(const StepPlan& plan, bool have_tp_lock,
         if (err_rc != RAD_OK) break;
         state_edit_tracker_.mark_applied(pe.seq);
         state_edit_applied_count_.fetch_add(1, std::memory_order_relaxed);
+        trace_decision(pe.seq, "applied");
     }
 
     /* Drain whenever we own local_lock OR on any error after launching GPU work (so fail_loop
@@ -4669,7 +4738,9 @@ static void publish_cast_route_events(const ControlVector& cvec,
                                       int32_t* base_route_by_card = nullptr,
                                       uint64_t* base_route_seq_by_card = nullptr,
                                       uint64_t* steer_seq_by_card = nullptr,
-                                      int32_t* steer_phase_by_card = nullptr
+                                      int32_t* steer_phase_by_card = nullptr,
+                                      const float* margin_h = nullptr,
+                                      bool has_margin = false
 #ifdef RAD_OMNI_ONLY
                                       , StateEditSeqTracker* state_edit_tracker = nullptr
 #endif
@@ -4682,6 +4753,8 @@ static void publish_cast_route_events(const ControlVector& cvec,
             out_cache->put(ev.last_user_hash, out_routes_h[card]);
         }
         const int32_t raw = routes_h[card];
+        const bool card_has_margin = has_margin && margin_h != nullptr && std::isfinite(margin_h[card]);
+        const float card_margin = card_has_margin ? margin_h[card] : -1.0f;
         if (base_route_by_card && base_route_seq_by_card) {
             base_route_by_card[card]     = raw;
             base_route_seq_by_card[card] = ev.req_id;
@@ -4697,7 +4770,8 @@ static void publish_cast_route_events(const ControlVector& cvec,
 #ifdef RAD_OMNI_ONLY
         /* Only latch final prefill-last routing events (`log_route == true`), never phase-7
          * `cold_user_pos` events which only write seq_out_route and leave seq_route stale. */
-        if (state_edit_tracker && ev.log_route) state_edit_tracker->on_cast_route(ev.req_id, rt1);
+        if (state_edit_tracker && ev.log_route)
+            state_edit_tracker->on_cast_route(ev.req_id, rt1, card_margin, card_has_margin);
 #endif
         if (ev.apply_route_sampling && route_sampling_enabled) {
             int32_t eff_rt = rt1;
@@ -4729,6 +4803,8 @@ static void publish_cast_route_events(const ControlVector& cvec,
         const char* rn1 = (rt1 >= 0 && (size_t)rt1 < cvec.cast_route_names.size())
                               ? cvec.cast_route_names[(size_t)rt1].c_str()
                               : "none";
+        char mgn_buf[32] = "";
+        if (card_has_margin) std::snprintf(mgn_buf, sizeof(mgn_buf), ", margin=%.4f", (double)card_margin);
         if (has_out && out_routes_h) {
             const int32_t oraw = out_routes_h[card];
             const int32_t ort  = oraw < 0 ? -1 : (oraw & 0xF);
@@ -4736,11 +4812,11 @@ static void publish_cast_route_events(const ControlVector& cvec,
                                   ? cvec.cast_route_names[(size_t)ort].c_str()
                                   : "none";
             if (has_ood && ood_h) {
-                RAD_INFO("cast: card=%d ctx=0x%x -> think_route=%d (%s) out_route=%d (%s) ood_dist=%.4f",
-                         card, (unsigned) ev.turn_ctx, rt1, rn1, ort, orn, (double) ood_h[card]);
+                RAD_INFO("cast: card=%d ctx=0x%x -> think_route=%d (%s%s) out_route=%d (%s) ood_dist=%.4f",
+                         card, (unsigned) ev.turn_ctx, rt1, rn1, mgn_buf, ort, orn, (double) ood_h[card]);
             } else {
-                RAD_INFO("cast: card=%d ctx=0x%x -> think_route=%d (%s) out_route=%d (%s)",
-                         card, (unsigned) ev.turn_ctx, rt1, rn1, ort, orn);
+                RAD_INFO("cast: card=%d ctx=0x%x -> think_route=%d (%s%s) out_route=%d (%s)",
+                         card, (unsigned) ev.turn_ctx, rt1, rn1, mgn_buf, ort, orn);
             }
             continue;
         }
@@ -4752,27 +4828,27 @@ static void publish_cast_route_events(const ControlVector& cvec,
                                       ? cvec.cast_route_names[(size_t)rt2].c_str()
                                       : "none";
                 const double w1 = cq > 0 ? (double)cq / 128.0 : 1.0;
-                RAD_INFO("cast: card=%d -> route1=%d (%s, w1=%.3f) + route2=%d (%s, w2=%.3f, ood_dist=%.4f, abstained=%d)",
-                         card, rt1, rn1, w1, rt2, rn2, (double)w2q / 64.0,
+                RAD_INFO("cast: card=%d -> route1=%d (%s, w1=%.3f%s) + route2=%d (%s, w2=%.3f, ood_dist=%.4f, abstained=%d)",
+                         card, rt1, rn1, w1, mgn_buf, rt2, rn2, (double)w2q / 64.0,
                          (double)d_ood, abstained);
             } else if (cq > 0) {
-                RAD_INFO("cast: card=%d -> route=%d (%s, conf=%.3f, ood_dist=%.4f, abstained=%d)",
-                         card, rt1, rn1, (double)cq / 128.0, (double)d_ood, abstained);
+                RAD_INFO("cast: card=%d -> route=%d (%s, conf=%.3f%s, ood_dist=%.4f, abstained=%d)",
+                         card, rt1, rn1, (double)cq / 128.0, mgn_buf, (double)d_ood, abstained);
             } else {
-                RAD_INFO("cast: card=%d -> route=%d (%s, ood_dist=%.4f, abstained=%d)",
-                         card, rt1, rn1, (double)d_ood, abstained);
+                RAD_INFO("cast: card=%d -> route=%d (%s%s, ood_dist=%.4f, abstained=%d)",
+                         card, rt1, rn1, mgn_buf, (double)d_ood, abstained);
             }
         } else if (w2q > 0) {
             const char* rn2 = (rt2 >= 0 && (size_t)rt2 < cvec.cast_route_names.size())
                                   ? cvec.cast_route_names[(size_t)rt2].c_str()
                                   : "none";
             const double w1 = cq > 0 ? (double)cq / 128.0 : 1.0;
-            RAD_INFO("cast: card=%d -> route1=%d (%s, w1=%.3f) + route2=%d (%s, w2=%.3f)",
-                     card, rt1, rn1, w1, rt2, rn2, (double)w2q / 64.0);
+            RAD_INFO("cast: card=%d -> route1=%d (%s, w1=%.3f%s) + route2=%d (%s, w2=%.3f)",
+                     card, rt1, rn1, w1, mgn_buf, rt2, rn2, (double)w2q / 64.0);
         } else if (cq > 0) {
-            RAD_INFO("cast: card=%d -> route=%d (%s, conf=%.3f)", card, rt1, rn1, (double)cq / 128.0);
+            RAD_INFO("cast: card=%d -> route=%d (%s, conf=%.3f%s)", card, rt1, rn1, (double)cq / 128.0, mgn_buf);
         } else {
-            RAD_INFO("cast: card=%d -> route=%d (%s)", card, rt1, rn1);
+            RAD_INFO("cast: card=%d -> route=%d (%s%s)", card, rt1, rn1, mgn_buf);
         }
     }
 }
@@ -4911,9 +4987,10 @@ int Engine::issue_think_loop_route_writes() {
  * created. */
 void Engine::issue_cast_route_readback() {
     cast_route_pending_.clear();
-    cast_route_has_ood_ = false;
-    cast_route_has_out_ = false;
-    cast_route_on_d2h_  = false;
+    cast_route_has_ood_    = false;
+    cast_route_has_out_    = false;
+    cast_route_has_margin_ = false;
+    cast_route_on_d2h_     = false;
     if (!cvec_.has_cast() || cast_devs_.empty() || !cast_devs_[0].seq_route) return;
     auto route_events = sched_.take_cast_route_events();
     if (route_events.empty() || ranks_.empty() || !ranks_[0]) return;
@@ -4927,9 +5004,17 @@ void Engine::issue_cast_route_readback() {
                          cast_devs_[0].ood_dist != nullptr;
     const bool has_out = cvec_.cast_factorized_output_route &&
                          cast_devs_[0].seq_out_route != nullptr;
+    const bool has_margin =
+        (cast_trace_on
+#ifdef RAD_OMNI_ONLY
+         || (state_edit_active_ && state_edit_tracker_.route_gated() &&
+             state_edit_tracker_.min_margin() > 0.0f)
+#endif
+        ) && cast_devs_[0].seq_margin != nullptr;
 
     if (d2h_stream_ && cast_d2h_ready_ && cast_d2h_done_ && cast_routes_h_ && cast_ood_h_ &&
-        (!has_out || cast_out_routes_h_ != nullptr)) {
+        (!has_out || cast_out_routes_h_ != nullptr) &&
+        (!has_margin || cast_margin_h_ != nullptr)) {
         const RadStream cst = ranks_[0]->ctx.stream();
         const int64_t rbytes = kCastMaxSeqSlots * (int64_t)sizeof(int32_t);
         const int64_t obytes = kCastMaxSeqSlots * (int64_t)sizeof(float);
@@ -4956,13 +5041,16 @@ void Engine::issue_cast_route_readback() {
                    rad_memcpy_async(cast_out_routes_h_, cast_devs_[0].seq_out_route, rbytes, copy_stream) >= 0) &&
                   (!has_ood ||
                    rad_memcpy_async(cast_ood_h_, cast_devs_[0].ood_dist, obytes, copy_stream) >= 0) &&
+                  (!has_margin ||
+                   rad_memcpy_async(cast_margin_h_, cast_devs_[0].seq_margin, obytes, copy_stream) >= 0) &&
                   rad_event_record(cast_d2h_done_, copy_stream) >= 0);
         }
         if (ok) {
-            cast_route_pending_ = std::move(route_events);
-            cast_route_has_ood_ = has_ood;
-            cast_route_has_out_ = has_out;
-            cast_route_on_d2h_  = !transfer_busy;
+            cast_route_pending_    = std::move(route_events);
+            cast_route_has_ood_    = has_ood;
+            cast_route_has_out_    = has_out;
+            cast_route_has_margin_ = has_margin;
+            cast_route_on_d2h_     = !transfer_busy;
             return;
         }
         /* Partial async enqueue failed: drain copy_stream so no untracked DMA remains in flight. */
@@ -4973,6 +5061,7 @@ void Engine::issue_cast_route_readback() {
     int32_t routes_h[kCastMaxSeqSlots];
     int32_t out_routes_h[kCastMaxSeqSlots];
     float   ood_h[kCastMaxSeqSlots] = {};
+    float   margin_h[kCastMaxSeqSlots] = {};
     const RadStream cst = ranks_[0]->ctx.stream();
     const bool ok_r  = rad_memcpy_async(routes_h, cast_devs_[0].seq_route,
                                         sizeof(routes_h), cst) >= 0;
@@ -4982,10 +5071,13 @@ void Engine::issue_cast_route_readback() {
     const bool ok_o  = !has_ood ||
                        rad_memcpy_async(ood_h, cast_devs_[0].ood_dist,
                                         sizeof(ood_h), cst) >= 0;
-    const bool synced = (!ok_r && !(has_out && ok_or) && !(has_ood && ok_o))
+    const bool ok_m  = !has_margin ||
+                       rad_memcpy_async(margin_h, cast_devs_[0].seq_margin,
+                                        sizeof(margin_h), cst) >= 0;
+    const bool synced = (!ok_r && !(has_out && ok_or) && !(has_ood && ok_o) && !(has_margin && ok_m))
                             ? false
                             : (rad_stream_sync(cst) >= 0);
-    if (ok_r && ok_or && ok_o && synced) {
+    if (ok_r && ok_or && ok_o && ok_m && synced) {
         std::string prof_id;
 #ifdef RAD_OMNI_ONLY
         if (const rad::omni::ModelDefaultProfile* prof = rad::omni::match_model_profile(
@@ -5004,7 +5096,8 @@ void Engine::issue_cast_route_readback() {
                                   think_loop_base_route_.data(),
                                   think_loop_base_route_seq_.data(),
                                   think_loop_steer_seq_.data(),
-                                  think_loop_steer_phase_.data()
+                                  think_loop_steer_phase_.data(),
+                                  has_margin ? margin_h : nullptr, has_margin
 #ifdef RAD_OMNI_ONLY
                                   , state_edit_active_ ? &state_edit_tracker_ : nullptr
 #endif
@@ -5016,11 +5109,13 @@ void Engine::finish_cast_route_readback() {
     if (cast_route_pending_.empty()) return;
     auto route_events = std::move(cast_route_pending_);
     cast_route_pending_.clear();
-    const bool has_ood = cast_route_has_ood_;
-    const bool has_out = cast_route_has_out_;
-    cast_route_has_ood_ = false;
-    cast_route_has_out_ = false;
-    cast_route_on_d2h_ = false;
+    const bool has_ood    = cast_route_has_ood_;
+    const bool has_out    = cast_route_has_out_;
+    const bool has_margin = cast_route_has_margin_;
+    cast_route_has_ood_    = false;
+    cast_route_has_out_    = false;
+    cast_route_has_margin_ = false;
+    cast_route_on_d2h_     = false;
     if (!cast_d2h_done_ || !cast_routes_h_) return;
     if (ranks_.empty() || !ranks_[0] || rad_dev_set(ranks_[0]->device) < 0) return;
     const int ev_st = rad_event_sync(cast_d2h_done_);
@@ -5052,7 +5147,8 @@ void Engine::finish_cast_route_readback() {
                               think_loop_base_route_.data(),
                               think_loop_base_route_seq_.data(),
                               think_loop_steer_seq_.data(),
-                              think_loop_steer_phase_.data()
+                              think_loop_steer_phase_.data(),
+                              has_margin ? cast_margin_h_ : nullptr, has_margin
 #ifdef RAD_OMNI_ONLY
                               , state_edit_active_ ? &state_edit_tracker_ : nullptr
 #endif
@@ -8765,6 +8861,26 @@ std::string Engine::engine_info() const {
 #endif
         e["loop_breaker"] = std::move(lb);
     }
+#ifdef RAD_OMNI_ONLY
+    {
+        const StateEditStats ses = state_edit_stats();
+        Json se;
+        se["enabled"] = ses.active;
+        if (ses.active) {
+            se["adapter"]               = ses.adapter;
+            se["eff_scale"]             = ses.eff_scale;
+            se["route_gate"]            = ses.route_gate;
+            se["routes"]                = ses.routes;
+            se["min_margin"]            = ses.min_margin;
+            se["skip_nothink"]          = ses.skip_nothink;
+            se["applied_total"]         = ses.applied;
+            se["skipped_route_total"]   = ses.skipped_route;
+            se["skipped_nothink_total"] = ses.skipped_nothink;
+            se["skipped_other_total"]   = ses.skipped_other;
+        }
+        e["state_edit"] = std::move(se);
+    }
+#endif
     e["checkpoint_slots"]       = cfg_.checkpoint_slots;
     if (!cfg_.checkpoint_dir.empty()) {
         e["checkpoint_dir"]           = cfg_.checkpoint_dir;
