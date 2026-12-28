@@ -685,6 +685,11 @@ static void attn_prokv_case(const Plugin& pl, const char* row_name, int64_t gqa,
     run_one("scalar_splitkv_merge", 256, 1, 4, 1, true, 0.035, 4e-3);
     /* (c) WMMA prefill path (q_len=72 >= 64, 16B aligned -> prokv_attn_wmma_kernel). */
     run_one("wmma_prefill_armC", 72, 72, 4, 1, false, 0.10, 1e-2);
+    /* (c2) Long-context Split-KV WMMA linear verify path (DFlash2 q_len=16/32, ctx>=1024). */
+    if ((kvdt == RAD_I4R || kvdt == RAD_I6R || kvdt == RAD_I6_4R) &&
+        (gqa == 2 || gqa == 4 || gqa == 8)) {
+        run_one("wmma_verify_splitkv", 1040, (gqa == 2) ? 32 : 16, 4, 1, true, 0.10, 1e-2);
+    }
     /* (d) Arm B (sink-only, prokv=0) parity check. */
     run_one("scalar_decode_armB", 40, 1, 4, 0, false, 0.035, 4e-3);
     /* (e) Negative control: run Arm C's centered KV with prokv=0 (no mu restoration) and prove
@@ -812,6 +817,92 @@ static void attn_prokv_tree_case(const Plugin& pl, const char* row_name, int64_t
            fmt_err(e) + (scratch_ok ? "" : " NO_SCRATCH") +
                (rc == RAD_OK ? "" : std::string(" rc=") + rad_strerror(rc)));
         dfree_all();
+    }
+
+    /* Long-context Split-KV WMMA tree-verify parity check (gqa in {2,4,8}, rotated KV, span >= 1024). */
+    const bool is_rot = (kvdt == RAD_I4R || kvdt == RAD_I6R || kvdt == RAD_I6_4R);
+    if (is_rot && (gqa == 2 || gqa == 4 || gqa == 8)) {
+        const int64_t TB2 = 1024;
+        const int64_t NT2 = (gqa == 2) ? 32 : 16;
+        const int64_t CTX2 = TB2 + NT2;
+        std::vector<int32_t> sp2((size_t)NT2, -1);
+        std::vector<int32_t> pos2((size_t)CTX2);
+        for (int64_t i = 0; i < TB2; ++i) pos2[(size_t)i] = (int32_t)i;
+        /* Multi-branch tree: root 0, branches off 0 and 1 with depths 0..4. */
+        std::vector<int32_t> dep2((size_t)NT2, 0);
+        for (int64_t i = 1; i < NT2; ++i) {
+            sp2[(size_t)i] = (i % 4 == 1) ? 0 : (int32_t)(i - 1);
+            dep2[(size_t)i] = dep2[(size_t)sp2[(size_t)i]] + 1;
+        }
+        for (int64_t i = 0; i < NT2; ++i) pos2[(size_t)(TB2 + i)] = (int32_t)(TB2 + dep2[(size_t)i]);
+
+        ProkvFixture fx2;
+        if (!build_prokv_fixture(seed ^ 0x574d4d41ULL, CTX2, gqa, kvdt, 4, 1, &fx2, &pos2)) {
+            ok((std::string(row_name) + " wmma_tree_splitkv vs libref").c_str(), false,
+               "wmma tree fixture build failed");
+            return;
+        }
+        const int64_t q_off2 = TB2 * gqa * fx2.hd;
+        std::vector<uint16_t> q_t2(fx2.q_all.begin() + q_off2, fx2.q_all.end());
+        std::vector<int32_t> cu2 = { 0, (int32_t)NT2 }, su2 = { (int32_t)CTX2 }, sidx2 = { 0 };
+        std::vector<uint16_t> o_ref2((size_t)(NT2 * gqa * fx2.hd), 0);
+        std::vector<RadParam> ap2 = {
+            pk_pi("q_len", NT2), pk_pi("head_dim", fx2.hd), pk_pi("gqa", gqa),
+            pk_pi("block_size", fx2.bs), pk_pi("causal", 1), pk_pi("window", 0),
+            pk_ps("q_dtype", "bf16"), pk_ps("kv_dtype", dt_name), pk_pf("scale", 1.0),
+            pk_pi("n_head", gqa), pk_pi("n_sink", 4), pk_pi("prokv", 1),
+            pk_pf("theta", 1000000.0), pk_pf("rope_scale", 1.0), pk_pi("rotary_dim", 128),
+            pk_ps("ladder", "head"), pk_pi("max_ctx", CTX2),
+        };
+        {
+            std::vector<RadTensor> rt2 = {
+                pk_t(q_t2.data(), RAD_BF16, { NT2, gqa * fx2.hd }),
+                pk_t(fx2.kv_buf.data(), kvdt, { fx2.n_blocks, fx2.nkv, fx2.bs, fx2.row_e }),
+                pk_t(fx2.bt.data(), RAD_I32, { 1, fx2.n_blocks }),
+                pk_t(su2.data(), RAD_I32, { 1 }),
+                t_nil, t_nil,
+                pk_t(cu2.data(), RAD_I32, { 2 }),
+                pk_t(o_ref2.data(), RAD_BF16, { NT2, gqa * fx2.hd }),
+                pk_t(sp2.data(), RAD_I32, { NT2 }),
+                pk_t(sidx2.data(), RAD_I32, { 1, 1 }),
+                pk_t(fx2.st_buf.data(), RAD_I32, { 1, fx2.nkv, RAD_PROKV_STATE_ROWS, fx2.hd }),
+            };
+            RadArgs ra2 = make_args(rt2, ap2);
+            const int rc = rr->launch(&ra2, nullptr);
+            if (rc != RAD_OK) {
+                ok((std::string(row_name) + " wmma_tree_splitkv vs libref").c_str(), false,
+                   rad_strerror(rc));
+                return;
+            }
+        }
+        for (bool with_scratch : { false, true }) {
+            void* d_o2 = dalloc((size_t)(NT2 * gqa * fx2.hd) * 2);
+            std::vector<RadTensor> gt2 = {
+                pk_t(dput(q_t2), RAD_BF16, { NT2, gqa * fx2.hd }),
+                pk_t(dput(fx2.kv_buf), kvdt, { fx2.n_blocks, fx2.nkv, fx2.bs, fx2.row_e }),
+                pk_t(dput(fx2.bt), RAD_I32, { 1, fx2.n_blocks }),
+                pk_t(dput(su2), RAD_I32, { 1 }),
+                t_nil, t_nil,
+                pk_t(dput(cu2), RAD_I32, { 2 }),
+                pk_t(d_o2, RAD_BF16, { NT2, gqa * fx2.hd }),
+                pk_t(dput(sp2), RAD_I32, { NT2 }),
+                pk_t(dput(sidx2), RAD_I32, { 1, 1 }),
+                pk_t(dput(fx2.st_buf), RAD_I32, { 1, fx2.nkv, RAD_PROKV_STATE_ROWS, fx2.hd }),
+            };
+            RadArgs ga2 = make_args(gt2, ap2, with_scratch ? rg : nullptr);
+            if (!with_scratch) { ga2.scratch = nullptr; ga2.scratch_bytes = 0; }
+            const bool scratch_ok = !with_scratch || (ga2.scratch != nullptr && ga2.scratch_bytes > 0);
+            const int rc = rg->launch(&ga2, nullptr);
+            st_stream_sync(nullptr);
+            auto o_gpu2 = dget<uint16_t>(d_o2, (size_t)(NT2 * gqa * fx2.hd));
+            ErrStats e2 = diff_bf16(o_gpu2, o_ref2);
+            ok((std::string(row_name) + (with_scratch ? " wmma_tree_splitkv" : " wmma_tree_unsplit") +
+                " vs libref").c_str(),
+               scratch_ok && rc == RAD_OK && e2.nonfinite == 0 && e2.max_abs < 0.10 && e2.rmse < 1e-2,
+               fmt_err(e2) + (scratch_ok ? "" : " NO_SCRATCH") +
+                   (rc == RAD_OK ? "" : std::string(" rc=") + rad_strerror(rc)));
+            dfree_all();
+        }
     }
 }
 
