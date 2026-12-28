@@ -443,6 +443,26 @@ int Engine::run_server() {
 #endif
         return c;
     };
+#ifdef RAD_OMNI_ONLY
+    if (state_edit_active_) {
+        d.state_edit_stats = [this] {
+            const StateEditStats s = state_edit_stats();
+            server::StateEditCounters c;
+            c.active          = s.active;
+            c.adapter         = s.adapter;
+            c.eff_scale       = s.eff_scale;
+            c.route_gate      = s.route_gate;
+            c.routes          = s.routes;
+            c.min_margin      = s.min_margin;
+            c.skip_nothink    = s.skip_nothink;
+            c.applied         = s.applied;
+            c.skipped_route   = s.skipped_route;
+            c.skipped_nothink = s.skipped_nothink;
+            c.skipped_other   = s.skipped_other;
+            return c;
+        };
+    }
+#endif
     d.save_prefix_cache = [this](const std::string& path,
                                  server::Deps::PrefixCacheSaveResult* out,
                                  std::string* why) -> int {

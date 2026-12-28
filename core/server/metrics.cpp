@@ -148,6 +148,17 @@ void Metrics::sample_loop_breaker(const LoopBreakerCounters& lb) {
     loop_breaker_ = lb;
 }
 
+#ifdef RAD_OMNI_ONLY
+void Metrics::sample_state_edit(const StateEditCounters& se) {
+    const bool any = se.active || se.applied > 0 || se.skipped_route > 0 ||
+                     se.skipped_nothink > 0 || se.skipped_other > 0;
+    if (!any && !state_edit_seen_.load(std::memory_order_relaxed)) return;
+    std::lock_guard<std::mutex> lk(sample_mu_);
+    state_edit_ = se;
+    state_edit_seen_.store(any, std::memory_order_release);
+}
+#endif
+
 void Metrics::sample(const SchedMetrics& m) {
     std::lock_guard<std::mutex> lk(sample_mu_);
     g_running_.set((double)m.running);
@@ -889,6 +900,30 @@ std::string Metrics::render() const {
         }
 #endif
     }
+#ifdef RAD_OMNI_ONLY
+    if (state_edit_seen_.load(std::memory_order_acquire)) {
+        StateEditCounters se;
+        {
+            std::lock_guard<std::mutex> lk(sample_mu_);
+            se = state_edit_;
+        }
+        if (se.active || se.applied > 0 || se.skipped_route > 0 ||
+            se.skipped_nothink > 0 || se.skipped_other > 0) {
+            w.counter("radiance:state_edit_applied_total",
+                      "OMNI-ONLY total sequences where LPTune one-shot recurrent state edit fired.",
+                      L, (double)se.applied);
+            w.counter("radiance:state_edit_skipped_route_total",
+                      "OMNI-ONLY sequences skipped by CAST route gate or --state-edit-min-margin.",
+                      L, (double)se.skipped_route);
+            w.counter("radiance:state_edit_skipped_nothink_total",
+                      "OMNI-ONLY sequences skipped because thinking was disabled (--state-edit-skip-nothink).",
+                      L, (double)se.skipped_nothink);
+            w.counter("radiance:state_edit_skipped_other_total",
+                      "OMNI-ONLY sequences skipped for other reasons (scale==0, parcel_out/embed, finished on token 0, etc.).",
+                      L, (double)se.skipped_other);
+        }
+    }
+#endif
 
     return w.out;
 }

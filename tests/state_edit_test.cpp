@@ -10,6 +10,10 @@
 #include "rad_internal.h"
 #ifdef RAD_OMNI_ONLY
 #include "state_edit.h"
+#include "cvec.h"
+#include "server/metrics.h"
+#include "server/server.h"
+#include "util/json.h"
 #endif
 
 #include <algorithm>
@@ -735,6 +739,7 @@ TEST(state_edit_cli_flags_and_defaults) {
     CHECK(!c.state_edit_route_gate);
     CHECK_EQ(c.state_edit_routes,
              std::string("reason,agentic,coding_math_reason,agentic_tools,code_tech,math_general,code_review"));
+    CHECK(std::fabs(c.state_edit_min_margin - 0.0f) < 1e-6f);
     CHECK(!c.state_edit_skip_nothink);
 
     const char* argv_ok[] = {
@@ -743,6 +748,7 @@ TEST(state_edit_cli_flags_and_defaults) {
         "--state-edit-scale", "0.5",
         "--state-edit-route-gate", "on",
         "--state-edit-routes", "coding_math_reason,tool_agent",
+        "--state-edit-min-margin", "0.85",
         "--state-edit-skip-nothink", "on",
     };
     Config c2;
@@ -752,7 +758,21 @@ TEST(state_edit_cli_flags_and_defaults) {
     CHECK(std::fabs(c2.state_edit_scale - 0.5f) < 1e-6f);
     CHECK(c2.state_edit_route_gate);
     CHECK_EQ(c2.state_edit_routes, std::string("coding_math_reason,tool_agent"));
+    CHECK(std::fabs(c2.state_edit_min_margin - 0.85f) < 1e-6f);
     CHECK(c2.state_edit_skip_nothink);
+
+    /* Zero --state-edit-min-margin is valid (explicitly disables margin gate). */
+    const char* argv_zero_mm[] = { "radiance", "--model", "dummy.rad", "--state-edit-min-margin", "0.0" };
+    Config c2b;
+    CHECK_EQ(config_parse(5, const_cast<char**>(argv_zero_mm), &c2b), RAD_OK);
+    CHECK(std::fabs(c2b.state_edit_min_margin - 0.0f) < 1e-6f);
+
+    /* Reject negative, NaN, Inf, float-overflow, positive-underflow-to-zero, and non-numeric --state-edit-min-margin. */
+    for (const char* bad_mm : { "-0.01", "-1", "nan", "NaN", "inf", "-inf", "1e300", "1e-50", "abc" }) {
+        const char* argv_bad_mm[] = { "radiance", "--model", "dummy.rad", "--state-edit-min-margin", bad_mm };
+        Config cb;
+        CHECK_EQ(config_parse(5, const_cast<char**>(argv_bad_mm), &cb), RAD_E_INVAL);
+    }
 
     /* Reject negative scale, double->float overflow scale, and bogus route-gate mode. */
     const char* argv_neg[] = { "radiance", "--model", "dummy.rad", "--state-edit-scale", "-0.1" };
@@ -777,6 +797,455 @@ TEST(state_edit_cli_flags_and_defaults) {
     tr_closed.on_prefill_chunk(301, 0, false);
     tr_closed.on_cast_route(301, 0);
     CHECK(!tr_closed.should_apply(301, true, true, true, false, {"coding_math_reason"}));
+}
+
+/* 6. CAST router min-margin gating boundaries, route-gate interaction, and kernel margin trailer. */
+TEST(state_edit_min_margin_boundaries_and_kernel_trailer) {
+    const std::vector<std::string> qwen4_routes = {
+        "reason", "agentic", "explain", "neutral", "prose_de", "prose_en", "eval_verify"
+    };
+
+    /* (A) min_margin == 0.0 (disabled): passes even without a latched margin or with margin == 0. */
+    StateEditSeqTracker tr0;
+    tr0.configure(/*route_gated=*/true, /*skip_nothink=*/false, "reason,agentic", 0.0f);
+    CHECK(std::fabs(tr0.min_margin() - 0.0f) < 1e-7f);
+    tr0.on_prefill_chunk(401, 0, false);
+    tr0.on_cast_route(401, 0);  /* no margin supplied */
+    CHECK_EQ(tr0.evaluate(401, true, true, true, false, qwen4_routes), StateEditDecision::Apply);
+    tr0.on_prefill_chunk(402, 0, false);
+    tr0.on_cast_route(402, 0, 0.0f, /*has_margin=*/true);
+    CHECK_EQ(tr0.evaluate(402, true, true, true, false, qwen4_routes), StateEditDecision::Apply);
+
+    /* (B) Negative or NaN min_margin passed directly to configure() sanitizes safely to 0.0f. */
+    StateEditSeqTracker tr_san;
+    tr_san.configure(true, false, "reason", -0.5f);
+    CHECK_EQ(tr_san.min_margin(), 0.0f);
+    tr_san.configure(true, false, "reason", std::numeric_limits<float>::quiet_NaN());
+    CHECK_EQ(tr_san.min_margin(), 0.0f);
+
+    /* (C) Route-gated with min_margin = 0.85f: exact threshold passes, below skips, missing/NaN fails closed. */
+    StateEditSeqTracker tr;
+    tr.configure(/*route_gated=*/true, /*skip_nothink=*/true, "reason,agentic", 0.85f);
+    CHECK(std::fabs(tr.min_margin() - 0.85f) < 1e-6f);
+
+    /* Exact boundary: margin == 0.85f -> Apply! */
+    tr.on_prefill_chunk(501, 0, false);
+    tr.on_cast_route(501, 0, 0.85f, true);
+    int32_t rid = -2; float mgn = -1.0f; bool has_m = false;
+    CHECK(tr.latched_route(501, &rid, &mgn, &has_m));
+    CHECK_EQ(rid, 0);
+    CHECK(has_m);
+    CHECK(std::fabs(mgn - 0.85f) < 1e-6f);
+    CHECK_EQ(tr.evaluate(501, true, true, true, false, qwen4_routes), StateEditDecision::Apply);
+
+    /* Above threshold: margin == 1.25f -> Apply! */
+    tr.on_prefill_chunk(502, 0, false);
+    tr.on_cast_route(502, 1, 1.25f, true);
+    CHECK_EQ(tr.evaluate(502, true, true, true, false, qwen4_routes), StateEditDecision::Apply);
+
+    /* Just below threshold: margin == 0.8499f -> SkippedRoute! */
+    tr.on_prefill_chunk(503, 0, false);
+    tr.on_cast_route(503, 0, 0.8499f, true);
+    CHECK_EQ(tr.evaluate(503, true, true, true, false, qwen4_routes), StateEditDecision::SkippedRoute);
+    CHECK(!tr.should_apply(503, true, true, true, false, qwen4_routes));
+
+    /* Missing margin (has_margin=false) under min_margin > 0 -> fail-closed SkippedRoute! */
+    tr.on_prefill_chunk(504, 0, false);
+    tr.on_cast_route(504, 0, 2.0f, /*has_margin=*/false);
+    CHECK_EQ(tr.evaluate(504, true, true, true, false, qwen4_routes), StateEditDecision::SkippedRoute);
+
+    /* Non-finite (NaN) margin under min_margin > 0 -> fail-closed SkippedRoute! */
+    tr.on_prefill_chunk(505, 0, false);
+    tr.on_cast_route(505, 0, std::numeric_limits<float>::quiet_NaN(), true);
+    CHECK_EQ(tr.evaluate(505, true, true, true, false, qwen4_routes), StateEditDecision::SkippedRoute);
+
+    /* Non-matching route even with huge margin -> SkippedRoute! */
+    tr.on_prefill_chunk(506, 0, false);
+    tr.on_cast_route(506, 2 /* explain */, 5.0f, true);
+    CHECK_EQ(tr.evaluate(506, true, true, true, false, qwen4_routes), StateEditDecision::SkippedRoute);
+
+    /* Preemption resets latched margin so a re-prefill with low margin skips cleanly. */
+    tr.mark_applied(501);
+    tr.on_preempt(501);
+    CHECK(!tr.latched_route(501, &rid, &mgn, &has_m));
+    CHECK(!has_m);
+    tr.on_prefill_chunk(501, 0, false);
+    tr.on_cast_route(501, 0, 0.50f, true);
+    CHECK_EQ(tr.evaluate(501, true, true, true, false, qwen4_routes), StateEditDecision::SkippedRoute);
+
+    /* (D) Interaction with --state-edit-route-gate off: min_margin does NOT gate edits! */
+    StateEditSeqTracker tr_off;
+    tr_off.configure(/*route_gated=*/false, /*skip_nothink=*/false, "reason", 2.0f);
+    tr_off.on_prefill_chunk(601, 0, false);
+    tr_off.on_cast_route(601, 2 /* explain */, 0.05f, true);
+    CHECK_EQ(tr_off.evaluate(601, true, true, true, false, qwen4_routes), StateEditDecision::Apply);
+
+    /* (E) Verify hc_cast_route writes exact FP32 margin trailer on both libref and libavx
+     *     in BOTH margin-only ("HAT3") and factorized ("HAT2") trailer layouts, including OOD
+     *     abstention, empty-eligible-route abstention, compact per_tok clamping, and hc_cast_add
+     *     non_trailer bounds safety. */
+    KernelLibApi ref, avx;
+    REQUIRE(ref.load("libref.so"));
+    REQUIRE(avx.load("libavx.so"));
+    const RadKernelInfo* kr_ref = ref.find_op("hc_cast_route");
+    const RadKernelInfo* kr_avx = avx.find_op("hc_cast_route");
+    const RadKernelInfo* ka_ref = ref.find_op("hc_cast_add");
+    const RadKernelInfo* ka_avx = avx.find_op("hc_cast_add");
+    REQUIRE(kr_ref != nullptr);
+    REQUIRE(kr_avx != nullptr);
+    REQUIRE(ka_ref != nullptr);
+    REQUIRE(ka_avx != nullptr);
+
+    auto mk1 = [](void* p, uint32_t dt, int64_t n) {
+        RadTensor t{};
+        t.data = p; t.dtype = dt; t.rank = 1; t.shape[0] = n; t.stride[0] = 1;
+        return t;
+    };
+    auto mk2 = [](void* p, uint32_t dt, int64_t a, int64_t b) {
+        RadTensor t{};
+        t.data = p; t.dtype = dt; t.rank = 2;
+        t.shape[0] = a; t.shape[1] = b; t.stride[0] = b; t.stride[1] = 1;
+        return t;
+    };
+    auto bits_to_f32 = [](int32_t b) -> float {
+        float f = 0.0f; std::memcpy(&f, &b, sizeof(f)); return f;
+    };
+
+    const int64_t n = 8, hc = 2, R = 3;
+    std::vector<float> rtbl((size_t)((1 + R) * n + 2 * R), 0.0f);
+    for (int64_t c = 0; c < R; ++c) rtbl[(size_t)((1 + c) * n + c)] = 1.0f;
+
+    /* Row 0 (slot 1): h=[0.8, 0.6, 0, ...] -> s0=0.8, s1=0.6, margin=0.2 (< min_margin 0.3 => route -1, margin 0.2!)
+     * Row 1 (slot 2): h=[0.96, 0.28, 0, ...] -> s0=0.96, s1=0.28, margin=0.68 (>= 0.3 => route 0, margin 0.68!)
+     * Row 2 (slot 3): h=[0, 1.0, 0, ...] -> s1=1.0, s0=0.0, margin=1.0 (>= 0.3 => route 1, margin 1.0!) */
+    const int64_t M = 3;
+    std::vector<float> h((size_t)(M * hc * n), 0.0f);
+    for (int64_t s = 0; s < hc; ++s) {
+        h[(size_t)((0 * hc + s) * n + 0)] = 0.80f;
+        h[(size_t)((0 * hc + s) * n + 1)] = 0.60f;
+        h[(size_t)((1 * hc + s) * n + 0)] = 0.96f;
+        h[(size_t)((1 * hc + s) * n + 1)] = 0.28f;
+        h[(size_t)((2 * hc + s) * n + 1)] = 1.00f;
+    }
+
+    const std::pair<const RadKernelInfo*, const RadKernelInfo*> backends[] = {
+        { kr_ref, ka_ref },
+        { kr_avx, ka_avx },
+    };
+    for (const auto& [kr, ka] : backends) {
+        /* Case 1: Margin-only "HAT3" trailer (non-factorized: [seq[16], margin[16], meta[16]]). */
+        const int64_t S_hat3 = 16 + 16 + 16;
+        std::vector<int32_t> sr((size_t)S_hat3, -1);
+        sr[(size_t)(S_hat3 - 16 + 0)] = kCastMarginOnlyMagic;
+        sr[(size_t)(S_hat3 - 16 + 5)] = kCastMarginMetaMagic;
+        sr[(size_t)(S_hat3 - 16 + 6)] = 16;
+        std::vector<int32_t> on = { (1 << 8) | 1, (2 << 8) | 1, (3 << 8) | 1 };
+        const RadParam ps[] = {
+            RAD_INT("M", M), RAD_INT("n", n), RAD_INT("hc", hc),
+            RAD_INT("n_routes", R), RAD_INT("max_slots", S_hat3),
+            RAD_F64("min_margin", 0.30), RAD_STR("dtype", "f32"),
+        };
+        RadTensor ts[4] = {
+            mk2(h.data(), RAD_F32, M, hc * n),
+            mk1(rtbl.data(), RAD_F32, (int64_t)rtbl.size()),
+            mk1(on.data(), RAD_I32, M),
+            mk1(sr.data(), RAD_I32, S_hat3),
+        };
+        RadArgs a{ ts, 4, ps, 7, nullptr, 0 };
+        CHECK_EQ(kr->launch(&a, nullptr), RAD_OK);
+        CHECK_EQ(sr[1], -1);
+        CHECK_EQ(sr[2], 0);
+        CHECK_EQ(sr[3], 1);
+        const int64_t moff = S_hat3 - 16 - 16;
+        CHECK(std::fabs(bits_to_f32(sr[(size_t)(moff + 1)]) - 0.20f) < 1e-4f);
+        CHECK(std::fabs(bits_to_f32(sr[(size_t)(moff + 2)]) - 0.68f) < 1e-4f);
+        CHECK(std::fabs(bits_to_f32(sr[(size_t)(moff + 3)]) - 1.00f) < 1e-4f);
+
+        /* Verify hc_cast_add respects HAT3 non_trailer bound: slot=moff+2 (inside margin trailer)
+         * MUST NOT interpret positive FP32 margin bits as a valid route! */
+        {
+            std::vector<float> dir((size_t)(2 * n), 5.0f);
+            std::vector<int32_t> rmap = { 0, 0, 0,  1, 1, 1,  0, 0, 0 };
+            std::vector<float> ha((size_t)(2 * hc * n), 0.0f);
+            /* Row 0: valid slot 2 (route 0 -> +5.0). Row 1: out-of-bounds slot moff+2 (must stay 0.0!). */
+            std::vector<int32_t> ona = { (2 << 8) | 2, ((int32_t)(moff + 2) << 8) | 2 };
+            const RadParam psa[] = {
+                RAD_INT("M", 2), RAD_INT("n", n), RAD_INT("hc", hc),
+                RAD_INT("n_routes", R), RAD_INT("n_experts", 2),
+                RAD_INT("max_slots", S_hat3), RAD_INT("post_router", 1), RAD_STR("dtype", "f32"),
+            };
+            RadTensor tsa[5] = {
+                mk2(ha.data(), RAD_F32, 2, hc * n),
+                mk1(dir.data(), RAD_F32, (int64_t)dir.size()),
+                mk1(rmap.data(), RAD_I32, (int64_t)rmap.size()),
+                mk1(sr.data(), RAD_I32, S_hat3),
+                mk1(ona.data(), RAD_I32, 2),
+            };
+            RadArgs aa{ tsa, 5, psa, 8, nullptr, 0 };
+            CHECK_EQ(ka->launch(&aa, nullptr), RAD_OK);
+            CHECK(std::fabs(ha[0] - 5.0f) < 1e-4f);
+            for (int64_t j = 0; j < hc * n; ++j) CHECK_EQ(ha[(size_t)(hc * n + j)], 0.0f);
+        }
+
+        /* Case 2: Factorized "HAT2" trailer ([seq[16], margin[16], out_route[16], meta[16]]). */
+        const int64_t S_hat2 = 16 + 16 + 16 + 16;
+        std::vector<int32_t> srf((size_t)S_hat2, -1);
+        srf[(size_t)(S_hat2 - 16 + 0)] = kCastFactMetaMagic;
+        srf[(size_t)(S_hat2 - 16 + 1)] = 0xFFFF;
+        srf[(size_t)(S_hat2 - 16 + 2)] = 0xFFFF;
+        srf[(size_t)(S_hat2 - 16 + 3)] = -1;
+        srf[(size_t)(S_hat2 - 16 + 4)] = 16;
+        srf[(size_t)(S_hat2 - 16 + 5)] = kCastMarginMetaMagic;
+        srf[(size_t)(S_hat2 - 16 + 6)] = 16;
+        std::vector<int32_t> onf = { (1 << 8) | 0xC0 | 1, (2 << 8) | 0xC0 | 1, (3 << 8) | 0xC0 | 1 };
+        const RadParam psf[] = {
+            RAD_INT("M", M), RAD_INT("n", n), RAD_INT("hc", hc),
+            RAD_INT("n_routes", R), RAD_INT("max_slots", S_hat2),
+            RAD_F64("min_margin", 0.30), RAD_STR("dtype", "f32"),
+        };
+        RadTensor tsf[4] = {
+            mk2(h.data(), RAD_F32, M, hc * n),
+            mk1(rtbl.data(), RAD_F32, (int64_t)rtbl.size()),
+            mk1(onf.data(), RAD_I32, M),
+            mk1(srf.data(), RAD_I32, S_hat2),
+        };
+        RadArgs af{ tsf, 4, psf, 7, nullptr, 0 };
+        CHECK_EQ(kr->launch(&af, nullptr), RAD_OK);
+        CHECK_EQ(srf[1], -1);
+        CHECK_EQ(srf[2], 0);
+        CHECK_EQ(srf[3], 1);
+        const int64_t out_off = S_hat2 - 16 - 16;
+        const int64_t m_off2  = S_hat2 - 16 - 16 - 16;
+        CHECK_EQ(srf[(size_t)(out_off + 2)], 0);
+        CHECK_EQ(srf[(size_t)(out_off + 3)], 1);
+        CHECK(std::fabs(bits_to_f32(srf[(size_t)(m_off2 + 1)]) - 0.20f) < 1e-4f);
+        CHECK(std::fabs(bits_to_f32(srf[(size_t)(m_off2 + 2)]) - 0.68f) < 1e-4f);
+        CHECK(std::fabs(bits_to_f32(srf[(size_t)(m_off2 + 3)]) - 1.00f) < 1e-4f);
+
+        /* Case 3: OOD abstention AND empty-eligible-route abstention both write -1.0f into sr_margin[slot]. */
+        {
+            /* OOD rank=1 with U_ood = e_0, tau_ood = 0.5: h_ood = e_5 has d_ood = 1.0 > 0.5 => abstains. */
+            std::vector<float> rtbl_ood((size_t)((1 + R) * n + 2 * R + 1 + n), 0.0f);
+            for (int64_t c = 0; c < R; ++c) rtbl_ood[(size_t)((1 + c) * n + c)] = 1.0f;
+            /* Require ctx bit 0 for all routes so ctx=0 produces n_elig == 0 on the in-dist row! */
+            const size_t meta_off = (size_t)((1 + R) * n + R);
+            for (int64_t c = 0; c < R; ++c) rtbl_ood[meta_off + (size_t)c] = (float)(1u << 16);
+            const size_t ood_off = (size_t)((1 + R) * n + 2 * R);
+            rtbl_ood[ood_off + 0] = 0.50f;
+            rtbl_ood[ood_off + 1 + 0] = 1.0f; /* U_ood[0] = e_0 */
+
+            std::vector<float> h_abs((size_t)(2 * hc * n), 0.0f);
+            for (int64_t s = 0; s < hc; ++s) {
+                h_abs[(size_t)((0 * hc + s) * n + 5)] = 1.0f; /* OOD (d_ood = 1.0 > 0.5) */
+                h_abs[(size_t)((1 * hc + s) * n + 0)] = 1.0f; /* in-dist (d_ood = 0.0), but ctx=0 => n_elig=0 */
+            }
+            std::vector<int32_t> on_abs = { (1 << 8) | 1, (2 << 8) | 1 };
+            std::vector<int32_t> sr_abs((size_t)S_hat3, -1);
+            sr_abs[(size_t)(S_hat3 - 16 + 0)] = kCastMarginOnlyMagic;
+            sr_abs[(size_t)(S_hat3 - 16 + 5)] = kCastMarginMetaMagic;
+            sr_abs[(size_t)(S_hat3 - 16 + 6)] = 16;
+            /* Pre-fill margin slots with +7.0f to verify kernel overwrites them with -1.0f. */
+            int32_t seven_bits = 0;
+            const float seven = 7.0f;
+            std::memcpy(&seven_bits, &seven, sizeof(seven_bits));
+            sr_abs[(size_t)(moff + 1)] = seven_bits;
+            sr_abs[(size_t)(moff + 2)] = seven_bits;
+
+            const RadParam ps_abs[] = {
+                RAD_INT("M", 2), RAD_INT("n", n), RAD_INT("hc", hc),
+                RAD_INT("n_routes", R), RAD_INT("max_slots", S_hat3),
+                RAD_F64("min_margin", 0.0), RAD_INT("ood_rank", 1), RAD_STR("dtype", "f32"),
+            };
+            RadTensor ts_abs[4] = {
+                mk2(h_abs.data(), RAD_F32, 2, hc * n),
+                mk1(rtbl_ood.data(), RAD_F32, (int64_t)rtbl_ood.size()),
+                mk1(on_abs.data(), RAD_I32, 2),
+                mk1(sr_abs.data(), RAD_I32, S_hat3),
+            };
+            RadArgs a_abs{ ts_abs, 4, ps_abs, 8, nullptr, 0 };
+            CHECK_EQ(kr->launch(&a_abs, nullptr), RAD_OK);
+            CHECK_EQ(sr_abs[1], -1);
+            CHECK_EQ(sr_abs[2], -1);
+            CHECK(std::fabs(bits_to_f32(sr_abs[(size_t)(moff + 1)]) - (-1.0f)) < 1e-6f);
+            CHECK(std::fabs(bits_to_f32(sr_abs[(size_t)(moff + 2)]) - (-1.0f)) < 1e-6f);
+        }
+
+        /* Case 4: Compact buffer (>256) with omitted tok operand clamps fallback tok_cap against
+         * non_trailer - 256 so per_tok rows never overwrite sr_margin or meta[16]. */
+        {
+            const int64_t S_comp = 512; /* non_trailer = 512 - 16 - 256 = 240 (< 256 => avail_tok = 0) */
+            std::vector<int32_t> src((size_t)S_comp, -1);
+            src[(size_t)(S_comp - 16 + 0)] = kCastMarginOnlyMagic;
+            src[(size_t)(S_comp - 16 + 5)] = kCastMarginMetaMagic;
+            src[(size_t)(S_comp - 16 + 6)] = 256;
+            const int64_t cm_off = S_comp - 16 - 256; /* 240 */
+            src[(size_t)(cm_off + 16)] = 0x12345678;  /* index 256 (sr + 256) sits inside margin! */
+            std::vector<int32_t> on_pt = { (1 << 8) | 0x10 | 4 };
+            const RadParam ps_pt[] = {
+                RAD_INT("M", 1), RAD_INT("n", n), RAD_INT("hc", hc),
+                RAD_INT("n_routes", R), RAD_INT("max_slots", S_comp),
+                RAD_F64("min_margin", 0.0), RAD_STR("dtype", "f32"),
+            };
+            RadTensor ts_pt[4] = {
+                mk2(h.data(), RAD_F32, 1, hc * n),
+                mk1(rtbl.data(), RAD_F32, (int64_t)rtbl.size()),
+                mk1(on_pt.data(), RAD_I32, 1),
+                mk1(src.data(), RAD_I32, S_comp),
+            };
+            RadArgs a_pt{ ts_pt, 4, ps_pt, 7, nullptr, 0 };
+            CHECK_EQ(kr->launch(&a_pt, nullptr), RAD_OK);
+            /* sr[256] inside margin MUST stay untouched (0x12345678) and meta magic intact! */
+            CHECK_EQ(src[256], 0x12345678);
+            CHECK_EQ(src[(size_t)(S_comp - 16 + 0)], kCastMarginOnlyMagic);
+            CHECK_EQ(src[(size_t)(S_comp - 16 + 5)], kCastMarginMetaMagic);
+        }
+    }
+}
+
+/* 7. All 4 state_edit_* telemetry counters: decision accounting, Prometheus /metrics, & /server_info. */
+TEST(state_edit_telemetry_counters_metrics_and_server_info) {
+    const std::vector<std::string> routes = { "reason", "agentic", "explain", "neutral" };
+    StateEditSeqTracker tr;
+    tr.configure(/*route_gated=*/true, /*skip_nothink=*/true, "reason,agentic", 0.80f);
+
+    int64_t applied = 0, skipped_route = 0, skipped_nothink = 0, skipped_other = 0;
+    auto step_seq = [&](uint64_t seq, bool is_prefill, bool produces_tok, bool is_running,
+                        bool think_off, bool eff_scale_zero, bool skipped_other_req) {
+        const StateEditDecision d = tr.evaluate(
+            seq, is_prefill, produces_tok, is_running, think_off, routes,
+            eff_scale_zero, skipped_other_req);
+        if (d == StateEditDecision::Apply) {
+            tr.mark_applied(seq);
+            ++applied;
+        } else if (d == StateEditDecision::SkippedRoute) {
+            ++skipped_route;
+        } else if (d == StateEditDecision::SkippedNothink) {
+            ++skipped_nothink;
+        } else if (d == StateEditDecision::SkippedOther) {
+            ++skipped_other;
+        }
+    };
+
+    /* 1. Chunked prefill + apply on matching route with sufficient margin -> +1 applied, 0 on decode. */
+    tr.on_prefill_chunk(1, 0, false);
+    step_seq(1, true, false, true, false, false, false);  /* intermediate chunk: ignored */
+    tr.on_cast_route(1, 0, 1.10f, true);
+    step_seq(1, true, true, true, false, false, false);   /* applied (1) */
+    step_seq(1, false, true, true, false, false, false);  /* decode: ignored */
+    step_seq(1, true, true, true, false, false, false);   /* already applied: ignored */
+
+    /* 2. Second applied sequence on exact margin threshold. */
+    tr.on_prefill_chunk(2, 0, false);
+    tr.on_cast_route(2, 1, 0.80f, true);
+    step_seq(2, true, true, true, false, false, false);   /* applied (2) */
+
+    /* 3. Route mismatch -> +1 skipped_route. */
+    tr.on_prefill_chunk(3, 0, false);
+    tr.on_cast_route(3, 2 /* explain */, 1.50f, true);
+    step_seq(3, true, true, true, false, false, false);   /* skipped_route (1) */
+
+    /* 4. Margin below threshold -> +1 skipped_route. */
+    tr.on_prefill_chunk(4, 0, false);
+    tr.on_cast_route(4, 0 /* reason */, 0.65f, true);
+    step_seq(4, true, true, true, false, false, false);   /* skipped_route (2) */
+
+    /* 5. Thinking disabled -> +1 skipped_nothink. */
+    tr.on_prefill_chunk(5, 0, false);
+    tr.on_cast_route(5, 0, 1.50f, true);
+    step_seq(5, true, true, true, /*think_off=*/true, false, false);  /* skipped_nothink (1) */
+
+    /* 6. scale == 0 -> +1 skipped_other. */
+    tr.on_prefill_chunk(6, 0, false);
+    tr.on_cast_route(6, 0, 1.50f, true);
+    step_seq(6, true, true, true, false, /*eff_scale_zero=*/true, false);  /* skipped_other (1) */
+
+    /* 7. parcel_out / embed -> +1 skipped_other. */
+    tr.on_prefill_chunk(7, 0, false);
+    tr.on_cast_route(7, 0, 1.50f, true);
+    step_seq(7, true, true, true, false, false, /*skipped_other_req=*/true);  /* skipped_other (2) */
+
+    /* 8. Finished on token 0 (!is_running) -> +1 skipped_other. */
+    tr.on_prefill_chunk(8, 0, false);
+    tr.on_cast_route(8, 0, 1.50f, true);
+    step_seq(8, true, true, /*is_running=*/false, false, false, false);  /* skipped_other (3) */
+
+    CHECK_EQ(applied, (int64_t)2);
+    CHECK_EQ(skipped_route, (int64_t)2);
+    CHECK_EQ(skipped_nothink, (int64_t)1);
+    CHECK_EQ(skipped_other, (int64_t)3);
+
+    /* Prometheus /metrics exposition: omitted when OFF (0 overhead/series), exported when active. */
+    {
+        server::Metrics m("test-qwen4", 32768);
+        server::StateEditCounters off{};
+        m.sample_state_edit(off);
+        const std::string out_off = m.render();
+        CHECK(out_off.find("radiance:state_edit_") == std::string::npos);
+
+        server::StateEditCounters active{};
+        active.active          = true;
+        active.adapter         = "latentport/LPTune-Qwen4-35b-Efficient";
+        active.eff_scale       = 0.07f;
+        active.route_gate      = true;
+        active.routes          = "reason,agentic";
+        active.min_margin      = 0.80f;
+        active.skip_nothink    = true;
+        active.applied         = applied;
+        active.skipped_route   = skipped_route;
+        active.skipped_nothink = skipped_nothink;
+        active.skipped_other   = skipped_other;
+        m.sample_state_edit(active);
+        const std::string out_on = m.render();
+        CHECK(out_on.find("radiance:state_edit_applied_total{model_name=\"test-qwen4\",engine=\"0\"} 2\n") != std::string::npos);
+        CHECK(out_on.find("radiance:state_edit_skipped_route_total{model_name=\"test-qwen4\",engine=\"0\"} 2\n") != std::string::npos);
+        CHECK(out_on.find("radiance:state_edit_skipped_nothink_total{model_name=\"test-qwen4\",engine=\"0\"} 1\n") != std::string::npos);
+        CHECK(out_on.find("radiance:state_edit_skipped_other_total{model_name=\"test-qwen4\",engine=\"0\"} 3\n") != std::string::npos);
+    }
+
+    /* Live HTTP /metrics and /server_info rendering via Server dispatch. */
+    {
+        server::Deps deps{};
+        server::StateEditCounters live{};
+        live.active          = true;
+        live.adapter         = "latentport/LPTune-Qwen4-35b-Efficient";
+        live.eff_scale       = 0.07f;
+        live.route_gate      = true;
+        live.routes          = "reason,agentic";
+        live.min_margin      = 0.80f;
+        live.skip_nothink    = true;
+        live.applied         = applied;
+        live.skipped_route   = skipped_route;
+        live.skipped_nothink = skipped_nothink;
+        live.skipped_other   = skipped_other;
+        deps.state_edit_stats = [&live]() { return live; };
+
+        server::ServerOptions opt{};
+        opt.model_id    = "test-qwen4";
+        opt.engine_info = R"({"arch":"qwen4_ktq","state_edit":{"enabled":true}})";
+        server::Server srv(deps, opt);
+
+        const server::HttpResponse mres = srv.router().call("GET", "/metrics");
+        CHECK_EQ(mres.status, 200);
+        CHECK(mres.body.find("radiance:state_edit_applied_total{model_name=\"test-qwen4\",engine=\"0\"} 2\n") != std::string::npos);
+        CHECK(mres.body.find("radiance:state_edit_skipped_route_total{model_name=\"test-qwen4\",engine=\"0\"} 2\n") != std::string::npos);
+        CHECK(mres.body.find("radiance:state_edit_skipped_nothink_total{model_name=\"test-qwen4\",engine=\"0\"} 1\n") != std::string::npos);
+        CHECK(mres.body.find("radiance:state_edit_skipped_other_total{model_name=\"test-qwen4\",engine=\"0\"} 3\n") != std::string::npos);
+
+        const server::HttpResponse ires = srv.router().call("GET", "/server_info");
+        CHECK_EQ(ires.status, 200);
+        const Json info = Json::parse(ires.body);
+        CHECK(info.contains("state_edit"));
+        CHECK(info["state_edit"]["enabled"].get<bool>());
+        CHECK_EQ(info["state_edit"]["adapter"].get<std::string>(),
+                 std::string("latentport/LPTune-Qwen4-35b-Efficient"));
+        CHECK(std::fabs(info["state_edit"]["min_margin"].get<double>() - 0.80) < 1e-5);
+        CHECK_EQ(info["state_edit"]["applied_total"].get<int64_t>(), (int64_t)2);
+        CHECK_EQ(info["state_edit"]["skipped_route_total"].get<int64_t>(), (int64_t)2);
+        CHECK_EQ(info["state_edit"]["skipped_nothink_total"].get<int64_t>(), (int64_t)1);
+        CHECK_EQ(info["state_edit"]["skipped_other_total"].get<int64_t>(), (int64_t)3);
+        CHECK(info.contains("engine") && info["engine"].contains("state_edit"));
+        CHECK_EQ(info["engine"]["state_edit"]["applied_total"].get<int64_t>(), (int64_t)2);
+    }
 }
 
 #endif /* RAD_OMNI_ONLY */

@@ -609,7 +609,8 @@ void hc_project_cond_kernel(unsigned short* __restrict__ h, const float* __restr
 __device__ __forceinline__ int32_t halo_cast_select_route(
     const float* s_scores, int n_routes, const float* bias, int has_meta,
     uint32_t head_mask, uint32_t ctx_bits,
-    float min_margin, float soft_margin, float top2_min_score) {
+    float min_margin, float soft_margin, float top2_min_score,
+    float* out_margin = nullptr) {
     int best1_r = -1, best2_r = -1, n_elig = 0;
     float best1_s = -1e30f, best2_s = -1e30f, best3_s = -1e30f;
     for (int c = 0; c < n_routes && c < 16; ++c) {
@@ -633,7 +634,10 @@ __device__ __forceinline__ int32_t halo_cast_select_route(
             best3_s = sc;
         }
     }
-    if (n_elig <= 0 || best1_r < 0) return -1;
+    if (n_elig <= 0 || best1_r < 0) {
+        if (out_margin) *out_margin = -1.0f;
+        return -1;
+    }
     bool top2_active = false;
     if (has_meta && top2_min_score > 0.0f && n_elig >= 2 && best2_r >= 0 &&
         best2_s >= top2_min_score) {
@@ -645,6 +649,7 @@ __device__ __forceinline__ int32_t halo_cast_select_route(
         : (top2_active
             ? ((n_elig >= 3) ? (best1_s - best3_s) : (best1_s - 0.0f))
             : (best1_s - best2_s));
+    if (out_margin) *out_margin = margin;
     int best = best1_r;
     if (n_elig > 1 && margin < min_margin) best = -1;
     if (best < 0) return -1;
@@ -718,22 +723,33 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
     const bool per_tok = (flag & 0x10) != 0;
     const uint32_t turn_ctx = ((uint32_t)flag >> 16) & 0xFu;
     const int ph = flag & 0xF;
-    const int32_t* fmeta = ((flag & 0x40) != 0 && total_seq_elems >= 16)
+    const int32_t* fmeta = (total_seq_elems >= 16)
                                ? (seq_route + (total_seq_elems - 16)) : nullptr;
-    const bool fact_hdr_ok = (fmeta != nullptr && fmeta[0] == 0x48415432);
-    const int out_slots = fact_hdr_ok ? fmeta[4] : 0;
-    int32_t* sr_out = (fact_hdr_ok && out_slots > 0 && out_slots <= total_seq_elems - 16)
+    const bool is_fact_hdr   = (fmeta != nullptr && fmeta[0] == 0x48415432);
+    const bool any_hdr_ok    = (fmeta != nullptr && (fmeta[0] == 0x48415432 || fmeta[0] == 0x48415433));
+    const int  out_slots_raw = (is_fact_hdr && fmeta[4] > 0 && fmeta[4] <= total_seq_elems - 16) ? fmeta[4] : 0;
+    const bool fact_hdr_ok   = ((flag & 0x40) != 0 && is_fact_hdr);
+    const int  out_slots     = fact_hdr_ok ? out_slots_raw : 0;
+    int32_t* sr_out = (fact_hdr_ok && out_slots > 0)
                           ? (seq_route + (total_seq_elems - 16 - out_slots)) : nullptr;
+    const int margin_slots = (any_hdr_ok && fmeta[5] == 0x4D415247 && fmeta[6] > 0 &&
+                              (long)out_slots_raw + (long)fmeta[6] <= (long)total_seq_elems - 16)
+                                 ? fmeta[6] : 0;
+    int32_t* sr_margin = (margin_slots > 0)
+                             ? (seq_route + (total_seq_elems - 16 - out_slots_raw - margin_slots)) : nullptr;
     const bool fact_mode = (sr_out != nullptr);
     const bool is_out_only = (ph == 7) && !per_tok && fact_mode;
     if (!per_tok && ph != 1 && ph != 5 && ph != 6 && !is_out_only) return;
     if (per_tok && ph == 0) return;
     const int slot = (flag >> 8) & 0xFF;
-    const int eff_seq_slots = sr_out
-                                  ? ((max_slots < total_seq_elems - 16 - out_slots)
-                                         ? max_slots : (total_seq_elems - 16 - out_slots))
-                                  : max_slots;
-    const bool write_tok  = per_tok && tok_route != nullptr && (int)r < tok_cap;
+    const int non_trailer = any_hdr_ok ? (total_seq_elems - 16 - out_slots_raw - margin_slots) : max_slots;
+    const int eff_seq_slots = (any_hdr_ok && non_trailer < max_slots) ? non_trailer : max_slots;
+    const int eff_tok_cap = (any_hdr_ok && tok_route == seq_route + 256)
+                                ? ((non_trailer > 256)
+                                       ? ((tok_cap < non_trailer - 256) ? tok_cap : (non_trailer - 256))
+                                       : 0)
+                                : tok_cap;
+    const bool write_tok  = per_tok && tok_route != nullptr && (int)r < eff_tok_cap;
     bool       write_slot = !is_out_only && halo_row_writes_think(flag, eff_seq_slots, nullptr);
     bool       write_out  = fact_mode && halo_row_writes_out(flag, out_slots, nullptr);
     /* Enforce libref's deterministic "last row wins" rule independently for THINK and OUTPUT slots. */
@@ -884,7 +900,10 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
             if (tau_ood > 0.0f && d_ood > tau_ood) {
                 s_abstain = 1;
                 if (write_tok)  tok_route[r]    = -1;
-                if (write_slot) seq_route[slot] = -1;
+                if (write_slot) {
+                    seq_route[slot] = -1;
+                    if (sr_margin != nullptr && slot < margin_slots) sr_margin[slot] = __float_as_int(-1.0f);
+                }
                 if (write_out)  sr_out[slot]    = -1;
             }
         }
@@ -921,11 +940,15 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
     if (threadIdx.x == 0) {
         if (write_tok || write_slot) {
             const uint32_t tmask = fact_mode ? ((uint32_t)fmeta[1] & 0xFFFFu) : 0xFFFFu;
+            float sel_margin = -1.0f;
             const int32_t out_val = halo_cast_select_route(
                 s_scores, n_routes, bias, has_meta, tmask, turn_ctx,
-                min_margin, soft_margin, top2_min_score);
+                min_margin, soft_margin, top2_min_score, &sel_margin);
             if (write_tok)  tok_route[r]    = out_val;
-            if (write_slot) seq_route[slot] = out_val;
+            if (write_slot) {
+                seq_route[slot] = out_val;
+                if (sr_margin != nullptr && slot < margin_slots) sr_margin[slot] = __float_as_int(sel_margin);
+            }
         }
         if (write_out) {
             const uint32_t omask = (uint32_t)fmeta[2] & 0xFFFFu;
@@ -1173,23 +1196,32 @@ void hc_cast_add_kernel(unsigned short* __restrict__ h,
     if (base_phase_ok) {
         const int eff_phase = (phase == 5 || phase == 6 || phase == 8) ? 4 : (phase == 9 ? 2 : phase);
         int32_t sr_val = -1;
+        const int32_t* fmeta = (total_seq_elems >= 16)
+                                   ? (seq_route + (total_seq_elems - 16)) : nullptr;
+        const bool is_fact_hdr   = (fmeta != nullptr && fmeta[0] == 0x48415432);
+        const bool any_hdr_ok    = (fmeta != nullptr && (fmeta[0] == 0x48415432 || fmeta[0] == 0x48415433));
+        const int  out_slots_raw = (is_fact_hdr && fmeta[4] > 0 && fmeta[4] <= total_seq_elems - 16) ? fmeta[4] : 0;
+        const int  margin_slots  = (any_hdr_ok && fmeta[5] == 0x4D415247 && fmeta[6] > 0 &&
+                                    (long)out_slots_raw + (long)fmeta[6] <= (long)total_seq_elems - 16)
+                                       ? fmeta[6] : 0;
+        const int non_trailer = any_hdr_ok ? (total_seq_elems - 16 - out_slots_raw - margin_slots) : max_slots;
         if (per_tok) {
-            if (tok_route && (int)r < tok_cap) sr_val = tok_route[r];
+            const int eff_tok_cap = (any_hdr_ok && tok_route == seq_route + 256)
+                                        ? ((non_trailer > 256)
+                                               ? ((tok_cap < non_trailer - 256) ? tok_cap : (non_trailer - 256))
+                                               : 0)
+                                        : tok_cap;
+            if (tok_route && (int)r < eff_tok_cap) sr_val = tok_route[r];
         } else {
             const int slot = (flag >> 8) & 0xFF;
-            const int32_t* fmeta = ((flag & 0x40) != 0 && total_seq_elems >= 16)
-                                       ? (seq_route + (total_seq_elems - 16)) : nullptr;
-            const bool fact_hdr_ok = (fmeta != nullptr && fmeta[0] == 0x48415432);
-            const int out_slots = fact_hdr_ok ? fmeta[4] : 0;
-            const int32_t* sr_out = (fact_hdr_ok && out_slots > 0 && out_slots <= total_seq_elems - 16)
+            const bool fact_hdr_ok = ((flag & 0x40) != 0 && is_fact_hdr);
+            const int out_slots = fact_hdr_ok ? out_slots_raw : 0;
+            const int32_t* sr_out = (fact_hdr_ok && out_slots > 0)
                                         ? (seq_route + (total_seq_elems - 16 - out_slots)) : nullptr;
             if (eff_phase == 4 && sr_out != nullptr) {
                 if (slot >= 0 && slot < out_slots) sr_val = sr_out[slot];
             } else {
-                const int eff_seq_slots = sr_out
-                                              ? ((max_slots < total_seq_elems - 16 - out_slots)
-                                                     ? max_slots : (total_seq_elems - 16 - out_slots))
-                                              : max_slots;
+                const int eff_seq_slots = (any_hdr_ok && non_trailer < max_slots) ? non_trailer : max_slots;
                 if (slot >= 0 && slot < eff_seq_slots) sr_val = seq_route[slot];
             }
         }

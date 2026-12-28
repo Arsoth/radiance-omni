@@ -79,6 +79,23 @@ struct LoopBreakerCounters {
 #endif
 };
 
+#ifdef RAD_OMNI_ONLY
+/* OMNI-ONLY — DO NOT UPSTREAM: Arm C LPTune one-shot recurrent state-edit telemetry. */
+struct StateEditCounters {
+    bool        active          = false;
+    std::string adapter;
+    float       eff_scale       = 0.0f;
+    bool        route_gate      = false;
+    std::string routes;
+    float       min_margin      = 0.0f;
+    bool        skip_nothink    = false;
+    int64_t     applied         = 0;
+    int64_t     skipped_route   = 0;
+    int64_t     skipped_nothink = 0;
+    int64_t     skipped_other   = 0;
+};
+#endif
+
 /* ------------------------------------------------------------------ primitives */
 
 class Counter {
@@ -163,6 +180,11 @@ public:
     /* Opt-in pure-CPU loop-breaker counters, pulled at scrape time. Rendered only when enabled
      * (`lb.on`) or any counter is nonzero. */
     void sample_loop_breaker(const LoopBreakerCounters& lb);
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY: LPTune state-edit telemetry, pulled at scrape time. Rendered only when active
+     * (`se.active`) or any counter is nonzero (zero overhead / zero series when OFF). */
+    void sample_state_edit(const StateEditCounters& se);
+#endif
 
     /* Prometheus text exposition format, version 0.0.4. */
     std::string render() const;
@@ -201,6 +223,10 @@ private:
     mutable std::mutex sample_mu_;
     HandoffCounters handoff_;
     LoopBreakerCounters loop_breaker_;
+#ifdef RAD_OMNI_ONLY
+    std::atomic<bool> state_edit_seen_{false};
+    StateEditCounters state_edit_;
+#endif
 
     Counter c_prompt_tokens_, c_generation_tokens_, c_preemptions_, c_preempt_forced_;
     /* Engine steps. With speculation a step emits 1 + the accepted drafts, so tokens/s does not

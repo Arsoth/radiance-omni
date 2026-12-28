@@ -245,6 +245,26 @@ Engine::LoopBreakerStats Engine::loop_breaker_stats() const {
     return s;
 }
 
+#ifdef RAD_OMNI_ONLY
+Engine::StateEditStats Engine::state_edit_stats() const {
+    StateEditStats s;
+    s.active = state_edit_active_;
+    if (s.active) {
+        s.adapter         = state_edit_adapter_.adapter_name;
+        s.eff_scale       = state_edit_eff_scale_;
+        s.route_gate      = state_edit_tracker_.route_gated();
+        s.routes          = cfg_.state_edit_routes;
+        s.min_margin      = state_edit_tracker_.min_margin();
+        s.skip_nothink    = state_edit_tracker_.skip_nothink();
+        s.applied         = state_edit_applied_count_.load(std::memory_order_relaxed);
+        s.skipped_route   = state_edit_skipped_route_count_.load(std::memory_order_relaxed);
+        s.skipped_nothink = state_edit_skipped_nothink_count_.load(std::memory_order_relaxed);
+        s.skipped_other   = state_edit_skipped_other_count_.load(std::memory_order_relaxed);
+    }
+    return s;
+}
+#endif
+
 void Engine::export_pump_start() {
     if (export_thread_.joinable()) return;
     {

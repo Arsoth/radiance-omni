@@ -66,15 +66,26 @@ struct StateEditAdapter {
                        std::vector<float>* out_gain) const;
 };
 
+/* Decision returned by `StateEditSeqTracker::evaluate(...)` for exact telemetry attribution. */
+enum class StateEditDecision : uint8_t {
+    Apply = 0,          /* Fire one-shot post-prefill state edit on this sequence */
+    IgnoreNotEligible,  /* Non-prefill, intermediate chunk, or already applied */
+    SkippedRoute,       /* Skipped by CAST route gate or `--state-edit-min-margin` */
+    SkippedNothink,     /* Skipped because thinking is disabled (`--state-edit-skip-nothink on`) */
+    SkippedOther,       /* Skipped for other reasons (`scale==0`, `parcel_out`/`embed`, finished on tok 0, etc.) */
+};
+
 /* Pure host state-machine governing one-shot application, preemption reset, and CAST route gating.
  * Decoupled from Engine/GPU so unit tests verify every transition deterministically on CPU. */
 class StateEditSeqTracker {
 public:
-    void configure(bool route_gated, bool skip_nothink, const std::string& routes_csv);
+    void configure(bool route_gated, bool skip_nothink, const std::string& routes_csv,
+                   float min_margin = 0.0f);
     void clear();
 
     bool route_gated() const { return route_gated_; }
     bool skip_nothink() const { return skip_nothink_; }
+    float min_margin() const { return min_margin_; }
     const std::vector<std::string>& target_routes() const { return target_routes_; }
 
     /* Call when a sequence begins/resumes prefill; resets the one-shot latch if starting from
@@ -84,8 +95,24 @@ public:
     /* Explicit preemption reset (e.g. KV eviction -> re-prefill). */
     void on_preempt(uint64_t seq);
 
-    /* Latch the CAST prefill route ID read back from GPU (`-1` = abstained, `>= 0` = route id). */
-    void on_cast_route(uint64_t seq, int32_t route_id);
+    /* Latch the CAST prefill route ID and optional exact FP32 router decision margin read back
+     * from GPU (`route_id == -1` = abstained, `>= 0` = route id). */
+    void on_cast_route(uint64_t seq, int32_t route_id,
+                       float margin = -1.0f, bool has_margin = false);
+
+    /* Query latched CAST route/margin for diagnostics (returns false if no route latched). */
+    bool latched_route(uint64_t seq, int32_t* out_route_id,
+                       float* out_margin = nullptr, bool* out_has_margin = nullptr) const;
+
+    /* Classify whether `seq` should apply or why it is skipped on this step. */
+    StateEditDecision evaluate(uint64_t seq,
+                               bool is_prefill,
+                               bool produces_token,
+                               bool is_running,
+                               bool thinking_disabled,
+                               const std::vector<std::string>& route_names,
+                               bool eff_scale_zero = false,
+                               bool skipped_other_req = false) const;
 
     /* Decide whether `seq` should receive the one-shot post-prefill state edit on this step. */
     bool should_apply(uint64_t seq,
@@ -107,12 +134,15 @@ private:
         bool    applied       = false;
         bool    has_route     = false;
         int32_t cast_route_id = -2;
+        bool    has_margin    = false;
+        float   cast_margin   = -1.0f;
     };
 
     bool matches_route(int32_t route_id, const std::vector<std::string>& route_names) const;
 
-    bool route_gated_  = false;
-    bool skip_nothink_ = false;
+    bool  route_gated_  = false;
+    bool  skip_nothink_ = false;
+    float min_margin_   = 0.0f;
     std::vector<std::string> target_routes_;
     std::unordered_map<uint64_t, Entry> entries_;
 };

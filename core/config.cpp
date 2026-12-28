@@ -861,6 +861,8 @@ static const Flag g_flags[] = {
     "                                    by latched CAST prefill route (OMNI-ONLY)" },
     { "--state-edit-routes",   "LIST", "comma-separated CAST route names for --state-edit-route-gate on\n"
     "                                    (OMNI-ONLY; default reason,agentic,coding_math_reason,agentic_tools,code_tech,math_general,code_review)" },
+    { "--state-edit-min-margin","FLOAT","minimum CAST router decision margin (top1 - top2) required under\n"
+    "                                    --state-edit-route-gate on (OMNI-ONLY; default 0.0 = disabled)" },
     { "--state-edit-skip-nothink","BOOL","off (default) | on -- skip --state-edit when reasoning_effort=off /\n"
     "                                    enable_thinking=false (OMNI-ONLY)" },
 #endif
@@ -2533,6 +2535,17 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
             }
             c->state_edit_routes = v;
         }
+        else if (S("--state-edit-min-margin")) {
+            if (!(v = need(i))) return RAD_E_INVAL;
+            double d = 0.0;
+            if (!parse_num("--state-edit-min-margin", v, &d) || !std::isfinite(d) || d < 0.0 ||
+                !std::isfinite(static_cast<float>(d)) ||
+                (d > 0.0 && static_cast<float>(d) == 0.0f)) {
+                RAD_ERR("--state-edit-min-margin requires a finite non-negative float -- got '%s'", v);
+                return RAD_E_INVAL;
+            }
+            c->state_edit_min_margin = static_cast<float>(d);
+        }
         else if (S("--state-edit-skip-nothink")) {
             if (!(v = need(i))) return RAD_E_INVAL;
             std::string lo = v;
@@ -3554,6 +3567,7 @@ const ShowRow kShow[] = {
     { "--state-edit-scale",    [](const Config& c) { return fmt("%.4g", (double)c.state_edit_scale); } },
     { "--state-edit-route-gate",[](const Config& c) { return onoff(c.state_edit_route_gate); } },
     { "--state-edit-routes",   [](const Config& c) { return c.state_edit_routes; } },
+    { "--state-edit-min-margin",[](const Config& c) { return fmt("%.4g", (double)c.state_edit_min_margin); } },
     { "--state-edit-skip-nothink",[](const Config& c) { return onoff(c.state_edit_skip_nothink); } },
 #endif
     { "-v",                   [](const Config& c) { return onoff(c.given.count("-v") > 0); } },
