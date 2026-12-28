@@ -68,6 +68,10 @@ target_compile_definitions(rad_win_compat INTERFACE
   WIN32_LEAN_AND_MEAN NOMINMAX _USE_MATH_DEFINES
   _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE _WIN32_WINNT=0x0A00)
 target_compile_options(rad_win_compat INTERFACE
+  $<$<COMPILE_LANGUAGE:C,CXX,HIP>:-D_DLL>
+  $<$<COMPILE_LANGUAGE:C,CXX,HIP>:-D_MT>
+  $<$<COMPILE_LANGUAGE:C,CXX,HIP>:-Xclang>
+  $<$<COMPILE_LANGUAGE:C,CXX,HIP>:--dependent-lib=msvcrt>
   $<$<COMPILE_LANGUAGE:C,CXX,HIP>:-include>
   $<$<COMPILE_LANGUAGE:C,CXX,HIP>:$<BUILD_INTERFACE:${RAD_WIN_PRELUDE}>$<INSTALL_INTERFACE:$<INSTALL_PREFIX>/${CMAKE_INSTALL_INCLUDEDIR}/radiance/win_compat/rad_win_prelude.h>>)
 target_link_libraries(rad_win_compat PUBLIC
@@ -297,12 +301,18 @@ function(rad_windows_finalize)
 endfunction()
 
 # Install SDK pieces for Windows out-of-tree plugins (`find_package(radiance)`).
-install(TARGETS rad_win_compat rad_win_host_imports EXPORT radianceTargets)
-install(FILES "${RAD_WIN_HOST_LIB}" DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+install(TARGETS rad_win_compat rad_win_host_imports EXPORT radianceTargets
+        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        COMPONENT sdk)
+install(FILES "${RAD_WIN_HOST_LIB}"
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        COMPONENT sdk)
 install(DIRECTORY "${RAD_WIN_COMPAT_INC}/"
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/radiance/win_compat"
+        COMPONENT sdk
         FILES_MATCHING PATTERN "*.h")
 install(FILES
         "${CMAKE_CURRENT_LIST_DIR}/RadWindowsPlugin.cmake"
         "${RAD_WIN_DELAYLOAD_HOOK}"
-        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/radiance")
+        DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/radiance"
+        COMPONENT sdk)

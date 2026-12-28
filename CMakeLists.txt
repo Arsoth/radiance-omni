@@ -703,23 +703,28 @@ endif()
 # as /usr; the include spelling is unchanged because the target's include path is radiance/ itself.
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/abi/
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/radiance
+        COMPONENT sdk
         FILES_MATCHING PATTERN "*.h")
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/kernelcommon/
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/radiance/kernelcommon
+        COMPONENT sdk
         FILES_MATCHING PATTERN "*.h")
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/kernelcommon/mguard/
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/radiance
+        COMPONENT sdk
         FILES_MATCHING PATTERN "*.h")
 install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/kernelcommon/npack/
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/radiance
+        COMPONENT sdk
         FILES_MATCHING PATTERN "*.h")
 
 # (b) The ABI target as radiance::abi. It carries the include path, RAD_DEFAULT_HOME and RAD_HAVE_HIP,
 # the flags a plugin must be compiled with to load in this engine.
-install(TARGETS rad_abi EXPORT radianceTargets)
+install(TARGETS rad_abi EXPORT radianceTargets COMPONENT sdk)
 install(EXPORT radianceTargets
         NAMESPACE radiance::
         FILE radianceTargets.cmake
+        COMPONENT sdk
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/radiance)
 
 # (c) The package config. Its version is the ABI version, read from the header: the loader requires
@@ -755,6 +760,7 @@ install(FILES
         ${CMAKE_CURRENT_BINARY_DIR}/radiance-config-version.cmake
         # The config includes this exact file, so there is one copy for both builds.
         ${CMAKE_CURRENT_SOURCE_DIR}/cmake/RadAddPlugin.cmake
+        COMPONENT sdk
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/radiance)
 
 # (d) License and notices. Apache-2.0 and the bundled components' licenses require them to travel

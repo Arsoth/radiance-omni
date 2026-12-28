@@ -1420,6 +1420,7 @@ TEST(an_in_place_extension_that_fails_leaves_the_container_as_it_was) {
                                          4, 0);
         const Planes pg = planes_of(wg, SEED_GATE);
         CHECK(w.add_weight(wg, pg.ptr.data()) < 0);
+        old.close();
         w.abort();
     }
     CHECK(slurp(b.path) == before);
@@ -1470,6 +1471,7 @@ TEST(an_in_place_extension_that_fails_leaves_the_container_as_it_was) {
         REQUIRE((old.open(b.path.c_str())) >= 0);
         RadWriter w;
         CHECK_OK(w.begin_append(b.path.c_str(), old));
+        old.close();
         w.abort();
     }
     CHECK(slurp(b.path) == before);

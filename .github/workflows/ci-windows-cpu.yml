@@ -108,14 +108,43 @@ jobs:
         shell: pwsh
         run: |
           ctest --test-dir build --output-on-failure -j 4 `
-            -R "^(win_compat_test|coproc_test|hats_omni_test|omni_patch_test|omni_tools_test|format_test|plugin_test|plugin_options_test|abi_layout_test|cputail_test|kernel_table_selftest|avx_check)$"
+            -R "^(win_compat_test|coproc_test|hats_omni_test|omni_patch_test|omni_tools_test|format_test|plugin_test|plugin_options_test|abi_layout_test|cputail_test|kernel_table_selftest)$"
+
+      - name: Verify libavx vs libref ISA parity (scalar/AVX/AVX2 + 4-thread determinism)
+        shell: pwsh
+        run: |
+          $env:PATH = (Resolve-Path "build\bin").Path + ";" + $env:PATH
+          $out = & .\build\radiance_home\kernels\rad-avx-check.exe `
+            --ref .\build\radiance_home\kernels\libref.dll `
+            --avx .\build\radiance_home\kernels\libavx.dll 2>&1
+          $out | ForEach-Object { Write-Host $_ }
+          $text = ($out -join "`n")
+          if ($text -notmatch "schemas: \d+ declared, 0 disagree with libref") {
+            throw "libavx/libref schema disagreement detected"
+          }
+          $levelMatches = [regex]::Matches($text, "(\d+) checked, (\d+) passed, (\d+) failed, (\d+) declined, (\d+) skipped")
+          if ($levelMatches.Count -lt 1) {
+            throw "rad-avx-check did not report any checked ISA level"
+          }
+          foreach ($m in $levelMatches) {
+            if ($m.Groups[3].Value -ne "0" -or $m.Groups[4].Value -ne "0" -or $m.Groups[5].Value -ne "0") {
+              throw "rad-avx-check reported kernel failure/decline/skip: $($m.Value)"
+            }
+          }
+          if ($text -match "hand-built: \d+ checked, [1-9]\d* failed") {
+            throw "rad-avx-check reported hand-built kernel failure"
+          }
+          if ($text -match "zero rows: \d+ ops checked, [1-9]\d* failed") {
+            throw "rad-avx-check reported zero-row kernel failure"
+          }
+          Write-Host "libavx vs libref parity passed across $($levelMatches.Count) ISA levels (0 failures)!"
 
       - name: Verify out-of-tree plugin SDK build (find_package(radiance))
         shell: pwsh
         run: |
           $sdkDir = Join-Path $env:RUNNER_TEMP "rad-sdk"
           $ootDir = Join-Path $env:RUNNER_TEMP "oot-libref"
-          cmake --install build --prefix "$sdkDir"
+          cmake --install build --prefix "$sdkDir" --component sdk
           cmake -S libref -B "$ootDir" -G Ninja `
             -DCMAKE_C_COMPILER=clang `
             -DCMAKE_CXX_COMPILER=clang++ `
