@@ -15,7 +15,7 @@ jobs:
   windows-cuda:
     name: Windows 11 x64 CUDA 12.8 (sm_89;sm_120, Clang + NVCC + Ninja)
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
 
     steps:
       - name: Checkout repository
@@ -72,13 +72,14 @@ jobs:
           Write-Host $clVerOut
           # CUDA 12.8.1 host_config.h caps _MSC_VER < 1950 (VS 2022). On VS 18+ (19.50+),
           # pass -allow-unsupported-compiler to nvcc cleanly.
-          $extraCudaFlags = ""
+          # Parallelize multi-arch (sm_89 + sm_120) nvcc codegen across 2 threads per TU.
+          $extraCudaFlags = "--threads 2"
           if ($clVerOut -match "Version\s+(\d+)\.(\d+)") {
             $clMaj = [int]$Matches[1]
             $clMin = [int]$Matches[2]
             if ($clMaj -gt 19 -or ($clMaj -eq 19 -and $clMin -ge 50)) {
               Write-Host "Detected MSVC $clMaj.$clMin (>= 19.50); enabling -allow-unsupported-compiler for CUDA 12.8"
-              $extraCudaFlags = "-allow-unsupported-compiler"
+              $extraCudaFlags = "$extraCudaFlags -allow-unsupported-compiler"
             }
           }
           "RAD_EXTRA_CUDA_FLAGS=$extraCudaFlags" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
