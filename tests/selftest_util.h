@@ -35,7 +35,9 @@
 #endif
 
 /* posix_spawn's environment; declared here rather than relying on unistd.h's _GNU_SOURCE guard. */
+#ifndef _WIN32
 extern char** environ;
+#endif
 
 /* ------------------------------------------------------------------ deterministic PRNGs */
 

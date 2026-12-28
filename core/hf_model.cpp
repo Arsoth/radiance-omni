@@ -55,7 +55,9 @@
 #endif
 
 #ifndef _WIN32
+#ifndef _WIN32
 extern char** environ;
+#endif
 #endif
 
 #ifndef RAD_OMNI_ENGINE_SEMVER

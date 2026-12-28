@@ -65,6 +65,9 @@ TEST(failed_completion_events_drain_before_resolving_ring_ownership) {
     }
 }
 TEST(ambiguous_upload_or_failed_fallback_fence_cannot_recycle_the_ring) {
+#ifdef _WIN32
+    SKIP("fork() is POSIX-only");
+#else
     if (!rad::device_is_host()) SKIP("host backend only");
     for (Fault mode : { CopyFence, Fence }) {
         const pid_t child = fork();
@@ -88,5 +91,6 @@ TEST(ambiguous_upload_or_failed_fallback_fence_cannot_recycle_the_ring) {
         REQUIRE(WIFEXITED(status));
         CHECK_EQ(WEXITSTATUS(status), 70);
     }
+#endif
 }
 RAD_TEST_MAIN()

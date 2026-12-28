@@ -342,6 +342,7 @@ TEST(softshield_rejects_corrupted_truncated_nan_overflow_and_pad_bytes) {
     /* File-level checks: missing file, directory rejection, and non-blocking FIFO rejection. */
     CHECK_EQ(ss.load("/nonexistent/path/softshield.bin", &why), RAD_E_NOTFOUND);
     CHECK(ss.load("/tmp", &why) < 0);
+#ifndef _WIN32
     {
         const std::string fifo_path =
             "/tmp/rad_softshield_test_fifo_" + std::to_string((long long) ::getpid());
@@ -351,6 +352,7 @@ TEST(softshield_rejects_corrupted_truncated_nan_overflow_and_pad_bytes) {
             (void) ::unlink(fifo_path.c_str());
         }
     }
+#endif
 
     /* Geometry overflow-safety checks. */
     CHECK_EQ(ss.load_memory(good.data(), good.size(), "good2", &why), RAD_OK);

@@ -27,6 +27,9 @@ TEST(a_failed_device_selection_cannot_publish_a_pager_stream) {
     CHECK_OK(rad_dev_set(0));
 }
 TEST(a_read_error_cannot_hide_an_unproven_readback_fence) {
+#ifdef _WIN32
+    SKIP("fork() is POSIX-only");
+#else
     if (!rad::device_is_host()) SKIP("host backend only");
     const pid_t child = fork();
     REQUIRE(child >= 0);
@@ -48,5 +51,6 @@ TEST(a_read_error_cannot_hide_an_unproven_readback_fence) {
     REQUIRE_EQ(waitpid(child, &status, 0), child);
     REQUIRE(WIFEXITED(status));
     CHECK_EQ(WEXITSTATUS(status), 70);
+#endif
 }
 RAD_TEST_MAIN()

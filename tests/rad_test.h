@@ -134,6 +134,10 @@ inline const std::string& tmpdir() {
     static const std::string dir = [] {
         const char* base = std::getenv("RAD_TEST_TMPDIR");
         if (!base || !*base) base = std::getenv("TMPDIR");
+#ifdef _WIN32
+        if (!base || !*base) base = std::getenv("TEMP");
+        if (!base || !*base) base = std::getenv("TMP");
+#endif
         if (!base || !*base) base = "/tmp";
         ::mkdir(base, 0777);   /* RAD_TEST_TMPDIR may name a directory nothing has made yet */
         std::string path = std::string(base) + "/radtest-" + program() + "-XXXXXX";
@@ -235,6 +239,10 @@ inline double cpu_seconds() {
 inline int run_all(int argc, char** argv) {
     if (argc > 0 && argv[0]) {
         const char* slash = std::strrchr(argv[0], '/');
+#ifdef _WIN32
+        const char* bslash = std::strrchr(argv[0], '\\');
+        if (bslash && (!slash || bslash > slash)) slash = bslash;
+#endif
         program() = slash ? slash + 1 : argv[0];
     }
     Options o;

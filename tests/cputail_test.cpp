@@ -14,10 +14,16 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#ifdef _WIN32
+#include <windows.h>
+#undef near
+#undef far
+#else
 #include <linux/futex.h>
+#include <sys/syscall.h>
+#endif
 #include <memory>
 #include <set>
-#include <sys/syscall.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -109,7 +115,11 @@ void ref_row(const Expert& x, const int8_t* a, const float* as, int ag, float* o
 }
 
 void futex_wake(std::atomic<uint32_t>* w) {
+#ifdef _WIN32
+    WakeByAddressAll(w);
+#else
     syscall(SYS_futex, (uint32_t*)w, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+#endif
 }
 
 /* A CtState as Ctx::ct_open lays it out, in ordinary host memory, and its workers. */

@@ -783,6 +783,7 @@ TEST(a_shared_table_file_goes_when_its_holders_leave_together) {
     REQUIRE(a.filler);
     CHECK_OK(table_share_mark_ready(&a, n, id, &why));
     const std::string path = a.path, lock_path = a.lock_path;
+#ifndef _WIN32
     int ready[2];
     REQUIRE_EQ(::pipe(ready), 0);
     const pid_t child = ::fork();
@@ -804,6 +805,11 @@ TEST(a_shared_table_file_goes_when_its_holders_leave_together) {
     ::waitpid(child, nullptr, 0);
     ::close(ready[0]);
     ::close(ready[1]);
+#else
+    table_share_close(&a);
+    CHECK(::access(path.c_str(), F_OK) != 0);
+    CHECK(::access(lock_path.c_str(), F_OK) != 0);
+#endif
 
     TableShare p, q, r;
     CHECK_OK(table_share_open(dir, id, n, &p, &why));
@@ -1396,6 +1402,7 @@ TEST(an_in_place_extension_that_fails_leaves_the_container_as_it_was) {
     }
     CHECK(slurp(b.path) == before);
 
+#ifndef _WIN32
     /* Another process has the file open: refused before writing. The holder is killed and reaped
      * when the case leaves, whichever way. */
     int ready[2];
@@ -1433,6 +1440,7 @@ TEST(an_in_place_extension_that_fails_leaves_the_container_as_it_was) {
     ::close(ready[0]);
     ::close(ready[1]);
     CHECK(slurp(b.path) == before);
+#endif
 
     /* Once it exits, the same file extends. */
     {

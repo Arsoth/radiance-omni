@@ -75,6 +75,20 @@ typedef unsigned int gid_t;
 typedef unsigned int mode_t;
 #endif
 
+#ifndef _DEV_T_DEFINED
+#define _DEV_T_DEFINED
+typedef uint64_t dev_t;
+#endif
+
+#ifndef _INO_T_DEFINED
+#define _INO_T_DEFINED
+typedef uint64_t ino_t;
+#endif
+
+#ifndef environ
+#define environ _environ
+#endif
+
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
@@ -188,6 +202,12 @@ static inline int kill(pid_t pid, int sig) {
 #endif
 #ifndef CLOCK_MONOTONIC
 #define CLOCK_MONOTONIC 1
+#endif
+#ifndef CLOCK_PROCESS_CPUTIME_ID
+#define CLOCK_PROCESS_CPUTIME_ID 2
+#endif
+#ifndef CLOCK_THREAD_CPUTIME_ID
+#define CLOCK_THREAD_CPUTIME_ID 3
 #endif
 static inline int clock_gettime(int clk_id, struct timespec* tp) {
     return rad_win_clock_gettime(clk_id, tp);

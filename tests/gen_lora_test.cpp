@@ -712,12 +712,16 @@ TEST(a_snapshot_is_bound_to_the_expected_file_descriptor_revision) {
 }
 
 TEST(adapter_snapshots_reject_non_regular_sources_without_blocking) {
+#ifdef _WIN32
+    SKIP("mkfifo() is POSIX-only");
+#else
     const std::string pipe = new_dir("genlora-nonregular") + "/fifo";
     REQUIRE_EQ(::mkfifo(pipe.c_str(), 0600), 0);
     lora::AdapterFile file;
     std::string why;
     CHECK_EQ(file.open_snapshot(pipe, 1024 * 1024, &why), RAD_E_FORMAT);
     CHECK_EQ(file.size_bytes(), 0u);
+#endif
 }
 
 TEST(comfyui_bias_deltas_compose_at_the_requested_strengths) {

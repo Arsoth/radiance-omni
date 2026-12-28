@@ -385,6 +385,22 @@ int rad_win_clock_gettime(int clk_id, struct timespec* tp) {
         tp->tv_nsec = static_cast<long>((rem * 1000000000LL) / freq.QuadPart);
         return 0;
     }
+    if (clk_id == CLOCK_PROCESS_CPUTIME_ID || clk_id == CLOCK_THREAD_CPUTIME_ID) {
+        FILETIME ct{}, et{}, kt{}, ut{};
+        const BOOL ok = (clk_id == CLOCK_PROCESS_CPUTIME_ID)
+            ? GetProcessTimes(GetCurrentProcess(), &ct, &et, &kt, &ut)
+            : GetThreadTimes(GetCurrentThread(), &ct, &et, &kt, &ut);
+        if (!ok) {
+            errno = win_err_to_errno(GetLastError());
+            return -1;
+        }
+        const uint64_t t100 =
+            ((static_cast<uint64_t>(kt.dwHighDateTime) << 32) | kt.dwLowDateTime) +
+            ((static_cast<uint64_t>(ut.dwHighDateTime) << 32) | ut.dwLowDateTime);
+        tp->tv_sec  = static_cast<time_t>(t100 / 10000000ULL);
+        tp->tv_nsec = static_cast<long>((t100 % 10000000ULL) * 100ULL);
+        return 0;
+    }
     FILETIME ft{};
     GetSystemTimePreciseAsFileTime(&ft);
     filetime_to_timespec(ft, tp, nullptr);

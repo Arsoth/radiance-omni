@@ -795,22 +795,26 @@ TEST(a_path_upload_takes_only_a_small_regular_file) {
     CHECK(rad::control_vector_load_upload(dir + "/none.gguf", "qwen4exp", 8, 4, &cv, &why) < 0);
     CHECK(rad::control_vector_load_upload(dir, "qwen4exp", 8, 4, &cv, &why) < 0);
     CHECK(why.find("regular file") != std::string::npos);
+#ifndef _WIN32
     const std::string fifo = radtest::tmp_path("cvec.fifo");
     std::filesystem::remove(fifo);
     REQUIRE_EQ(::mkfifo(fifo.c_str(), 0600), 0);
     CHECK(rad::control_vector_load_upload(fifo, "qwen4exp", 8, 4, &cv, &why) < 0);   /* no hang */
     std::filesystem::remove(fifo);
+#endif
     const std::string big = radtest::tmp_path("big.gguf");
     std::ofstream(big, std::ios::binary) << std::string((size_t) rad::kCvecUploadMaxBytes + 1, 'x');
     CHECK(rad::control_vector_load_upload(big, "qwen4exp", 8, 4, &cv, &why) < 0);
     CHECK(why.find("MiB") != std::string::npos);
     const std::string blocked = radtest::tmp_path("blocked.gguf");
     make_vector(8, 3).write(blocked);
+#ifndef _WIN32
     const std::string side = radtest::tmp_path("blocked.json");
     std::filesystem::remove(side);
     REQUIRE_EQ(::mkfifo(side.c_str(), 0600), 0);
     CHECK(rad::control_vector_load_upload(blocked, "qwen4exp", 8, 4, &cv, &why) < 0);
     std::filesystem::remove(side);
+#endif
     CHECK_OK(rad::control_vector_load_upload(blocked, "qwen4exp", 8, 4, &cv, &why));
     /* Symlink must be refused via O_NOFOLLOW. */
     const std::string sym = radtest::tmp_path("blocked_sym.gguf");
