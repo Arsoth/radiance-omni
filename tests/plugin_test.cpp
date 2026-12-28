@@ -1610,8 +1610,13 @@ TEST(a_kernel_library_is_named_by_any_spelling_of_its_file) {
  * continues the order from the first. */
 TEST(an_earlier_directory_shadows_a_later_one_and_orders_continue) {
     TempDir own;
+#ifdef _WIN32
+    const std::string link = own.path + "/radtest_over.dll";
+    REQUIRE_EQ(symlink((kernels_dir() + "/radtest_over.dll").c_str(), link.c_str()), 0);
+#else
     const std::string link = own.path + "/radtest_over.so";
     REQUIRE_EQ(symlink((kernels_dir() + "/radtest_over.so").c_str(), link.c_str()), 0);
+#endif
     Registry r;
     CHECK_OK(r.load_dirs({ own.path, kernels_dir() }, {}));
     const Plugin* over = r.plugin("radtest_over");

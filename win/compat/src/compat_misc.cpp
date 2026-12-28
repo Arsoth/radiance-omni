@@ -811,7 +811,26 @@ ssize_t rad_win_write(int fd, const void* buf, size_t count) {
     return static_cast<ssize_t>(_write(fd, buf, want));
 }
 
-int rad_win_close(int fd) { return _close(fd); }
+namespace {
+std::mutex& flock_state_mu() {
+    static std::mutex mu;
+    return mu;
+}
+std::unordered_map<int, int>& flock_state_map() {
+    static std::unordered_map<int, int> m;
+    return m;
+}
+constexpr DWORD kFlockOffLo = 0xFFFFFFFFu;
+constexpr DWORD kFlockOffHi = 0x7FFFFFFFu;
+}  /* namespace */
+
+int rad_win_close(int fd) {
+    {
+        std::lock_guard<std::mutex> lk(flock_state_mu());
+        flock_state_map().erase(fd);
+    }
+    return _close(fd);
+}
 int rad_win_dup(int fd) { return _dup(fd); }
 int rad_win_dup2(int oldfd, int newfd) { return _dup2(oldfd, newfd) == 0 ? newfd : -1; }
 int rad_win_isatty(int fd) { return _isatty(fd); }
@@ -840,6 +859,34 @@ int rad_win_unlink(const char* path) {
         return -1;
     }
     const std::wstring wpath = path_to_wide(path);
+    /* Try NTFS POSIX unlink first (Windows 10 1903+ / Windows 11): removes the directory entry
+     * immediately even when another handle still holds the file open, matching POSIX unlink(2)
+     * and avoiding NTFS delete-pending ERROR_ACCESS_DENIED on immediate recreate at the same path. */
+    HANDLE h = CreateFileW(
+        wpath.c_str(),
+        DELETE | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        BY_HANDLE_FILE_INFORMATION bi{};
+        const bool is_real_dir = GetFileInformationByHandle(h, &bi) &&
+                                 (bi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                                 !(bi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
+        if (is_real_dir) {
+            CloseHandle(h);
+            errno = EISDIR;
+            return -1;
+        }
+        FILE_DISPOSITION_INFO_EX fdi{};
+        fdi.Flags = FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS |
+                    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE;
+        const BOOL ok = SetFileInformationByHandle(h, FileDispositionInfoEx, &fdi, sizeof(fdi));
+        CloseHandle(h);
+        if (ok) return 0;
+    }
     if (DeleteFileW(wpath.c_str())) return 0;
     const DWORD err = GetLastError();
     if (err == ERROR_ACCESS_DENIED) {
@@ -1158,6 +1205,12 @@ char* rad_win_realpath(const char* path, char* resolved_path) {
 
 /* ------------------------------------------------------------------ flock */
 
+/* Advisory POSIX flock(2) emulated via LockFileEx on a 1-byte sentinel at offset 2^63 - 1.
+ * Why not lock [0 .. 2^64-1]? Windows byte-range locks are MANDATORY: locking real file offsets
+ * blocks ReadFile/WriteFile/ReOpenFile (e.g. pwrite/pread) even on the same process's fd!
+ * Locking a single sentinel byte beyond any real file offset gives full cross-process LOCK_SH /
+ * LOCK_EX / LOCK_NB / LOCK_UN enforcement without interfering with concurrent I/O or mmap, and
+ * tracking per-fd lock state lets LOCK_SH <-> LOCK_EX upgrades unlock first instead of deadlocking. */
 int flock(int fd, int operation) {
     const intptr_t osfh = _get_osfhandle(fd);
     if (osfh == -1) {
@@ -1165,9 +1218,22 @@ int flock(int fd, int operation) {
         return -1;
     }
     HANDLE h = reinterpret_cast<HANDLE>(osfh);
+    const int mode = operation & (LOCK_SH | LOCK_EX | LOCK_UN);
+    if (mode == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+
     OVERLAPPED ov{};
-    if (operation & LOCK_UN) {
-        if (!UnlockFileEx(h, 0, 0xFFFFFFFFu, 0xFFFFFFFFu, &ov)) {
+    ov.Offset     = kFlockOffLo;
+    ov.OffsetHigh = kFlockOffHi;
+
+    if (mode == LOCK_UN) {
+        {
+            std::lock_guard<std::mutex> lk(flock_state_mu());
+            flock_state_map().erase(fd);
+        }
+        if (!UnlockFileEx(h, 0, 1u, 0u, &ov)) {
             const DWORD err = GetLastError();
             if (err == ERROR_NOT_LOCKED) return 0;
             errno = win_err_to_errno(err);
@@ -1175,13 +1241,35 @@ int flock(int fd, int operation) {
         }
         return 0;
     }
+
+    int prev_mode = 0;
+    {
+        std::lock_guard<std::mutex> lk(flock_state_mu());
+        auto it = flock_state_map().find(fd);
+        if (it != flock_state_map().end()) prev_mode = it->second;
+    }
+    if (prev_mode == mode) {
+        return 0;
+    }
+    if (prev_mode != 0) {
+        /* Drop prior lock before acquiring upgraded/downgraded lock (matches flock(2) semantics
+         * and prevents Windows self-deadlock on LOCK_SH -> LOCK_EX on the same handle). */
+        (void)UnlockFileEx(h, 0, 1u, 0u, &ov);
+        std::lock_guard<std::mutex> lk(flock_state_mu());
+        flock_state_map().erase(fd);
+    }
+
     DWORD flags = 0;
-    if (operation & LOCK_EX) flags |= LOCKFILE_EXCLUSIVE_LOCK;
+    if (mode == LOCK_EX) flags |= LOCKFILE_EXCLUSIVE_LOCK;
     if (operation & LOCK_NB) flags |= LOCKFILE_FAIL_IMMEDIATELY;
-    if (!LockFileEx(h, flags, 0, 0xFFFFFFFFu, 0xFFFFFFFFu, &ov)) {
+    if (!LockFileEx(h, flags, 0, 1u, 0u, &ov)) {
         const DWORD err = GetLastError();
         errno = (err == ERROR_LOCK_VIOLATION) ? EWOULDBLOCK : win_err_to_errno(err);
         return -1;
+    }
+    {
+        std::lock_guard<std::mutex> lk(flock_state_mu());
+        flock_state_map()[fd] = mode;
     }
     return 0;
 }

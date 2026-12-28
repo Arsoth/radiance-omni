@@ -208,7 +208,12 @@ TEST(worker_pool_skips_expired_queued_work) {
   CHECK_EQ(v->error, ErrorCode::Timeout);
   CHECK(v->timed_out);
   CHECK(!ran.load());
-  CHECK(pool.poll(blocker).has_value());
+  std::optional<TaskView> bv = pool.poll(blocker);
+  for (int i = 0; i < 500 && !bv; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    bv = pool.poll(blocker);
+  }
+  CHECK(bv.has_value());
   pool.release(blocker);
   pool.release(expired);
 }

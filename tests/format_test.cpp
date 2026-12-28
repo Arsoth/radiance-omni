@@ -30,6 +30,12 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <psapi.h>
+#undef near
+#undef far
+#endif
 
 using namespace rad;
 
@@ -634,8 +640,23 @@ TEST(a_table_file_on_another_disk_is_filled_once_and_mapped_in_place_of_the_cont
     CHECK_EQ(a.bytes, (size_t)n);
     CHECK(std::memcmp(a.base, src, (size_t)n) == 0);
     CHECK(::access((tab + ".part").c_str(), F_OK) != 0);
-    /* The mapping is the file's, as /proc/self/maps names it. */
+    /* The mapping is the file's, as /proc/self/maps (or Win32 VirtualQuery/GetMappedFileNameW) names it. */
     {
+#ifdef _WIN32
+        MEMORY_BASIC_INFORMATION mbi{};
+        bool backed = (VirtualQuery(a.base, &mbi, sizeof(mbi)) == sizeof(mbi)) &&
+                      (mbi.Type == MEM_MAPPED);
+        if (backed) {
+            wchar_t mf[MAX_PATH * 4] = {};
+            const DWORD mlen = GetMappedFileNameW(GetCurrentProcess(), a.base, mf,
+                                                  (DWORD)(sizeof(mf) / sizeof(mf[0]) - 1));
+            if (mlen > 0) {
+                std::wstring ws(mf, mlen);
+                backed = (ws.find(L"tfile-table") != std::wstring::npos);
+            }
+        }
+        CHECK(backed);
+#else
         std::ifstream maps("/proc/self/maps");
         bool backed = false;
         for (std::string line; std::getline(maps, line);) {
@@ -645,6 +666,7 @@ TEST(a_table_file_on_another_disk_is_filled_once_and_mapped_in_place_of_the_cont
                 backed = line.size() >= tab.size() && line.compare(line.size() - tab.size(), tab.size(), tab) == 0;
         }
         CHECK(backed);
+#endif
     }
     ::munmap(a.base, a.bytes);
 

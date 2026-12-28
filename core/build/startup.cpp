@@ -129,9 +129,14 @@ int rad_gate_reference_kernels(const Program& p, bool allow, const char* what) {
 
 std::vector<std::string> rad_home_dirs(const std::string& home) {
     std::vector<std::string> out;
+#ifdef _WIN32
+    constexpr char kSep = ';';
+#else
+    constexpr char kSep = ':';
+#endif
     size_t i = 0;
     while (i <= home.size()) {
-        size_t e = home.find(':', i);
+        size_t e = home.find(kSep, i);
         if (e == std::string::npos) e = home.size();
         if (e > i) out.push_back(home.substr(i, e - i));
         i = e + 1;

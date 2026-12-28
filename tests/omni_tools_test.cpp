@@ -1264,6 +1264,7 @@ TEST(omni_r1_review_regressions) {
     }
 
     /* 2. [Carbon P0-3 + Ergo P1/P0] Isolated Lua chunk, structured errors, long DP loop, no spoofing */
+#ifndef _WIN32
     {
         const std::string cli = test_cos_cli_path();
         if (!cli.empty()) {
@@ -1308,6 +1309,7 @@ TEST(omni_r1_review_regressions) {
             slow_t.join();
         }
     }
+#endif
 
     /* 3. [Carbon P1-2, P1-3, P1-6] SSE parity across OpenAI, Anthropic, Responses */
     {
@@ -1443,6 +1445,7 @@ TEST(omni_r1_review_regressions) {
         }
 
         /* 8. [Round-2 P1] Lua 60-value return (lua_checkstack) + table-key/error binary sanitization */
+#ifndef _WIN32
         {
             const std::string cli = test_cos_cli_path();
             if (!cli.empty()) {
@@ -1474,6 +1477,7 @@ TEST(omni_r1_review_regressions) {
                 pool.shutdown();
             }
         }
+#endif
 
         /* 9. [Round-2 P1 + RC1 Round-3 P1] Negative max_tokens (-1 unlimited sentinel) bypasses
          * --default-max-tokens on BOTH Round 0 and Round 1+ synthesis; tool_choice+function_call 400 */

@@ -501,10 +501,17 @@ struct TempHome {
         fs::remove_all(root);
         fs::create_directories(root / "kernels");
         fs::create_directories(root / "architectures");
+#ifdef _WIN32
+        fs::create_symlink(fs::absolute(opts_dir() + "/radtest_opts.dll"),
+                           root / "kernels" / "radtest_opts.dll");
+        fs::create_symlink(fs::absolute(archopts_dir() + "/radtest_opts_arch.dll"),
+                           root / "architectures" / "radtest_opts_arch.dll");
+#else
         fs::create_symlink(fs::absolute(opts_dir() + "/radtest_opts.so"),
                            root / "kernels" / "radtest_opts.so");
         fs::create_symlink(fs::absolute(archopts_dir() + "/radtest_opts_arch.so"),
                            root / "architectures" / "radtest_opts_arch.so");
+#endif
     }
     ~TempHome() { std::error_code ec; fs::remove_all(root, ec); }
 };

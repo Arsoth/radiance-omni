@@ -1137,6 +1137,10 @@ if(TARGET libavx AND TARGET rad-avx-check)
                                  --avx $<TARGET_FILE:libavx>)
   set(env ${RAD_TEST_OMP_ENV} "ROCR_VISIBLE_DEVICES=99" ${RAD_TEST_SAN_ENV})
   set_tests_properties(avx_check PROPERTIES TIMEOUT ${RAD_TEST_TIMEOUT} ENVIRONMENT "${env}")
+  if(WIN32)
+    set_tests_properties(avx_check PROPERTIES
+      ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${CMAKE_BINARY_DIR}/bin")
+  endif()
 endif()
 
 # The same checker on another host library (avx_subset_plugin.cpp: part of libref under another
