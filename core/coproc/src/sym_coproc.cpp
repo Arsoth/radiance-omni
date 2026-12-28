@@ -9,6 +9,9 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -137,6 +140,116 @@ std::string normalize_rel_path(std::string_view raw) {
   return out;
 }
 
+#ifdef _WIN32
+std::wstring sym_utf8_to_wide(std::string_view s) {
+  if (s.empty()) return {};
+  const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+  if (n <= 0) return {};
+  std::wstring w(static_cast<size_t>(n), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+  return w;
+}
+
+std::wstring sym_canonical_handle_path(HANDLE h) {
+  wchar_t wout[4096];
+  const DWORD n = GetFinalPathNameByHandleW(
+      h, wout, static_cast<DWORD>(sizeof(wout) / sizeof(wout[0])), FILE_NAME_NORMALIZED);
+  if (n == 0 || n >= sizeof(wout) / sizeof(wout[0])) return {};
+  return std::wstring(wout, n);
+}
+
+bool read_confined_file_win(const fs::path& real_root, std::string_view rel_path,
+                            size_t max_bytes, std::string& out, uint64_t& dev_out,
+                            uint64_t& ino_out, bool& not_found) {
+  out.clear();
+  not_found = false;
+  if (rel_path.empty() || rel_path.find('\0') != std::string_view::npos) return false;
+  std::vector<std::string> segs;
+  size_t start = 0;
+  while (start <= rel_path.size()) {
+    const size_t slash = rel_path.find('/', start);
+    const std::string_view seg =
+        (slash == std::string_view::npos)
+            ? rel_path.substr(start)
+            : rel_path.substr(start, slash - start);
+    if (seg.empty() || seg == "." || seg == ".." ||
+        seg.find('\\') != std::string_view::npos || seg.find(':') != std::string_view::npos) {
+      return false;
+    }
+    segs.emplace_back(seg);
+    if (slash == std::string_view::npos) break;
+    start = slash + 1;
+  }
+  if (segs.empty()) return false;
+
+  HANDLE hroot = CreateFileW(real_root.c_str(), FILE_READ_ATTRIBUTES,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (hroot == INVALID_HANDLE_VALUE) return false;
+  std::wstring canon_root = sym_canonical_handle_path(hroot);
+  CloseHandle(hroot);
+  if (canon_root.empty()) return false;
+  if (canon_root.back() != L'\\') canon_root.push_back(L'\\');
+
+  fs::path cur = real_root;
+  for (size_t i = 0; i + 1 < segs.size(); ++i) {
+    cur /= sym_utf8_to_wide(segs[i]);
+    const DWORD attr = GetFileAttributesW(cur.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+      const DWORD err = GetLastError();
+      if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) not_found = true;
+      return false;
+    }
+    if ((attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+        (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+      return false;
+    }
+  }
+  cur /= sym_utf8_to_wide(segs.back());
+
+  HANDLE hf = CreateFileW(cur.c_str(), GENERIC_READ,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                          nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (hf == INVALID_HANDLE_VALUE) {
+    const DWORD err = GetLastError();
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) not_found = true;
+    return false;
+  }
+  struct HandleClose { HANDLE h; ~HandleClose() { CloseHandle(h); } } hc{hf};
+
+  BY_HANDLE_FILE_INFORMATION bi{};
+  if (!GetFileInformationByHandle(hf, &bi)) return false;
+  if ((bi.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0) {
+    return false;
+  }
+  const std::wstring canon_file = sym_canonical_handle_path(hf);
+  if (canon_file.size() <= canon_root.size() ||
+      _wcsnicmp(canon_file.c_str(), canon_root.c_str(), canon_root.size()) != 0) {
+    return false;
+  }
+  const uint64_t fsize = (static_cast<uint64_t>(bi.nFileSizeHigh) << 32) | bi.nFileSizeLow;
+  if (fsize > max_bytes) return false;
+  dev_out = static_cast<uint64_t>(bi.dwVolumeSerialNumber);
+  ino_out = (static_cast<uint64_t>(bi.nFileIndexHigh) << 32) | bi.nFileIndexLow;
+
+  out.reserve(static_cast<size_t>(fsize));
+  char buf[16384];
+  for (;;) {
+    DWORD got = 0;
+    if (!ReadFile(hf, buf, sizeof(buf), &got, nullptr)) {
+      out.clear();
+      return false;
+    }
+    if (got == 0) break;
+    if (got > max_bytes || out.size() > max_bytes - got) {
+      out.clear();
+      return false;
+    }
+    out.append(buf, got);
+  }
+  return true;
+}
+#else
 // Opens a relative path strictly beneath root_fd using O_NOFOLLOW on every
 // component, verifies S_ISREG, checks st_size <= max_bytes, and performs a
 // strictly bounded read() loop so TOCTOU symlink swaps, FIFOs, and concurrent
@@ -216,6 +329,7 @@ bool read_confined_file(int root_fd, std::string_view rel_path,
   }
   return true;
 }
+#endif
 
 // Language-aware, string-aware comment stripper that preserves exact line
 // numbers ('\n' is never removed). When blank_strings is true, string literal
@@ -1589,8 +1703,10 @@ bool SymCoprocessor::reindex() {
   const fs::path real_root = fs::weakly_canonical(root, ec);
   if (ec) return false;
 
+#ifndef _WIN32
   ScopedFd root_fd(::open(real_root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
   if (!root_fd.valid()) return false;
+#endif
 
   // Phase 1: collect candidate workspace-relative paths without following
   // directory or file symlinks, then sort for 100% deterministic output order.
@@ -1639,6 +1755,21 @@ bool SymCoprocessor::reindex() {
   auto snap = std::make_shared<SymSnapshot>();
   snap->root = real_root.string();
 
+#ifdef _WIN32
+  std::set<std::pair<uint64_t, uint64_t>> seen_inodes;
+  size_t total_refs = 0;
+
+  for (const std::string& rel : candidates) {
+    if (bulk->files.size() >= opts_.max_files) break;
+    std::string data;
+    uint64_t dev = 0;
+    uint64_t ino = 0;
+    bool not_found = false;
+    if (!read_confined_file_win(real_root, rel, opts_.max_file_bytes, data, dev,
+                                ino, not_found)) {
+      continue;
+    }
+#else
   std::set<std::pair<dev_t, ino_t>> seen_inodes;
   size_t total_refs = 0;
 
@@ -1652,6 +1783,7 @@ bool SymCoprocessor::reindex() {
                             ino, not_found)) {
       continue;
     }
+#endif
     // Deduplicate hardlinks / inode aliases.
     if (!seen_inodes.emplace(dev, ino).second) continue;
 
@@ -1730,8 +1862,10 @@ bool SymCoprocessor::reindex_file(std::string_view rel_path) {
   const fs::path real_root = fs::weakly_canonical(root, ec);
   if (ec) return false;
 
+#ifndef _WIN32
   ScopedFd root_fd(::open(real_root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
   if (!root_fd.valid()) return false;
+#endif
 
   std::shared_ptr<const SymSnapshot> cur;
   {
@@ -1785,11 +1919,19 @@ bool SymCoprocessor::reindex_file(std::string_view rel_path) {
   }
 
   std::string data;
+#ifdef _WIN32
+  uint64_t dev = 0;
+  uint64_t ino = 0;
+  bool not_found = false;
+  const bool ok = read_confined_file_win(real_root, norm, opts_.max_file_bytes,
+                                         data, dev, ino, not_found);
+#else
   dev_t dev = 0;
   ino_t ino = 0;
   bool not_found = false;
   const bool ok = read_confined_file(root_fd.fd, norm, opts_.max_file_bytes,
                                      data, dev, ino, not_found);
+#endif
   if (!ok && !not_found) {
     // Symlink, oversized file, non-regular file, or permission error -> fail closed.
     return false;

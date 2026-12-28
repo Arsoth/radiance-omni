@@ -562,7 +562,11 @@ int PrefixCache::commit_staged(StagedSave* staged, FileStats* out) {
         (void)::unlink(tmp.c_str());
         return RAD_E_FORMAT;
     }
+#ifdef _WIN32
+    if (!ok || rad_win_rename(tmp.c_str(), path.c_str()) != 0) {
+#else
     if (!ok || ::rename(tmp.c_str(), path.c_str()) != 0) {
+#endif
         if (ok) fail_errno = errno ? errno : EIO;
         RAD_WARN("prefix cache: writing %s failed: %s", path.c_str(),
                  std::strerror(fail_errno ? fail_errno : EIO));

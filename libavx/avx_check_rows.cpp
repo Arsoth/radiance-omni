@@ -32,15 +32,19 @@
 #include <cstddef>
 
 #include <fcntl.h>
+#ifdef __linux__
 #include <linux/filter.h>
 #include <linux/io_uring.h>
 #include <linux/seccomp.h>
-#include <sys/mman.h>
 #include <sys/prctl.h>
-#include <sys/stat.h>
 #include <sys/syscall.h>
+#endif
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#ifdef __linux__
 
 /* The errno of creating a ring as the gather does (avx_ngram.cpp: ReadRing::init), or 0. */
 static int ring_probe() {
@@ -456,3 +460,30 @@ bool row_ahead_case(const Lib& lib, const std::string& dir, bool verbose) {
                     (long long)bad[1], (long long)refused[0], (long long)refused[1]);
     return pass;
 }
+#else
+bool ngram_init_case(const Lib& lib) {
+    const RadKernelInfo* r = lib.row("embed_lookup_q");
+    if (!r || !r->init) {
+        std::printf("  embed_lookup_q's init: the row has no init\n");
+        return false;
+    }
+    RadParam bf16[2]{};
+    bf16[0].key = "n_embd"; bf16[0].kind = RAD_P_INT; bf16[0].ival = 160;
+    bf16[1].key = "dtype";  bf16[1].kind = RAD_P_STR; bf16[1].sval = "bf16";
+    void* inst = nullptr;
+    const bool ok = r->init(bf16, 2, 0, 1, &inst) == RAD_OK;
+    std::printf("  embed_lookup_q's init (non-Linux): %s\n", ok ? "accepted" : "FAIL");
+    return ok;
+}
+
+bool row_gather_case(const Lib&, const std::string&, int64_t, uint64_t, bool, bool bf16) {
+    std::printf("  embed_lookup_q from a file%s: SKIPPED -- Linux io_uring path\n",
+                bf16 ? ", bf16 table" : "");
+    return true;
+}
+
+bool row_ahead_case(const Lib&, const std::string&, bool) {
+    std::printf("  embed_lookup_q's read-ahead over a prefill: SKIPPED -- Linux io_uring path\n");
+    return true;
+}
+#endif

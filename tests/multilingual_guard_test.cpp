@@ -73,8 +73,13 @@ void* operator new(std::size_t n, std::align_val_t al) {
     if (g_track_alloc.load(std::memory_order_acquire) > 0)
         g_alloc_count.fetch_add(1, std::memory_order_relaxed);
     const std::size_t a = std::max<std::size_t>((std::size_t)al, sizeof(void*));
+#ifdef _WIN32
+    void* p = _aligned_malloc(n ? n : 1, a);
+    if (!p) throw std::bad_alloc();
+#else
     void* p = nullptr;
     if (posix_memalign(&p, a, n ? n : 1) != 0 || !p) throw std::bad_alloc();
+#endif
     return p;
 }
 void* operator new[](std::size_t n, std::align_val_t al) { return operator new(n, al); }
@@ -82,18 +87,31 @@ void* operator new(std::size_t n, std::align_val_t al, const std::nothrow_t&) no
     if (g_track_alloc.load(std::memory_order_acquire) > 0)
         g_alloc_count.fetch_add(1, std::memory_order_relaxed);
     const std::size_t a = std::max<std::size_t>((std::size_t)al, sizeof(void*));
+#ifdef _WIN32
+    return _aligned_malloc(n ? n : 1, a);
+#else
     void* p = nullptr;
     return (posix_memalign(&p, a, n ? n : 1) == 0) ? p : nullptr;
+#endif
 }
 void* operator new[](std::size_t n, std::align_val_t al, const std::nothrow_t& t) noexcept {
     return operator new(n, al, t);
 }
+#ifdef _WIN32
+void operator delete(void* p, std::align_val_t) noexcept { _aligned_free(p); }
+void operator delete[](void* p, std::align_val_t) noexcept { _aligned_free(p); }
+void operator delete(void* p, std::size_t, std::align_val_t) noexcept { _aligned_free(p); }
+void operator delete[](void* p, std::size_t, std::align_val_t) noexcept { _aligned_free(p); }
+void operator delete(void* p, std::align_val_t, const std::nothrow_t&) noexcept { _aligned_free(p); }
+void operator delete[](void* p, std::align_val_t, const std::nothrow_t&) noexcept { _aligned_free(p); }
+#else
 void operator delete(void* p, std::align_val_t) noexcept { std::free(p); }
 void operator delete[](void* p, std::align_val_t) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
 void operator delete[](void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
 void operator delete(void* p, std::align_val_t, const std::nothrow_t&) noexcept { std::free(p); }
 void operator delete[](void* p, std::align_val_t, const std::nothrow_t&) noexcept { std::free(p); }
+#endif
 #endif
 
 namespace rad {

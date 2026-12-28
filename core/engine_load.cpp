@@ -746,8 +746,15 @@ private:
                 for (int k = 0; k < s.prog->weights[s.wi].n_sel; ++k) src[k] = s.in + s.plane_off[k];
             const int st = failed_ ? RAD_E_STATE : run(s, src);
             if (s.own) {
-                if (bounded_host_inputs_) std::free(s.in);
-                else delete[] s.in;
+                if (bounded_host_inputs_) {
+#ifdef _WIN32
+                    _aligned_free(s.in);
+#else
+                    std::free(s.in);
+#endif
+                } else {
+                    delete[] s.in;
+                }
                 s.in = nullptr; s.own = false;
             }
             std::lock_guard<std::mutex> lk(mu_);
@@ -776,8 +783,13 @@ private:
                     return;
                 }
             }
+#ifdef _WIN32
+            s.in = bounded_host_inputs_ ? (uint8_t*)_aligned_malloc((size_t)std::max(n, kHole), (size_t)kHole)
+                                       : new uint8_t[(size_t)s.in_bytes];
+#else
             s.in = bounded_host_inputs_ ? (uint8_t*)std::aligned_alloc((size_t)kHole, (size_t)std::max(n, kHole))
                                        : new uint8_t[(size_t)s.in_bytes];
+#endif
             s.own = s.in != nullptr;
             if (!s.in) {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -860,13 +872,25 @@ private:
         struct Buf {
             uint8_t* p = nullptr;
             int64_t  n = 0;
-            ~Buf() { std::free(p); }
+            ~Buf() {
+#ifdef _WIN32
+                _aligned_free(p);
+#else
+                std::free(p);
+#endif
+            }
         };
         thread_local Buf b;
         if (b.n < n) {
+#ifdef _WIN32
+            _aligned_free(b.p);
+            b.n = align_up(n, kHole);
+            b.p = (uint8_t*)_aligned_malloc((size_t)b.n, (size_t)kHole);
+#else
             std::free(b.p);
             b.n = align_up(n, kHole);
             b.p = (uint8_t*)std::aligned_alloc((size_t)kHole, (size_t)b.n);
+#endif
             if (!b.p) b.n = 0;
         }
         return b.p;
@@ -921,7 +945,11 @@ private:
         PinRing::Piece pc;
         uint8_t* out = s.dst;
         std::unique_lock<std::mutex> host_output(host_output_mu_, std::defer_lock);
+#ifdef _WIN32
+        std::unique_ptr<uint8_t, decltype(&_aligned_free)> host_tmp(nullptr, &_aligned_free);
+#else
         std::unique_ptr<uint8_t, decltype(&std::free)> host_tmp(nullptr, &std::free);
+#endif
         const bool partial_host = !s.dev &&
             !(parts.size() == 1 && parts[0].first == 0 && parts[0].second == n);
         if (partial_host) {
@@ -930,7 +958,11 @@ private:
              * Oversized background batches stay available for an ordinary demand restore. */
             if (n > kHostOutputBytes) return RAD_E_FULL;
             host_output.lock();
+#ifdef _WIN32
+            host_tmp.reset((uint8_t*)_aligned_malloc((size_t)align_up(n, kHole), (size_t)kHole));
+#else
             host_tmp.reset((uint8_t*)std::aligned_alloc((size_t)kHole, (size_t)align_up(n, kHole)));
+#endif
             if (!host_tmp) return RAD_E_NOMEM;
             out = host_tmp.get();
         }
@@ -1120,12 +1152,24 @@ static int sweep_container(RadFile* file, std::vector<LoadRun>& runs,
     constexpr int64_t kPiece = 8 << 20;
     constexpr int64_t kBlk   = DirectFile::alignment();
     auto take_window = [&]() -> void* {
+#ifdef _WIN32
+        return host_only ? _aligned_malloc((size_t)(window + 2 * kBlk), (size_t)kBlk)
+                         : sweep_take(window + 2 * kBlk);
+#else
         return host_only ? std::aligned_alloc((size_t)kBlk, (size_t)(window + 2 * kBlk))
                          : sweep_take(window + 2 * kBlk);
+#endif
     };
     auto give_window = [&](void* p) {
-        if (host_only) std::free(p);
-        else sweep_give(p, window + 2 * kBlk);
+        if (host_only) {
+#ifdef _WIN32
+            _aligned_free(p);
+#else
+            std::free(p);
+#endif
+        } else {
+            sweep_give(p, window + 2 * kBlk);
+        }
     };
     DirectFile dio;
     const size_t nr = devices.size();

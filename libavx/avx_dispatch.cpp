@@ -156,14 +156,24 @@ namespace {
 struct Arena {
     void*  p = nullptr;
     size_t bytes = 0;
-    ~Arena() { std::free(p); }
+    ~Arena() {
+#ifdef _WIN32
+        _aligned_free(p);
+#else
+        std::free(p);
+#endif
+    }
     void* get(size_t want) {
         if (want <= bytes) return p;
         /* Grow geometrically so increasing sizes do not realloc every call. A request past half
          * the address space is taken as asked, so the doubling cannot wrap to zero and spin. */
         size_t nb = bytes ? bytes : 4096;
         while (nb < want) nb = nb > SIZE_MAX / 2 ? want : nb * 2;
+#ifdef _WIN32
+        void* q = nb <= SIZE_MAX - 63 ? _aligned_malloc((nb + 63) & ~(size_t)63, 64) : nullptr;
+#else
         void* q = nb <= SIZE_MAX - 63 ? std::aligned_alloc(64, (nb + 63) & ~(size_t)63) : nullptr;
+#endif
         /* Allocation failure aborts. Callers do not check the result (most run inside an OpenMP
          * body that cannot return a status), so returning the old smaller buffer would overflow
          * the heap and returning null would fault with no diagnostic. */
@@ -171,7 +181,11 @@ struct Arena {
             std::fprintf(stderr, "libavx: could not allocate %zu bytes of kernel scratch\n", want);
             std::abort();
         }
+#ifdef _WIN32
+        _aligned_free(p);
+#else
         std::free(p);
+#endif
         p = q; bytes = nb;
         return p;
     }

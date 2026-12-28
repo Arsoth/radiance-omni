@@ -51,6 +51,9 @@ add_library(rad_vendor_httplib STATIC cpp-httplib/httplib.cpp)
 target_compile_options(rad_vendor_httplib PRIVATE -w)
 target_include_directories(rad_vendor_httplib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/cpp-httplib)
 target_link_libraries(rad_vendor_httplib PRIVATE Threads::Threads)
+if(WIN32)
+  target_link_libraries(rad_vendor_httplib PUBLIC ws2_32 mincore)
+endif()
 target_compile_definitions(rad_vendor_httplib PUBLIC
   # llama.cpp's settings: long prompts in a form body or query string, many concurrent
   # connections, and no Nagle delay on streamed tokens.

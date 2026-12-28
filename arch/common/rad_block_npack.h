@@ -23,6 +23,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace rad {
 namespace arch {
@@ -76,9 +82,16 @@ struct HcNpackShared {
         if (!b || !ctx || g.n_embd <= 0 || g.max_tok <= 0 || hc_streams < 1) return RAD_OK;
         /* Only bf16 residual streams are supported by hc_npack_socket_inject in v1. */
         if (g.act_dtype != RAD_BF16) return RAD_OK;
+#ifdef _WIN32
+        using GetNpackFn = const RadNpackRuntimeView* (*)(int);
+        static const GetNpackFn get_npack = reinterpret_cast<GetNpackFn>(
+            GetProcAddress(GetModuleHandleW(nullptr), "rad_get_npack_runtime"));
+        if (!get_npack) return RAD_OK;
+        const RadNpackRuntimeView* v = get_npack(rad_build_slot(ctx));
+#else
         if (!rad_get_npack_runtime) return RAD_OK;
-
         const RadNpackRuntimeView* v = rad_get_npack_runtime(rad_build_slot(ctx));
+#endif
         if (!v || v->magic != RAD_NPACK_RUNTIME_VIEW_MAGIC ||
             v->version != RAD_NPACK_RUNTIME_VIEW_VERSION) {
             return RAD_OK;

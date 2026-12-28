@@ -10,6 +10,9 @@
 #endif
 #include <dlfcn.h>
 #include "rad_internal.h"
+#ifdef _WIN32
+#include "sysinfo_win32.h"
+#endif
 /* The expert-split grammar and the routed-expert kernels' contract on a per-rank count
  * (rad_expert_split_kernel_refusal): a split no kernel can serve is refused at startup, not at the
  * first request. Shared by the core and the architecture plugins as an ABI header. */
@@ -275,6 +278,13 @@ int Engine::usable_cards(std::vector<int>* out, int prefer, bool all_arches) {
 
 /* A /proc/meminfo field ("MemTotal", "MemAvailable") in bytes, or -1 when absent. */
 static int64_t meminfo_bytes(const char* key) {
+#ifdef _WIN32
+    rad::win::WinMemInfo mi{};
+    if (!rad::win::query_mem_info(&mi)) return -1;
+    if (std::strcmp(key, "MemTotal") == 0)     return mi.total_phys;
+    if (std::strcmp(key, "MemAvailable") == 0) return mi.avail_phys;
+    return -1;
+#else
     std::ifstream f("/proc/meminfo");
     const std::string want = std::string(key) + ": %lld kB";
     std::string line;
@@ -282,6 +292,7 @@ static int64_t meminfo_bytes(const char* key) {
     while (std::getline(f, line))
         if (std::sscanf(line.c_str(), want.c_str(), &kb) == 1) return (int64_t)kb * 1024;
     return -1;
+#endif
 }
 
 /* The amdgpu driver's cap on the memory every process together pins: RAM less 1/64 and 1.5 GiB

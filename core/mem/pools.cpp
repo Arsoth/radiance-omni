@@ -27,10 +27,21 @@ public:
         (void)kind;
         if (bytes <= 0) return nullptr;
         int64_t n = align_up(bytes, (int64_t)RAD_ALIGN_POOL);
+#ifdef _WIN32
+        void* p = _aligned_malloc((size_t)n, (size_t)RAD_ALIGN_POOL);
+#else
         void* p = ::aligned_alloc((size_t)RAD_ALIGN_POOL, (size_t)n);
+#endif
         return p;
     }
-    void free(void* p, int kind) override { (void)kind; ::free(p); }
+    void free(void* p, int kind) override {
+        (void)kind;
+#ifdef _WIN32
+        _aligned_free(p);
+#else
+        ::free(p);
+#endif
+    }
     const char* name() const override { return "malloc"; }
 };
 

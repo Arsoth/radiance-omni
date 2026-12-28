@@ -11,9 +11,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <psapi.h>
+#include "sysinfo_win32.h"
+#else
 #include <elf.h>
-#include <fcntl.h>
 #include <link.h>
+#endif
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -837,6 +843,48 @@ uint64_t fingerprint(const void* p, size_t n) {
 
 namespace {
 
+#ifdef _WIN32
+std::string real_path(const std::string& p) {
+    char buf[4096];
+    if (::realpath(p.c_str(), buf)) return buf;
+    return p;
+}
+
+struct Loaded { std::string path, build_id; };
+
+std::vector<Loaded> loaded_objects() {
+    std::vector<Loaded> v;
+    HMODULE mods[1024];
+    DWORD needed = 0;
+    if (!EnumProcessModules(GetCurrentProcess(), mods, sizeof(mods), &needed)) return v;
+    const size_t n = std::min<size_t>(needed / sizeof(HMODULE), 1024);
+    for (size_t i = 0; i < n; ++i) {
+        wchar_t wbuf[4096];
+        const DWORD wn = GetModuleFileNameW(mods[i], wbuf, 4096);
+        if (wn == 0 || wn >= 4096) continue;
+        const int u8n = WideCharToMultiByte(CP_UTF8, 0, wbuf, (int)wn, nullptr, 0, nullptr, nullptr);
+        if (u8n <= 0) continue;
+        std::string path((size_t)u8n, '\0');
+        WideCharToMultiByte(CP_UTF8, 0, wbuf, (int)wn, path.data(), u8n, nullptr, nullptr);
+        std::string bid;
+        const auto* base = reinterpret_cast<const uint8_t*>(mods[i]);
+        const auto* dos  = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0) {
+            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+            if (nt->Signature == IMAGE_NT_SIGNATURE) {
+                bid = fmt("%08x%08x", (unsigned)nt->FileHeader.TimeDateStamp,
+                          (unsigned)nt->OptionalHeader.SizeOfImage);
+            }
+        }
+        v.push_back({ real_path(path), std::move(bid) });
+    }
+    return v;
+}
+
+std::string cpu_identity() {
+    return rad::win::query_cpu_brand();
+}
+#else
 /* The NT_GNU_BUILD_ID descriptor of one loaded object, from its PT_NOTE segments in memory. */
 std::string build_id_in(const dl_phdr_info* info) {
     for (int i = 0; i < info->dlpi_phnum; ++i) {
@@ -898,6 +946,7 @@ std::string cpu_identity() {
     std::fclose(f);
     return model + flags;
 }
+#endif
 
 }  /* namespace */
 

@@ -133,7 +133,11 @@ int write_file_atomic(const std::string& path, const void* data, size_t n, int m
     const int sync_err = synced ? 0 : errno;
     const bool closed = ::close(fd) == 0;
     const int close_err = closed ? 0 : errno;
+#ifdef _WIN32
+    if (!synced || !closed || rad_win_rename(tmp.c_str(), path.c_str()) != 0) {
+#else
     if (!synced || !closed || ::rename(tmp.c_str(), path.c_str()) != 0) {
+#endif
         const int err = !synced ? sync_err : (!closed ? close_err : errno);
         ::unlink(tmp.c_str());
         errno = err;

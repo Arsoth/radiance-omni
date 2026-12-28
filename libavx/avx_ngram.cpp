@@ -104,15 +104,27 @@ struct Gather {
     uint8_t* bounce_for(size_t bytes, size_t align) {
         if (align < 4096) align = 4096;
         if (bytes > bounce_bytes || align > bounce_align) {
+#ifdef _WIN32
+            _aligned_free(bounce);
+            bounce = static_cast<uint8_t*>(
+                _aligned_malloc((bytes + align - 1) & ~(align - 1), align));
+#else
             std::free(bounce);
             bounce = static_cast<uint8_t*>(
                 std::aligned_alloc(align, (bytes + align - 1) & ~(align - 1)));
+#endif
             bounce_bytes = bounce ? bytes : 0;
             bounce_align = bounce ? align : 0;
         }
         return bounce;
     }
-    ~Gather() { std::free(bounce); }
+    ~Gather() {
+#ifdef _WIN32
+        _aligned_free(bounce);
+#else
+        std::free(bounce);
+#endif
+    }
 };
 
 inline Gather& gather_state() {

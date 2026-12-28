@@ -75,7 +75,7 @@ typedef struct RadNpackRuntimeView {
 
 /* Weak host symbol resolved by dlopen'd architecture plugins at declare/step time.
  * Returns NULL when no socket is mounted for `build_slot` or when linked without rad_core. */
-#if defined(__GNUC__) || defined(__clang__)
+#if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((weak, visibility("default")))
 #endif
 const RadNpackRuntimeView* rad_get_npack_runtime(int build_slot);

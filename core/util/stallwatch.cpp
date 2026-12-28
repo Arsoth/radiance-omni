@@ -12,7 +12,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <execinfo.h>
+#endif
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -22,6 +26,108 @@
 #include <vector>
 
 namespace rad {
+
+#ifdef _WIN32
+
+std::string stall_module_offset(uintptr_t addr) {
+    HMODULE h = nullptr;
+    if (GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(addr), &h) && h) {
+        wchar_t wbuf[512];
+        const DWORD n = GetModuleFileNameW(h, wbuf, static_cast<DWORD>(sizeof(wbuf) / sizeof(wbuf[0])));
+        if (n > 0 && n < sizeof(wbuf) / sizeof(wbuf[0])) {
+            const int u8n = WideCharToMultiByte(CP_UTF8, 0, wbuf, static_cast<int>(n),
+                                                nullptr, 0, nullptr, nullptr);
+            if (u8n > 0) {
+                std::string p(static_cast<size_t>(u8n), '\0');
+                WideCharToMultiByte(CP_UTF8, 0, wbuf, static_cast<int>(n),
+                                    p.data(), u8n, nullptr, nullptr);
+                const size_t slash = p.find_last_of("/\\");
+                const char* base = (slash == std::string::npos) ? p.c_str() : p.c_str() + slash + 1;
+                return fmt("%s+0x%llx", base,
+                           (unsigned long long)(addr - reinterpret_cast<uintptr_t>(h)));
+            }
+        }
+    }
+    return fmt("0x%llx", (unsigned long long)addr);
+}
+
+std::string stall_decode_syscall(const std::string& line) {
+    return line.empty() ? "unknown" : line;
+}
+
+std::string stall_describe_thread(pid_t tid, bool stack) {
+    std::string s = fmt("tid %d (Windows)", (int)tid);
+    if (stack) {
+        void* frames[32];
+        const USHORT n = CaptureStackBackTrace(0, 32, frames, nullptr);
+        if (n > 0) {
+            s += "\n    watchdog stack:";
+            for (USHORT i = 0; i < n; ++i)
+                s += " " + stall_module_offset(reinterpret_cast<uintptr_t>(frames[i]));
+        }
+    }
+    return s;
+}
+
+struct StallWatch::Impl {
+    std::string             phase;
+    uint64_t                quiet_ns = 0;
+    uint64_t                poll_ns  = 0;
+    pid_t                   holder   = 0;
+    std::mutex              mu;
+    std::condition_variable cv;
+    bool                    stop     = false;
+    std::thread             th;
+
+    void report(uint64_t silent_ns) {
+        RAD_WARN("%s: nothing has been logged for %.0f s since the line above (%s).",
+                 phase.c_str(), (double)silent_ns / 1e9,
+                 stall_describe_thread(holder, false).c_str());
+    }
+
+    void run(const std::atomic<uint64_t>& beat) {
+        uint64_t since = rad_mono_ns();
+        uint64_t own = 0;
+        uint64_t next = quiet_ns;
+        std::unique_lock<std::mutex> lk(mu);
+        while (!cv.wait_for(lk, std::chrono::nanoseconds(poll_ns), [&] { return stop; })) {
+            const uint64_t last = std::max(log_last_line_ns(),
+                                           beat.load(std::memory_order_relaxed));
+            if (last > since && last != own) { since = last; next = quiet_ns; }
+            const uint64_t now = rad_mono_ns();
+            if (now - since < next) continue;
+            lk.unlock();
+            report(now - since);
+            lk.lock();
+            own = log_last_line_ns();
+            next *= 2;
+        }
+    }
+};
+
+StallWatch::StallWatch(const char* phase, uint64_t quiet_ms) : p_(std::make_unique<Impl>()) {
+    p_->phase = phase ? phase : "phase";
+    p_->quiet_ns = quiet_ms * 1000000ull;
+    p_->poll_ns = std::max<uint64_t>(1000000ull, std::min<uint64_t>(1000000000ull,
+                                                                    p_->quiet_ns / 4));
+    p_->holder = static_cast<pid_t>(GetCurrentThreadId());
+    p_->th = std::thread([this] { p_->run(beat_); });
+}
+
+void StallWatch::progress() { beat_.store(rad_mono_ns(), std::memory_order_relaxed); }
+
+StallWatch::~StallWatch() {
+    {
+        std::lock_guard<std::mutex> lk(p_->mu);
+        p_->stop = true;
+    }
+    p_->cv.notify_all();
+    if (p_->th.joinable()) p_->th.join();
+}
+
+#else
 
 namespace {
 
@@ -286,5 +392,7 @@ StallWatch::~StallWatch() {
     p_->cv.notify_all();
     if (p_->th.joinable()) p_->th.join();
 }
+
+#endif /* _WIN32 */
 
 }  /* namespace rad */

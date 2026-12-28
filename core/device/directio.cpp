@@ -11,6 +11,13 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <winioctl.h>
+#include <io.h>
+#include <malloc.h>
+#include <string>
+#endif
 
 namespace rad {
 namespace {
@@ -22,6 +29,48 @@ int64_t align_down(int64_t v, int64_t a) { return v / a * a; }
 
 /* Reads up to `bytes`, stopping at end of file. Returns the byte count, or a negative error. */
 int64_t pread_some(int fd, void* dst, int64_t bytes, int64_t off) {
+#ifdef _WIN32
+    const intptr_t osfh = _get_osfhandle(fd);
+    if (osfh == -1) return RAD_E_IO;
+    HANDLE h = reinterpret_cast<HANDLE>(osfh);
+    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ev) return RAD_E_NOMEM;
+    int64_t done = 0;
+    constexpr int64_t kChunk = 1LL << 30;
+    while (done < bytes) {
+        const DWORD want = static_cast<DWORD>(std::min<int64_t>(bytes - done, kChunk));
+        const uint64_t pos = static_cast<uint64_t>(off + done);
+        OVERLAPPED ov{};
+        ov.Offset     = static_cast<DWORD>(pos & 0xffffffffu);
+        ov.OffsetHigh = static_cast<DWORD>(pos >> 32);
+        ov.hEvent     = ev;
+        ResetEvent(ev);
+        DWORD got = 0;
+        BOOL ok = ReadFile(h, static_cast<uint8_t*>(dst) + done, want, &got, &ov);
+        if (!ok) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_IO_PENDING) {
+                ok = GetOverlappedResult(h, &ov, &got, TRUE);
+                if (!ok) {
+                    const DWORD err2 = GetLastError();
+                    if (err2 == ERROR_HANDLE_EOF) break;
+                    CloseHandle(ev);
+                    return RAD_E_IO;
+                }
+            } else if (err == ERROR_HANDLE_EOF) {
+                break;
+            } else {
+                CloseHandle(ev);
+                return RAD_E_IO;
+            }
+        }
+        if (got == 0) break;
+        done += got;
+        if (got < want) break;
+    }
+    CloseHandle(ev);
+    return done;
+#else
     int64_t done = 0;
     while (done < bytes) {
         ssize_t r = ::pread(fd, (uint8_t*)dst + done, (size_t)(bytes - done), (off_t)(off + done));
@@ -33,6 +82,7 @@ int64_t pread_some(int fd, void* dst, int64_t bytes, int64_t off) {
         done += r;
     }
     return done;
+#endif
 }
 
 /* Fill `bytes` exactly. A short pread inside the file is a torn read, not a smaller one: end of
@@ -50,6 +100,48 @@ int pread_exact(int fd, void* dst, int64_t bytes, int64_t off) {
 }
 
 int pwrite_exact(int fd, const void* src, int64_t bytes, int64_t off) {
+#ifdef _WIN32
+    const intptr_t osfh = _get_osfhandle(fd);
+    if (osfh == -1) return RAD_E_IO;
+    HANDLE h = reinterpret_cast<HANDLE>(osfh);
+    LARGE_INTEGER cur_sz{};
+    if (GetFileSizeEx(h, &cur_sz) && off > cur_sz.QuadPart + (1LL << 20)) {
+        DWORD ret = 0;
+        (void)DeviceIoControl(h, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &ret, nullptr);
+    }
+    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ev) return RAD_E_NOMEM;
+    int64_t done = 0;
+    constexpr int64_t kChunk = 1LL << 30;
+    while (done < bytes) {
+        const DWORD want = static_cast<DWORD>(std::min<int64_t>(bytes - done, kChunk));
+        const uint64_t pos = static_cast<uint64_t>(off + done);
+        OVERLAPPED ov{};
+        ov.Offset     = static_cast<DWORD>(pos & 0xffffffffu);
+        ov.OffsetHigh = static_cast<DWORD>(pos >> 32);
+        ov.hEvent     = ev;
+        ResetEvent(ev);
+        DWORD wrote = 0;
+        BOOL ok = WriteFile(h, static_cast<const uint8_t*>(src) + done, want, &wrote, &ov);
+        if (!ok) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_IO_PENDING) {
+                ok = GetOverlappedResult(h, &ov, &wrote, TRUE);
+            }
+            if (!ok) {
+                CloseHandle(ev);
+                return RAD_E_IO;
+            }
+        }
+        if (wrote == 0) {
+            CloseHandle(ev);
+            return RAD_E_IO;
+        }
+        done += wrote;
+    }
+    CloseHandle(ev);
+    return RAD_OK;
+#else
     int64_t done = 0;
     while (done < bytes) {
         ssize_t w = ::pwrite(fd, (const uint8_t*)src + done, (size_t)(bytes - done),
@@ -61,7 +153,54 @@ int pwrite_exact(int fd, const void* src, int64_t bytes, int64_t off) {
         done += w;
     }
     return RAD_OK;
+#endif
 }
+
+#ifdef _WIN32
+std::wstring dio_utf8_to_wide(const char* path) {
+    if (!path || !*path) return {};
+    std::string p(path);
+    for (char& c : p) if (c == '/') c = '\\';
+    const int n = MultiByteToWideChar(CP_UTF8, 0, p.c_str(), -1, nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring w(static_cast<size_t>(n - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, p.c_str(), -1, w.data(), n);
+    return w;
+}
+
+int dio_win_open_handle(const char* path, DWORD access, DWORD disp, bool want_direct,
+                        bool nofollow, DWORD* err_out) {
+    const std::wstring wpath = dio_utf8_to_wide(path);
+    if (wpath.empty()) { if (err_out) *err_out = ERROR_INVALID_PARAMETER; return -1; }
+    DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED;
+    if (want_direct) flags |= FILE_FLAG_NO_BUFFERING;
+    if (nofollow)    flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+    HANDLE h = CreateFileW(wpath.c_str(), access,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, disp, flags, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (err_out) *err_out = GetLastError();
+        return -1;
+    }
+    if (nofollow) {
+        BY_HANDLE_FILE_INFORMATION bi{};
+        if (GetFileInformationByHandle(h, &bi) &&
+            (bi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            CloseHandle(h);
+            if (err_out) *err_out = ERROR_CANT_RESOLVE_FILENAME;
+            return -1;
+        }
+    }
+    const int crt_flags = _O_BINARY | ((access & GENERIC_WRITE) ? _O_RDWR : _O_RDONLY);
+    const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), crt_flags);
+    if (fd < 0) {
+        CloseHandle(h);
+        if (err_out) *err_out = ERROR_TOO_MANY_OPEN_FILES;
+        return -1;
+    }
+    return fd;
+}
+#endif
 
 }  /* namespace */
 
@@ -73,6 +212,32 @@ int DirectFile::open(const char* path, int flags) {
 
     const bool want_write = (flags & RAD_DIO_WRITE) != 0;
     const bool want_direct = (flags & RAD_DIO_BUFFERED) == 0;
+#ifdef _WIN32
+    const DWORD access = want_write ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ;
+    DWORD disp = OPEN_EXISTING;
+    if ((flags & RAD_DIO_CREATE) && (flags & RAD_DIO_TRUNC)) disp = CREATE_ALWAYS;
+    else if (flags & RAD_DIO_CREATE)                         disp = OPEN_ALWAYS;
+    else if (flags & RAD_DIO_TRUNC)                          disp = TRUNCATE_EXISTING;
+    const bool nofollow = (flags & RAD_DIO_NOFOLLOW) != 0;
+
+    DWORD err = 0;
+    fd_ = dio_win_open_handle(path, access, disp, want_direct, nofollow, &err);
+    direct_ = want_direct && fd_ >= 0;
+    if (want_direct && fd_ < 0 && (flags & RAD_DIO_ALLOW_BUFFERED) &&
+        err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND &&
+        err != ERROR_CANT_RESOLVE_FILENAME) {
+        fd_ = dio_win_open_handle(path, access, disp, false, nofollow, &err);
+        direct_ = false;
+        if (fd_ >= 0)
+            RAD_WARN("directio: %s could not open with FILE_FLAG_NO_BUFFERING; opened buffered.",
+                     path);
+    }
+    if (fd_ < 0) {
+        RAD_ERR("directio: cannot open %s (Win32 error %lu)", path, (unsigned long)err);
+        return RAD_E_IO;
+    }
+    return RAD_OK;
+#else
     /* O_RDWR whenever writing: a partial-block write reads the block first (see write_at). */
     int oflags = (want_write ? O_RDWR : O_RDONLY) | O_CLOEXEC;
     if (flags & RAD_DIO_CREATE)   oflags |= O_CREAT;
@@ -102,14 +267,35 @@ int DirectFile::open(const char* path, int flags) {
         return RAD_E_IO;
     }
     return RAD_OK;
+#endif
 }
 
 int DirectFile::open_named(const char* path, int flags) {
     if (!path || !*path) return RAD_E_INVAL;
     close();
 
-    const int base = O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC;
     const bool want_direct = (flags & RAD_DIO_BUFFERED) == 0;
+#ifdef _WIN32
+    DWORD err = 0;
+    fd_ = dio_win_open_handle(path, GENERIC_READ | GENERIC_WRITE, CREATE_NEW, want_direct, true, &err);
+    direct_ = want_direct && fd_ >= 0;
+    if (want_direct && fd_ < 0 && err != ERROR_FILE_EXISTS && err != ERROR_ALREADY_EXISTS &&
+        (flags & RAD_DIO_ALLOW_BUFFERED)) {
+        fd_ = dio_win_open_handle(path, GENERIC_READ | GENERIC_WRITE, CREATE_NEW, false, true, &err);
+        direct_ = false;
+    }
+    if (fd_ < 0) {
+        if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) {
+            errno = EEXIST;
+        } else {
+            RAD_ERR("directio: cannot create %s (Win32 error %lu)", path, (unsigned long)err);
+            errno = EIO;
+        }
+        return RAD_E_IO;
+    }
+    return RAD_OK;
+#else
+    const int base = O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC;
     fd_ = ::open(path, want_direct ? (base | O_DIRECT) : base, 0600);
     direct_ = want_direct && fd_ >= 0;
 
@@ -137,13 +323,18 @@ int DirectFile::open_named(const char* path, int flags) {
         return RAD_E_IO;
     }
     return RAD_OK;
+#endif
 }
 
 void DirectFile::close() {
     if (fd_ >= 0) ::close(fd_);
     fd_ = -1;
     direct_ = false;
+#ifdef _WIN32
+    _aligned_free(bounce_);
+#else
     std::free(bounce_);
+#endif
     bounce_ = nullptr;
     bounce_bytes_ = 0;
 }
@@ -170,8 +361,13 @@ bool DirectFile::is_owned_regular(uint64_t* dev, uint64_t* ino) const {
 int DirectFile::bounce_ready() {
     if (bounce_) return RAD_OK;
     void* p = nullptr;
+#ifdef _WIN32
+    p = _aligned_malloc((size_t)kBounceBytes, (size_t)alignment());
+    if (!p) return RAD_E_NOMEM;
+#else
     if (posix_memalign(&p, (size_t)alignment(), (size_t)kBounceBytes) != 0 || !p)
         return RAD_E_NOMEM;
+#endif
     bounce_ = (uint8_t*)p;
     bounce_bytes_ = kBounceBytes;
     return RAD_OK;

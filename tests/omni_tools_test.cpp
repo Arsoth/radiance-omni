@@ -630,6 +630,9 @@ TEST(omni_coproc_concurrent_kb_math_sym_and_ergonomics) {
 }
 
 TEST(omni_lua_pool_isolation_poisoning_hostile_fd_env_and_leak_checks) {
+#ifdef _WIN32
+    SKIP("Windows Job-Object omni_lua sandbox pool lands in PR 4");
+#else
     const std::string cli_path = test_cos_cli_path();
     REQUIRE(!cli_path.empty());
 
@@ -800,6 +803,7 @@ TEST(omni_lua_pool_isolation_poisoning_hostile_fd_env_and_leak_checks) {
         CHECK(::waitpid(-1, &wst, WNOHANG) <= 0); /* 0 zombies */
     }
 #endif
+#endif /* _WIN32 */
 }
 
 /* ================================================================== 4. Mock-Scheduler E2E */

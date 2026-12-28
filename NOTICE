@@ -558,3 +558,19 @@ LICENSES/NOTICE-radiance-ktq) and incorporate contributions from:
   `plugin/ktqi/`, `libref/ref_ktqi.cpp`, and `libbw/bw_ktqi*`)
 - Nunze: ktqi 4-class `_mod4` MoE ops, zero-spill `planes_of`, and RateFrac
   JOIN 3-load path
+
+------------------------------------------------------------------------
+Native Windows 11 Port Attributions (Apache-2.0)
+
+The Windows compatibility layer and build infrastructure under `win/`
+adapt architectural patterns from the following Apache-2.0 projects
+(strictly clean-room; no non-Apache third-party code or plugins included):
+
+- adamczhang/Brilliance (Apache-2.0): Clang GNU-driver Windows build
+  strategy, `.def` + `/DELAYLOAD` virtual host import library pattern for
+  zero-ABI-change plugins, `binmode.obj` / 8 MiB stack / UTF-8 manifest
+  configuration, and NTFS `FSCTL_SET_SPARSE` / `ReOpenFile(OVERLAPPED)`
+  portability patterns.
+- matthewhale/radiance-2.10.1-windows (Apache-2.0): compact Win32
+  portability insights and Windows host I/O findings.
+

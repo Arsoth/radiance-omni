@@ -44,6 +44,10 @@
 #ifdef __linux__
 #include <sys/statfs.h>
 #endif
+#ifdef _WIN32
+#include <windows.h>
+#include "sysinfo_win32.h"
+#endif
 #include <unistd.h>
 #ifdef __GLIBC__
 #include <malloc.h>
@@ -78,6 +82,18 @@ std::atomic<bool> g_stop{false};
 std::atomic<bool> g_hup{false};
 void on_stop(int) { g_stop.store(true, std::memory_order_relaxed); }
 void on_hup(int) { g_hup.store(true, std::memory_order_relaxed); }
+#ifdef _WIN32
+BOOL WINAPI win_console_ctrl_handler(DWORD ctrl_type) {
+    if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT ||
+        ctrl_type == CTRL_CLOSE_EVENT || ctrl_type == CTRL_SHUTDOWN_EVENT) {
+        if (g_stop.exchange(true, std::memory_order_relaxed)) {
+            return FALSE; /* second signal uses default disposition */
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+#endif
 
 /* The listener's settings. Every model carries the same server keys (the loader writes them into
  * each model's options), so the first model's are the process's. Worker threads cover every
@@ -411,6 +427,11 @@ namespace {
  * whatever the budget says: pinned pages cannot be reclaimed, and a host out of them stops
  * responding. */
 int64_t host_available() {
+#ifdef _WIN32
+    rad::win::WinMemInfo mi{};
+    if (rad::win::query_mem_info(&mi) && mi.avail_phys > 0) return mi.avail_phys;
+    return INT64_MAX;
+#else
     long long kb = -1;
     if (FILE* f = std::fopen("/proc/meminfo", "r")) {
         char line[256];
@@ -419,6 +440,7 @@ int64_t host_available() {
         std::fclose(f);
     }
     return std::min(kb < 0 ? INT64_MAX : (int64_t)kb * 1024, cgroup_least_room());
+#endif
 }
 constexpr int64_t kHostFloor = (int64_t)8 << 30;
 /* Host room a fill from the drive leaves for the next load's pools and staging. */
@@ -914,6 +936,10 @@ int64_t Fleet::pending_on(int card) {
 /* Read MemTotal from /proc/meminfo once (bytes), or -1 if unreadable. */
 static int64_t fleet_mem_total_bytes() {
     static const int64_t cached = []() -> int64_t {
+#ifdef _WIN32
+        rad::win::WinMemInfo mi{};
+        return rad::win::query_mem_info(&mi) ? mi.total_phys : -1;
+#else
         FILE* f = std::fopen("/proc/meminfo", "r");
         if (!f) return -1;
         char buf[256];
@@ -927,6 +953,7 @@ static int64_t fleet_mem_total_bytes() {
         }
         std::fclose(f);
         return bytes;
+#endif
     }();
     return cached;
 }
@@ -4514,6 +4541,9 @@ int Fleet::run() {
             }
         }
     }
+#ifdef _WIN32
+    SetConsoleCtrlHandler(win_console_ctrl_handler, TRUE);
+#else
     struct sigaction sa {};
     sa.sa_handler = on_stop;
     sigemptyset(&sa.sa_mask);
@@ -4524,6 +4554,7 @@ int Fleet::run() {
     sh.sa_handler = on_hup;
     sigemptyset(&sh.sa_mask);
     sigaction(SIGHUP, &sh, nullptr);
+#endif
 
     /* Several models share the log: each line carries the model it is about. */
     if (fc_.models.size() > 1) log_model_tags(true);

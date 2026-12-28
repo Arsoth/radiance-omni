@@ -25,13 +25,16 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace rad {
 namespace persist {
 
 /* Parent directory of `path`, or "." when `path` has no slash. */
 inline std::string parent_dir_of(const std::string& path) {
-    const size_t slash = path.find_last_of('/');
+    const size_t slash = path.find_last_of("/\\");
     if (slash == std::string::npos) return ".";
     if (slash == 0) return "/";
     return path.substr(0, slash);
@@ -249,9 +252,33 @@ inline std::string file_stat_fingerprint(const char* path) {
 /* Running binary identity via ::stat("/proc/self/exe") directly — succeeds even if the binary was
  * replaced/unlinked during a rolling upgrade (where realpath() returns "... (deleted)"). */
 inline std::string proc_self_exe_fingerprint() {
+#ifdef _WIN32
+    wchar_t wexe[4096];
+    const DWORD n = GetModuleFileNameW(nullptr, wexe,
+                                       static_cast<DWORD>(sizeof(wexe) / sizeof(wexe[0])));
+    if (n == 0 || n >= sizeof(wexe) / sizeof(wexe[0])) return std::string();
+    HANDLE h = CreateFileW(wexe, FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return std::string();
+    BY_HANDLE_FILE_INFORMATION bi{};
+    const BOOL ok = GetFileInformationByHandle(h, &bi);
+    CloseHandle(h);
+    if (!ok) return std::string();
+    const uint64_t ino = (static_cast<uint64_t>(bi.nFileIndexHigh) << 32) | bi.nFileIndexLow;
+    const int64_t  sz  = (static_cast<int64_t>(bi.nFileSizeHigh) << 32) | bi.nFileSizeLow;
+    const uint64_t mt  = (static_cast<uint64_t>(bi.ftLastWriteTime.dwHighDateTime) << 32) |
+                         bi.ftLastWriteTime.dwLowDateTime;
+    const uint64_t ct  = (static_cast<uint64_t>(bi.ftCreationTime.dwHighDateTime) << 32) |
+                         bi.ftCreationTime.dwLowDateTime;
+    return fmt("exe|dev=%llu|ino=%llu|sz=%lld|mt=%llu|ct=%llu",
+               (unsigned long long)bi.dwVolumeSerialNumber, (unsigned long long)ino,
+               (long long)sz, (unsigned long long)mt, (unsigned long long)ct);
+#else
     struct stat st{};
     if (::stat("/proc/self/exe", &st) != 0) return std::string();
     return format_stat_id("exe", st);
+#endif
 }
 
 /* Canonical path via realpath(), falling back to the raw string when unresolvable. */

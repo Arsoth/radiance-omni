@@ -14,6 +14,10 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <io.h>
+#endif
 
 namespace rad {
 namespace {
@@ -339,6 +343,36 @@ int OmniFile::open_fd(int fd, const std::string& path, bool verify_all_sections,
                         "Interrupted .omnipatch update detected (" + rollback_journal_path(path) +
                         "); run 'omni-cvec recover " + path + "'");
         }
+#ifdef _WIN32
+        const intptr_t osfh = _get_osfhandle(fd_);
+        if (osfh != -1) {
+            wchar_t wout[4096];
+            const DWORD wn = GetFinalPathNameByHandleW(
+                reinterpret_cast<HANDLE>(osfh), wout,
+                static_cast<DWORD>(sizeof(wout) / sizeof(wout[0])), FILE_NAME_NORMALIZED);
+            if (wn > 0 && wn < sizeof(wout) / sizeof(wout[0])) {
+                const wchar_t* wp = wout;
+                DWORD wlen = wn;
+                if (wlen > 4 && std::wcsncmp(wp, L"\\\\?\\", 4) == 0) {
+                    wp += 4;
+                    wlen -= 4;
+                }
+                const int u8n = WideCharToMultiByte(CP_UTF8, 0, wp, static_cast<int>(wlen),
+                                                    nullptr, 0, nullptr, nullptr);
+                if (u8n > 0) {
+                    std::string real_path(static_cast<size_t>(u8n), '\0');
+                    WideCharToMultiByte(CP_UTF8, 0, wp, static_cast<int>(wlen),
+                                        real_path.data(), u8n, nullptr, nullptr);
+                    if (real_path != path && check_rb(real_path)) {
+                        return fail(RAD_E_STATE,
+                                    "Interrupted .omnipatch update detected (" +
+                                    rollback_journal_path(real_path) +
+                                    "); run 'omni-cvec recover " + real_path + "'");
+                    }
+                }
+            }
+        }
+#else
         char fd_link[64];
         std::snprintf(fd_link, sizeof(fd_link), "/proc/self/fd/%d", fd_);
         char resolved_buf[4096];
@@ -352,6 +386,7 @@ int OmniFile::open_fd(int fd, const std::string& path, bool verify_all_sections,
                             "); run 'omni-cvec recover " + real_path + "'");
             }
         }
+#endif
     }
     file_size_ = (uint64_t)st.st_size;
     if (file_size_ < sizeof(OmniHeader) + sizeof(OmniFooter))

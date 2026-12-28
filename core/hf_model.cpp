@@ -50,8 +50,13 @@
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#ifdef _WIN32
+#include "sysinfo_win32.h"
+#endif
 
+#ifndef _WIN32
 extern char** environ;
+#endif
 
 #ifndef RAD_OMNI_ENGINE_SEMVER
 #define RAD_OMNI_ENGINE_SEMVER "3.3.0"
@@ -90,6 +95,31 @@ std::string hfget_path() {
  * default: the repo's moving default branch. */
 int run_hfget(const std::string& script, const std::string& repo, const std::string& dest,
               const std::string& rev) {
+#ifdef _WIN32
+    std::vector<std::string> args;
+    if (script.size() > 4 && _stricmp(script.c_str() + script.size() - 4, ".ps1") == 0) {
+        args = { "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                 script, repo, dest };
+        if (!rev.empty()) args.push_back(rev);
+    } else {
+        args = { "sh", script, repo, dest };
+        if (!rev.empty()) args.push_back(rev);
+    }
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (auto& a : args) argv.push_back(a.data());
+    argv.push_back(nullptr);
+    pid_t pid = -1;
+    const int sp = ::posix_spawnp(&pid, argv[0], nullptr, nullptr, argv.data(), _environ);
+    if (sp != 0) {
+        RAD_ERR("hfget: posix_spawnp(%s): %s", argv[0], std::strerror(sp));
+        return -1;
+    }
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0)
+        if (errno != EINTR) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#else
     const pid_t pid = fork();
     if (pid < 0) {
         RAD_ERR("hfget: fork: %s", std::strerror(errno));
@@ -106,6 +136,7 @@ int run_hfget(const std::string& script, const std::string& repo, const std::str
     while (waitpid(pid, &status, 0) < 0)
         if (errno != EINTR) return -1;
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#endif
 }
 
 #ifdef RAD_OMNI_ONLY
@@ -560,13 +591,21 @@ int run_curl_spawn(const std::vector<std::string>& extra_args,
     for (auto& a : args) argv.push_back(a.data());
     argv.push_back(nullptr);
 
-    /* Use AF_UNIX socketpair + MSG_NOSIGNAL so early curl exit can never raise SIGPIPE. */
+    /* Use AF_UNIX socketpair + MSG_NOSIGNAL on POSIX so early curl exit never raises SIGPIPE;
+     * on Windows use pipe2 (Windows has no SIGPIPE). */
     int in_sock[2]  = {-1, -1};
     int out_pipe[2] = {-1, -1};
+#ifdef _WIN32
+    if (!stdin_config.empty() && ::pipe2(in_sock, O_CLOEXEC) != 0) {
+        if (err) *err = "curl: pipe2(stdin) failed";
+        return RAD_E_IO;
+    }
+#else
     if (!stdin_config.empty() && ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, in_sock) != 0) {
         if (err) *err = "curl: socketpair(stdin) failed";
         return RAD_E_IO;
     }
+#endif
     if (capture_stdout && ::pipe2(out_pipe, O_CLOEXEC) != 0) {
         if (in_sock[0] >= 0) { ::close(in_sock[0]); ::close(in_sock[1]); }
         if (err) *err = "curl: pipe2(stdout) failed";
@@ -587,9 +626,14 @@ int run_curl_spawn(const std::vector<std::string>& extra_args,
     }
 
     pid_t pid = -1;
+#ifdef _WIN32
+    char* const* cur_env = _environ;
+#else
+    char* const* cur_env = environ;
+#endif
     const int sp_rc = curl_bin.empty()
-                          ? ::posix_spawnp(&pid, "curl", &fa, nullptr, argv.data(), environ)
-                          : ::posix_spawn(&pid, curl_bin.c_str(), &fa, nullptr, argv.data(), environ);
+                          ? ::posix_spawnp(&pid, "curl", &fa, nullptr, argv.data(), cur_env)
+                          : ::posix_spawn(&pid, curl_bin.c_str(), &fa, nullptr, argv.data(), cur_env);
     posix_spawn_file_actions_destroy(&fa);
 
     if (in_sock[0] >= 0) ::close(in_sock[0]);
@@ -605,15 +649,22 @@ int run_curl_spawn(const std::vector<std::string>& extra_args,
     if (in_sock[1] >= 0) {
         size_t off = 0;
         while (off < stdin_config.size()) {
+#ifdef _WIN32
+            const ssize_t w = ::write(in_sock[1], stdin_config.data() + off,
+                                      stdin_config.size() - off);
+#else
             const ssize_t w = ::send(in_sock[1], stdin_config.data() + off,
                                      stdin_config.size() - off, MSG_NOSIGNAL);
+#endif
             if (w < 0) {
                 if (errno == EINTR) continue;
                 break;
             }
             off += (size_t)w;
         }
+#ifndef _WIN32
         (void)::shutdown(in_sock[1], SHUT_WR);
+#endif
         ::close(in_sock[1]);
     }
 
@@ -758,7 +809,11 @@ int write_text_file_atomic(const std::string& path, const std::string& text, mod
         ::unlink(tmp.c_str());
         return rc;
     }
+#ifdef _WIN32
+    if (rad_win_rename(tmp.c_str(), path.c_str()) != 0) {
+#else
     if (::rename(tmp.c_str(), path.c_str()) != 0) {
+#endif
         ::unlink(tmp.c_str());
         if (err) *err = path + ": rename failed (" + std::strerror(errno) + ")";
         return RAD_E_IO;
@@ -989,7 +1044,14 @@ void probe_local_hardware(const Config& c, double* per_gpu_vram_gib, int* gpu_co
     *gpu_count = 0;
     *ram_gib = 0.0;
 
-    /* Read /proc/meminfo for system RAM. */
+    /* Read system RAM. */
+#ifdef _WIN32
+    {
+        rad::win::WinMemInfo mi{};
+        if (rad::win::query_mem_info(&mi) && mi.total_phys > 0)
+            *ram_gib = (double)mi.total_phys / (1024.0 * 1024.0 * 1024.0);
+    }
+#else
     if (std::ifstream mf("/proc/meminfo"); mf.is_open()) {
         std::string line;
         while (std::getline(mf, line)) {
@@ -1002,6 +1064,7 @@ void probe_local_hardware(const Config& c, double* per_gpu_vram_gib, int* gpu_co
             }
         }
     }
+#endif
 
     const int n = rad_dev_count();
     std::vector<double> discrete_vram;
@@ -1841,7 +1904,11 @@ int omni_hf_resolve_and_pull(const std::string& spec_str,
     }
 
     /* 2. Atomic rename(part, final_path) -> fsync(parent_dir). */
+#ifdef _WIN32
+    if (rad_win_rename(part_path.c_str(), final_path.c_str()) != 0)
+#else
     if (::rename(part_path.c_str(), final_path.c_str()) != 0)
+#endif
         return fail(RAD_E_IO, final_path + ": atomic rename failed (" + std::strerror(errno) + ")");
     RAD_TRY(omni_fsync_parent_dir(final_path, err));
 

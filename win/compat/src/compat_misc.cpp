@@ -1,0 +1,1537 @@
+/* compat_misc.cpp -- Win32 POSIX file I/O, stat, flock, dirent, temp files, time, and thread shims.
+ *
+ * Key design choices (fixing bugs audited in external Windows ports):
+ *   - 64-bit FILETIME -> timespec/int64_t (Y2038-safe).
+ *   - Concurrent pread via ReOpenFile(FILE_FLAG_OVERLAPPED); pwrite & ftruncate issue
+ *     FSCTL_SET_SPARSE before file growth to avoid NTFS synchronous multi-GB zero-fill stalls.
+ *   - Real LockFileEx/UnlockFileEx for flock() (LOCK_SH/LOCK_EX/LOCK_NB/LOCK_UN).
+ *   - Real CreateHardLinkW for link(); never destructive rename().
+ *   - Cryptographic random suffix + CREATE_NEW retry for mkdtemp/mkstemp/mkostemp, using %TEMP%
+ *     for "/tmp/..." fallback paths instead of hardcoding C:\tmp.
+ */
+#ifdef _WIN32
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <winioctl.h>
+#include <psapi.h>
+#include <io.h>
+#include <direct.h>
+#include <process.h>
+#include <share.h>
+
+#include <dirent.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <sys/file.h>
+#include <sys/random.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
+extern "C" BOOLEAN WINAPI SystemFunction036(PVOID RandomBuffer, ULONG RandomBufferLength);
+
+namespace {
+
+int win_err_to_errno(DWORD err) {
+    switch (err) {
+    case ERROR_SUCCESS:            return 0;
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND:
+    case ERROR_INVALID_DRIVE:      return ENOENT;
+    case ERROR_TOO_MANY_OPEN_FILES:return EMFILE;
+    case ERROR_ACCESS_DENIED:
+    case ERROR_WRITE_PROTECT:
+    case ERROR_SHARING_VIOLATION:  return EACCES;
+    case ERROR_LOCK_VIOLATION:     return EWOULDBLOCK;
+    case ERROR_INVALID_HANDLE:     return EBADF;
+    case ERROR_NOT_ENOUGH_MEMORY:
+    case ERROR_OUTOFMEMORY:        return ENOMEM;
+    case ERROR_FILE_EXISTS:
+    case ERROR_ALREADY_EXISTS:     return EEXIST;
+    case ERROR_DIR_NOT_EMPTY:      return ENOTEMPTY;
+    case ERROR_DIRECTORY:          return ENOTDIR;
+    case ERROR_INVALID_PARAMETER:
+    case ERROR_INVALID_NAME:       return EINVAL;
+    case ERROR_DISK_FULL:          return ENOSPC;
+    case ERROR_BROKEN_PIPE:
+    case ERROR_NO_DATA:            return EPIPE;
+    case ERROR_NOT_SAME_DEVICE:    return EXDEV;
+    case ERROR_CANT_RESOLVE_FILENAME:
+    case ERROR_REPARSE_TAG_INVALID:return ELOOP;
+    default:                       return EIO;
+    }
+}
+
+std::wstring utf8_to_wide(const char* s) {
+    if (!s || !*s) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring w(static_cast<size_t>(n - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, w.data(), n);
+    return w;
+}
+
+std::string wide_to_utf8(const wchar_t* w, int wlen = -1) {
+    if (!w) return {};
+    if (wlen == 0 || (wlen < 0 && !*w)) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w, wlen, nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    const size_t out_len = (wlen < 0) ? static_cast<size_t>(n - 1) : static_cast<size_t>(n);
+    std::string s(out_len, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w, wlen, s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+std::string get_temp_dir_utf8() {
+    wchar_t buf[MAX_PATH + 1];
+    const DWORD n = GetTempPathW(MAX_PATH, buf);
+    if (n == 0 || n > MAX_PATH) return ".";
+    std::string s = wide_to_utf8(buf, static_cast<int>(n));
+    while (s.size() > 1 && (s.back() == '\\' || s.back() == '/')) s.pop_back();
+    return s;
+}
+
+/* Translate POSIX "/dev/null" -> "NUL" and normalize slashes. */
+std::wstring path_to_wide(const char* path) {
+    if (!path || !*path) return {};
+    if (std::strcmp(path, "/dev/null") == 0) return L"NUL";
+    std::string p(path);
+    /* If caller passed a POSIX /tmp/... path and C:\tmp does not exist, redirect to %TEMP%. */
+    if ((p == "/tmp" || p.rfind("/tmp/", 0) == 0) &&
+        GetFileAttributesW(L"\\tmp") == INVALID_FILE_ATTRIBUTES) {
+        const std::string td = get_temp_dir_utf8();
+        p = td + p.substr(4);
+    }
+    for (char& c : p) if (c == '/') c = '\\';
+    return utf8_to_wide(p.c_str());
+}
+
+/* Convert Windows FILETIME (100ns intervals since 1601-01-01) to POSIX timespec (since 1970-01-01). */
+void filetime_to_timespec(const FILETIME& ft, struct timespec* ts, int64_t* sec_out) {
+    constexpr uint64_t kEpochDiff100ns = 116444736000000000ULL;
+    const uint64_t t = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    int64_t sec = 0;
+    long nsec = 0;
+    if (t >= kEpochDiff100ns) {
+        const uint64_t unix100 = t - kEpochDiff100ns;
+        sec  = static_cast<int64_t>(unix100 / 10000000ULL);
+        nsec = static_cast<long>((unix100 % 10000000ULL) * 100ULL);
+    }
+    if (ts) {
+        ts->tv_sec  = static_cast<time_t>(sec);
+        ts->tv_nsec = nsec;
+    }
+    if (sec_out) *sec_out = sec;
+}
+
+void fill_stat_from_bhfi(const BY_HANDLE_FILE_INFORMATION& bi, bool is_symlink, struct stat* st) {
+    std::memset(st, 0, sizeof(*st));
+    st->st_dev   = static_cast<uint64_t>(bi.dwVolumeSerialNumber);
+    st->st_ino   = (static_cast<uint64_t>(bi.nFileIndexHigh) << 32) | bi.nFileIndexLow;
+    st->st_nlink = bi.nNumberOfLinks ? bi.nNumberOfLinks : 1u;
+    st->st_uid   = 0;
+    st->st_gid   = 0;
+    st->st_size  = (static_cast<int64_t>(bi.nFileSizeHigh) << 32) | bi.nFileSizeLow;
+    st->st_blksize = 4096;
+    st->st_blocks  = (st->st_size + 511) / 512;
+
+    if (is_symlink) {
+        st->st_mode = S_IFLNK | 0700u;
+    } else if (bi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        st->st_mode = S_IFDIR | 0700u;
+    } else {
+        st->st_mode = S_IFREG | ((bi.dwFileAttributes & FILE_ATTRIBUTE_READONLY) ? 0400u : 0600u);
+    }
+    filetime_to_timespec(bi.ftLastAccessTime, &st->st_atim, &st->st_atime);
+    filetime_to_timespec(bi.ftLastWriteTime,  &st->st_mtim, &st->st_mtime);
+    filetime_to_timespec(bi.ftCreationTime,   &st->st_ctim, &st->st_ctime);
+}
+
+int stat_path_impl(const char* path, bool follow_links, struct stat* st) {
+    if (!path || !*path || !st) {
+        errno = EINVAL;
+        return -1;
+    }
+    const std::wstring wpath = path_to_wide(path);
+    if (wpath.empty()) {
+        errno = EINVAL;
+        return -1;
+    }
+    DWORD flags = FILE_FLAG_BACKUP_SEMANTICS;
+    if (!follow_links) flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+
+    HANDLE h = CreateFileW(wpath.c_str(),
+                           FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr,
+                           OPEN_EXISTING,
+                           flags,
+                           nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = win_err_to_errno(GetLastError());
+        return -1;
+    }
+    BY_HANDLE_FILE_INFORMATION bi{};
+    const BOOL ok = GetFileInformationByHandle(h, &bi);
+    const DWORD err = ok ? 0 : GetLastError();
+    CloseHandle(h);
+    if (!ok) {
+        errno = win_err_to_errno(err);
+        return -1;
+    }
+    const bool is_link = !follow_links && ((bi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0);
+    fill_stat_from_bhfi(bi, is_link, st);
+    return 0;
+}
+
+void try_set_sparse(HANDLE h) {
+    DWORD ret = 0;
+    (void)DeviceIoControl(h, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &ret, nullptr);
+}
+
+std::mutex& pread_fallback_mu() {
+    static auto* m = new std::mutex();
+    return *m;
+}
+
+}  /* namespace */
+
+struct rad_win_dir {
+    HANDLE          hfind = INVALID_HANDLE_VALUE;
+    WIN32_FIND_DATAW fdata{};
+    bool            first = true;
+    bool            eof   = false;
+    std::wstring    pattern;
+    struct dirent   ent{};
+};
+
+extern "C" {
+
+/* ------------------------------------------------------------------ env / time / string */
+
+int rad_win_setenv(const char* name, const char* value, int overwrite) {
+    if (!name || !*name || std::strchr(name, '=') != nullptr) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (!overwrite && std::getenv(name) != nullptr) return 0;
+    if (_putenv_s(name, value ? value : "") != 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    return 0;
+}
+
+int rad_win_unsetenv(const char* name) {
+    if (!name || !*name || std::strchr(name, '=') != nullptr) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (_putenv_s(name, "") != 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    return 0;
+}
+
+struct tm* rad_win_gmtime_r(const time_t* timer, struct tm* result) {
+    if (!timer || !result) return nullptr;
+    return gmtime_s(result, timer) == 0 ? result : nullptr;
+}
+
+struct tm* rad_win_localtime_r(const time_t* timer, struct tm* result) {
+    if (!timer || !result) return nullptr;
+    return localtime_s(result, timer) == 0 ? result : nullptr;
+}
+
+time_t rad_win_timegm(struct tm* tm) {
+    if (!tm) return static_cast<time_t>(-1);
+    return _mkgmtime64(tm);
+}
+
+char* rad_win_strndup(const char* s, size_t n) {
+    if (!s) return nullptr;
+    size_t len = 0;
+    while (len < n && s[len] != '\0') ++len;
+    char* p = static_cast<char*>(std::malloc(len + 1));
+    if (!p) return nullptr;
+    std::memcpy(p, s, len);
+    p[len] = '\0';
+    return p;
+}
+
+char* rad_win_strtok_r(char* str, const char* delim, char** saveptr) {
+    return strtok_s(str, delim, saveptr);
+}
+
+ssize_t rad_win_getline(char** lineptr, size_t* n, FILE* stream) {
+    if (!lineptr || !n || !stream) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (*lineptr == nullptr || *n == 0) {
+        *n = 128;
+        *lineptr = static_cast<char*>(std::malloc(*n));
+        if (!*lineptr) {
+            errno = ENOMEM;
+            return -1;
+        }
+    }
+    size_t pos = 0;
+    for (;;) {
+        const int c = std::fgetc(stream);
+        if (c == EOF) {
+            if (pos == 0) return -1;
+            break;
+        }
+        if (pos + 2 > *n) {
+            const size_t new_n = (*n) * 2;
+            char* np = static_cast<char*>(std::realloc(*lineptr, new_n));
+            if (!np) {
+                errno = ENOMEM;
+                return -1;
+            }
+            *lineptr = np;
+            *n = new_n;
+        }
+        (*lineptr)[pos++] = static_cast<char>(c);
+        if (c == '\n') break;
+    }
+    (*lineptr)[pos] = '\0';
+    return static_cast<ssize_t>(pos);
+}
+
+int rad_win_dprintf(int fd, const char* fmt, ...) {
+    if (fd < 0 || !fmt) {
+        errno = EINVAL;
+        return -1;
+    }
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    const int needed = std::vsnprintf(nullptr, 0, fmt, ap);
+    va_end(ap);
+    if (needed < 0) {
+        va_end(ap2);
+        return -1;
+    }
+    std::string buf(static_cast<size_t>(needed) + 1, '\0');
+    std::vsnprintf(buf.data(), buf.size(), fmt, ap2);
+    va_end(ap2);
+    size_t off = 0;
+    const size_t total = static_cast<size_t>(needed);
+    while (off < total) {
+        const ssize_t w = rad_win_write(fd, buf.data() + off, total - off);
+        if (w <= 0) return -1;
+        off += static_cast<size_t>(w);
+    }
+    return needed;
+}
+
+int rad_win_gettimeofday_i64(int64_t* sec, int64_t* usec) {
+    FILETIME ft{};
+    GetSystemTimePreciseAsFileTime(&ft);
+    struct timespec ts{};
+    int64_t s = 0;
+    filetime_to_timespec(ft, &ts, &s);
+    if (sec)  *sec  = s;
+    if (usec) *usec = static_cast<int64_t>(ts.tv_nsec / 1000);
+    return 0;
+}
+
+int rad_win_gettimeofday(struct timeval* tv, void* tz) {
+    (void)tz;
+    if (!tv) return 0;
+    int64_t s = 0, us = 0;
+    rad_win_gettimeofday_i64(&s, &us);
+    tv->tv_sec  = static_cast<long>(s);
+    tv->tv_usec = static_cast<long>(us);
+    return 0;
+}
+
+int rad_win_clock_gettime(int clk_id, struct timespec* tp) {
+    if (!tp) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (clk_id == CLOCK_MONOTONIC) {
+        static const LARGE_INTEGER freq = []() {
+            LARGE_INTEGER f{};
+            QueryPerformanceFrequency(&f);
+            return f;
+        }();
+        LARGE_INTEGER ctr{};
+        QueryPerformanceCounter(&ctr);
+        const int64_t sec = ctr.QuadPart / freq.QuadPart;
+        const int64_t rem = ctr.QuadPart % freq.QuadPart;
+        tp->tv_sec  = static_cast<time_t>(sec);
+        tp->tv_nsec = static_cast<long>((rem * 1000000000LL) / freq.QuadPart);
+        return 0;
+    }
+    FILETIME ft{};
+    GetSystemTimePreciseAsFileTime(&ft);
+    filetime_to_timespec(ft, tp, nullptr);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ open / fd / pread / pwrite */
+
+int rad_win_open(const char* path, int flags, ...) {
+    if (!path || !*path) {
+        errno = EINVAL;
+        return -1;
+    }
+    const std::wstring wpath = path_to_wide(path);
+    if (wpath.empty()) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    const int acc = flags & 3;
+    DWORD access = GENERIC_READ;
+    if (acc == O_WRONLY)      access = GENERIC_WRITE;
+    else if (acc == O_RDWR)   access = GENERIC_READ | GENERIC_WRITE;
+    if (flags & O_APPEND)     access = (acc == O_RDWR ? GENERIC_READ : 0u) | FILE_APPEND_DATA | SYNCHRONIZE;
+
+    DWORD disp = OPEN_EXISTING;
+    if ((flags & O_CREAT) && (flags & O_EXCL))       disp = CREATE_NEW;
+    else if ((flags & O_CREAT) && (flags & O_TRUNC)) disp = CREATE_ALWAYS;
+    else if (flags & O_CREAT)                        disp = OPEN_ALWAYS;
+    else if (flags & O_TRUNC)                        disp = TRUNCATE_EXISTING;
+
+    DWORD attr = FILE_ATTRIBUTE_NORMAL;
+    if (flags & O_DIRECTORY) {
+        attr |= FILE_FLAG_BACKUP_SEMANTICS;
+        access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    }
+    if (flags & O_NOFOLLOW) {
+        attr |= FILE_FLAG_OPEN_REPARSE_POINT;
+    }
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = (flags & O_CLOEXEC) ? FALSE : TRUE;
+
+    HANDLE h = CreateFileW(wpath.c_str(),
+                           access,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           &sa,
+                           disp,
+                           attr,
+                           nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = win_err_to_errno(GetLastError());
+        return -1;
+    }
+
+    if (flags & O_NOFOLLOW) {
+        BY_HANDLE_FILE_INFORMATION bi{};
+        if (GetFileInformationByHandle(h, &bi) &&
+            (bi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            CloseHandle(h);
+            errno = ELOOP;
+            return -1;
+        }
+    }
+
+    if (flags & O_DIRECTORY) {
+        BY_HANDLE_FILE_INFORMATION bi{};
+        if (!GetFileInformationByHandle(h, &bi) ||
+            !(bi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            CloseHandle(h);
+            errno = ENOTDIR;
+            return -1;
+        }
+    }
+
+    int crt_flags = _O_BINARY;
+    if (acc == O_RDONLY)    crt_flags |= _O_RDONLY;
+    else if (acc == O_WRONLY) crt_flags |= _O_WRONLY;
+    else                    crt_flags |= _O_RDWR;
+    if (flags & O_APPEND)   crt_flags |= _O_APPEND;
+
+    const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), crt_flags);
+    if (fd < 0) {
+        CloseHandle(h);
+        errno = EMFILE;
+        return -1;
+    }
+    return fd;
+}
+
+int rad_win_fcntl(int fd, int cmd, ...) {
+    const intptr_t osfh = _get_osfhandle(fd);
+    if (osfh == -1) {
+        errno = EBADF;
+        return -1;
+    }
+    HANDLE h = reinterpret_cast<HANDLE>(osfh);
+    int arg = 0;
+    if (cmd == F_SETFD || cmd == F_SETFL || cmd == F_DUPFD || cmd == F_DUPFD_CLOEXEC) {
+        va_list ap;
+        va_start(ap, cmd);
+        arg = va_arg(ap, int);
+        va_end(ap);
+    }
+    switch (cmd) {
+    case F_GETFD: {
+        DWORD fl = 0;
+        if (!GetHandleInformation(h, &fl)) return 0;
+        return (fl & HANDLE_FLAG_INHERIT) ? 0 : FD_CLOEXEC;
+    }
+    case F_SETFD: {
+        const DWORD val = (arg & FD_CLOEXEC) ? 0u : HANDLE_FLAG_INHERIT;
+        (void)SetHandleInformation(h, HANDLE_FLAG_INHERIT, val);
+        return 0;
+    }
+    case F_GETFL:
+        return 0;
+    case F_SETFL:
+        return 0;
+    case F_DUPFD:
+    case F_DUPFD_CLOEXEC: {
+        const int nfd = _dup(fd);
+        if (nfd < 0) return -1;
+        if (cmd == F_DUPFD_CLOEXEC) {
+            const intptr_t nh = _get_osfhandle(nfd);
+            if (nh != -1) SetHandleInformation(reinterpret_cast<HANDLE>(nh), HANDLE_FLAG_INHERIT, 0);
+        }
+        return nfd;
+    }
+    default:
+        errno = EINVAL;
+        return -1;
+    }
+}
+
+ssize_t rad_win_pread(int fd, void* buf, size_t count, off_t offset) {
+    if (!buf && count > 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (offset < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (count == 0) return 0;
+    const intptr_t osfh = _get_osfhandle(fd);
+    if (osfh == -1) {
+        errno = EBADF;
+        return -1;
+    }
+    HANDLE horig = reinterpret_cast<HANDLE>(osfh);
+
+    /* Concurrent stateless read via ReOpenFile(FILE_FLAG_OVERLAPPED) so multi-threaded pread
+     * calls never contend on or mutate the CRT file pointer. */
+    HANDLE hov = ReOpenFile(horig, GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            FILE_FLAG_OVERLAPPED);
+    if (hov != INVALID_HANDLE_VALUE) {
+        HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ev) {
+            CloseHandle(hov);
+            errno = ENOMEM;
+            return -1;
+        }
+        size_t done = 0;
+        constexpr size_t kChunk = 1u << 30; /* 1 GiB max ReadFile chunk */
+        while (done < count) {
+            const DWORD want = static_cast<DWORD>(std::min(count - done, kChunk));
+            const uint64_t pos = static_cast<uint64_t>(offset) + done;
+            OVERLAPPED ov{};
+            ov.Offset     = static_cast<DWORD>(pos & 0xffffffffu);
+            ov.OffsetHigh = static_cast<DWORD>(pos >> 32);
+            ov.hEvent     = ev;
+            ResetEvent(ev);
+            DWORD got = 0;
+            BOOL ok = ReadFile(hov, static_cast<uint8_t*>(buf) + done, want, &got, &ov);
+            if (!ok) {
+                const DWORD err = GetLastError();
+                if (err == ERROR_IO_PENDING) {
+                    ok = GetOverlappedResult(hov, &ov, &got, TRUE);
+                    if (!ok) {
+                        const DWORD err2 = GetLastError();
+                        if (err2 == ERROR_HANDLE_EOF) break;
+                        CloseHandle(ev);
+                        CloseHandle(hov);
+                        errno = win_err_to_errno(err2);
+                        return -1;
+                    }
+                } else if (err == ERROR_HANDLE_EOF) {
+                    break;
+                } else {
+                    CloseHandle(ev);
+                    CloseHandle(hov);
+                    errno = win_err_to_errno(err);
+                    return -1;
+                }
+            }
+            if (got == 0) break;
+            done += got;
+            if (got < want) break;
+        }
+        CloseHandle(ev);
+        CloseHandle(hov);
+        return static_cast<ssize_t>(done);
+    }
+
+    /* Fallback for handles that cannot be reopened (e.g. non-overlapped devices): mutex + save/restore. */
+    std::lock_guard<std::mutex> lk(pread_fallback_mu());
+    LARGE_INTEGER zero{}, saved{}, target{};
+    if (!SetFilePointerEx(horig, zero, &saved, FILE_CURRENT)) {
+        errno = win_err_to_errno(GetLastError());
+        return -1;
+    }
+    target.QuadPart = offset;
+    if (!SetFilePointerEx(horig, target, nullptr, FILE_BEGIN)) {
+        errno = win_err_to_errno(GetLastError());
+        return -1;
+    }
+    size_t done = 0;
+    constexpr size_t kChunk = 1u << 30;
+    while (done < count) {
+        const DWORD want = static_cast<DWORD>(std::min(count - done, kChunk));
+        DWORD got = 0;
+        if (!ReadFile(horig, static_cast<uint8_t*>(buf) + done, want, &got, nullptr)) {
+            const DWORD err = GetLastError();
+            (void)SetFilePointerEx(horig, saved, nullptr, FILE_BEGIN);
+            if (err == ERROR_HANDLE_EOF) break;
+            errno = win_err_to_errno(err);
+            return -1;
+        }
+        if (got == 0) break;
+        done += got;
+        if (got < want) break;
+    }
+    (void)SetFilePointerEx(horig, saved, nullptr, FILE_BEGIN);
+    return static_cast<ssize_t>(done);
+}
+
+ssize_t rad_win_pwrite(int fd, const void* buf, size_t count, off_t offset) {
+    if (!buf && count > 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (offset < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (count == 0) return 0;
+    const intptr_t osfh = _get_osfhandle(fd);
+    if (osfh == -1) {
+        errno = EBADF;
+        return -1;
+    }
+    HANDLE horig = reinterpret_cast<HANDLE>(osfh);
+
+    /* Mark sparse before extending past EOF to avoid multi-GB synchronous NTFS zero-fill stalls. */
+    LARGE_INTEGER cur_sz{};
+    if (GetFileSizeEx(horig, &cur_sz) && offset > cur_sz.QuadPart + (1LL << 20)) {
+        try_set_sparse(horig);
+    }
+
+    HANDLE hov = ReOpenFile(horig, GENERIC_WRITE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            FILE_FLAG_OVERLAPPED);
+    if (hov != INVALID_HANDLE_VALUE) {
+        HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ev) {
+            CloseHandle(hov);
+            errno = ENOMEM;
+            return -1;
+        }
+        size_t done = 0;
+        constexpr size_t kChunk = 1u << 30;
+        while (done < count) {
+            const DWORD want = static_cast<DWORD>(std::min(count - done, kChunk));
+            const uint64_t pos = static_cast<uint64_t>(offset) + done;
+            OVERLAPPED ov{};
+            ov.Offset     = static_cast<DWORD>(pos & 0xffffffffu);
+            ov.OffsetHigh = static_cast<DWORD>(pos >> 32);
+            ov.hEvent     = ev;
+            ResetEvent(ev);
+            DWORD wrote = 0;
+            BOOL ok = WriteFile(hov, static_cast<const uint8_t*>(buf) + done, want, &wrote, &ov);
+            if (!ok) {
+                const DWORD err = GetLastError();
+                if (err == ERROR_IO_PENDING) {
+                    ok = GetOverlappedResult(hov, &ov, &wrote, TRUE);
+                }
+                if (!ok) {
+                    const DWORD err2 = GetLastError();
+                    CloseHandle(ev);
+                    CloseHandle(hov);
+                    errno = win_err_to_errno(err2);
+                    return -1;
+                }
+            }
+            done += wrote;
+            if (wrote < want) break;
+        }
+        CloseHandle(ev);
+        CloseHandle(hov);
+        return static_cast<ssize_t>(done);
+    }
+
+    std::lock_guard<std::mutex> lk(pread_fallback_mu());
+    LARGE_INTEGER zero{}, saved{}, target{};
+    if (!SetFilePointerEx(horig, zero, &saved, FILE_CURRENT)) {
+        errno = win_err_to_errno(GetLastError());
+        return -1;
+    }
+    target.QuadPart = offset;
+    if (!SetFilePointerEx(horig, target, nullptr, FILE_BEGIN)) {
+        errno = win_err_to_errno(GetLastError());
+        return -1;
+    }
+    size_t done = 0;
+    constexpr size_t kChunk = 1u << 30;
+    while (done < count) {
+        const DWORD want = static_cast<DWORD>(std::min(count - done, kChunk));
+        DWORD wrote = 0;
+        if (!WriteFile(horig, static_cast<const uint8_t*>(buf) + done, want, &wrote, nullptr)) {
+            const DWORD err = GetLastError();
+            (void)SetFilePointerEx(horig, saved, nullptr, FILE_BEGIN);
+            errno = win_err_to_errno(err);
+            return -1;
+        }
+        done += wrote;
+        if (wrote < want) break;
+    }
+    (void)SetFilePointerEx(horig, saved, nullptr, FILE_BEGIN);
+    return static_cast<ssize_t>(done);
+}
+
+int rad_win_ftruncate(int fd, off_t length) {
+    if (length < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    const intptr_t osfh = _get_osfhandle(fd);
+    if (osfh == -1) {
+        errno = EBADF;
+        return -1;
+    }
+    HANDLE h = reinterpret_cast<HANDLE>(osfh);
+    LARGE_INTEGER cur_sz{};
+    if (GetFileSizeEx(h, &cur_sz) && length > cur_sz.QuadPart + (1LL << 20)) {
+        try_set_sparse(h);
+    }
+    FILE_END_OF_FILE_INFO eof{};
+    eof.EndOfFile.QuadPart = length;
+    if (!SetFileInformationByHandle(h, FileEndOfFileInfo, &eof, sizeof(eof))) {
+        errno = win_err_to_errno(GetLastError());
+        return -1;
+    }
+    return 0;
+}
+
+int rad_win_truncate(const char* path, off_t length) {
+    if (!path || length < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    const int fd = rad_win_open(path, O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    const int rc = rad_win_ftruncate(fd, length);
+    const int saved = errno;
+    _close(fd);
+    errno = saved;
+    return rc;
+}
+
+int rad_win_fsync(int fd) {
+    const intptr_t osfh = _get_osfhandle(fd);
+    if (osfh == -1) {
+        errno = EBADF;
+        return -1;
+    }
+    HANDLE h = reinterpret_cast<HANDLE>(osfh);
+    /* Directories on Windows cannot be FlushFileBuffers'd without admin privileges; treat
+     * directory handles as a clean no-op (NTFS metadata journal is already durable). */
+    BY_HANDLE_FILE_INFORMATION bi{};
+    if (GetFileInformationByHandle(h, &bi) && (bi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        return 0;
+    }
+    if (!FlushFileBuffers(h)) {
+        const DWORD err = GetLastError();
+        if (err == ERROR_ACCESS_DENIED || err == ERROR_INVALID_HANDLE) return 0;
+        errno = win_err_to_errno(err);
+        return -1;
+    }
+    return 0;
+}
+
+off_t rad_win_lseek(int fd, off_t offset, int whence) {
+    return _lseeki64(fd, offset, whence);
+}
+
+ssize_t rad_win_read(int fd, void* buf, size_t count) {
+    if (count == 0) return 0;
+    const unsigned int want = count > 0x7fffffffu ? 0x7fffffffu : static_cast<unsigned int>(count);
+    return static_cast<ssize_t>(_read(fd, buf, want));
+}
+
+ssize_t rad_win_write(int fd, const void* buf, size_t count) {
+    if (count == 0) return 0;
+    const unsigned int want = count > 0x7fffffffu ? 0x7fffffffu : static_cast<unsigned int>(count);
+    return static_cast<ssize_t>(_write(fd, buf, want));
+}
+
+int rad_win_close(int fd) { return _close(fd); }
+int rad_win_dup(int fd) { return _dup(fd); }
+int rad_win_dup2(int oldfd, int newfd) { return _dup2(oldfd, newfd) == 0 ? newfd : -1; }
+int rad_win_isatty(int fd) { return _isatty(fd); }
+
+int rad_win_access(const char* path, int mode) {
+    if (!path || !*path) {
+        errno = EINVAL;
+        return -1;
+    }
+    const std::wstring wpath = path_to_wide(path);
+    const DWORD attr = GetFileAttributesW(wpath.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        errno = win_err_to_errno(GetLastError());
+        return -1;
+    }
+    if ((mode & W_OK) && (attr & FILE_ATTRIBUTE_READONLY) && !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        errno = EACCES;
+        return -1;
+    }
+    return 0;
+}
+
+int rad_win_unlink(const char* path) {
+    if (!path || !*path) {
+        errno = EINVAL;
+        return -1;
+    }
+    const std::wstring wpath = path_to_wide(path);
+    if (DeleteFileW(wpath.c_str())) return 0;
+    const DWORD err = GetLastError();
+    if (err == ERROR_ACCESS_DENIED) {
+        /* Read-only files on Windows fail DeleteFileW unless READONLY attribute is cleared. */
+        const DWORD attr = GetFileAttributesW(wpath.c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_READONLY)) {
+            SetFileAttributesW(wpath.c_str(), attr & ~FILE_ATTRIBUTE_READONLY);
+            if (DeleteFileW(wpath.c_str())) return 0;
+        }
+    }
+    errno = win_err_to_errno(GetLastError());
+    return -1;
+}
+
+int rad_win_rename(const char* oldpath, const char* newpath) {
+    if (!oldpath || !newpath) {
+        errno = EINVAL;
+        return -1;
+    }
+    const std::wstring wo = path_to_wide(oldpath);
+    const std::wstring wn = path_to_wide(newpath);
+    if (!MoveFileExW(wo.c_str(), wn.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        errno = win_err_to_errno(GetLastError());
+        return -1;
+    }
+    return 0;
+}
+
+int rad_win_rmdir(const char* path) {
+    if (!path || !*path) {
+        errno = EINVAL;
+        return -1;
+    }
+    const std::wstring wpath = path_to_wide(path);
+    if (!RemoveDirectoryW(wpath.c_str())) {
+        errno = win_err_to_errno(GetLastError());
+        return -1;
+    }
+    return 0;
+}
+
+int rad_win_chdir(const char* path) {
+    if (!path || !*path) {
+        errno = EINVAL;
+        return -1;
+    }
+    const std::wstring wpath = path_to_wide(path);
+    if (!SetCurrentDirectoryW(wpath.c_str())) {
+        errno = win_err_to_errno(GetLastError());
+        return -1;
+    }
+    return 0;
+}
+
+char* rad_win_getcwd(char* buf, size_t size) {
+    wchar_t wbuf[4096];
+    const DWORD n = GetCurrentDirectoryW(static_cast<DWORD>(sizeof(wbuf) / sizeof(wbuf[0])), wbuf);
+    if (n == 0 || n >= sizeof(wbuf) / sizeof(wbuf[0])) {
+        errno = ERANGE;
+        return nullptr;
+    }
+    const std::string u8 = wide_to_utf8(wbuf, static_cast<int>(n));
+    if (!buf) {
+        char* p = static_cast<char*>(std::malloc(u8.size() + 1));
+        if (!p) { errno = ENOMEM; return nullptr; }
+        std::memcpy(p, u8.c_str(), u8.size() + 1);
+        return p;
+    }
+    if (u8.size() + 1 > size) {
+        errno = ERANGE;
+        return nullptr;
+    }
+    std::memcpy(buf, u8.c_str(), u8.size() + 1);
+    return buf;
+}
+
+int rad_win_gethostname(char* name, size_t len) {
+    if (!name || len == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    wchar_t wbuf[256];
+    DWORD sz = 256;
+    if (!GetComputerNameExW(ComputerNameDnsHostname, wbuf, &sz)) {
+        errno = EIO;
+        return -1;
+    }
+    const std::string u8 = wide_to_utf8(wbuf, static_cast<int>(sz));
+    if (u8.size() + 1 > len) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    std::memcpy(name, u8.c_str(), u8.size() + 1);
+    return 0;
+}
+
+pid_t rad_win_getpid(void) { return static_cast<pid_t>(GetCurrentProcessId()); }
+pid_t rad_win_getppid(void) { return 0; }
+uid_t rad_win_getuid(void) { return 0; }
+uid_t rad_win_geteuid(void) { return 0; }
+gid_t rad_win_getgid(void) { return 0; }
+
+/* ------------------------------------------------------------------ stat / link / readlink / realpath */
+
+int rad_win_stat(const char* path, struct stat* st)  { return stat_path_impl(path, true, st); }
+int rad_win_lstat(const char* path, struct stat* st) { return stat_path_impl(path, false, st); }
+
+int rad_win_fstat(int fd, struct stat* st) {
+    if (!st) {
+        errno = EINVAL;
+        return -1;
+    }
+    const intptr_t osfh = _get_osfhandle(fd);
+    if (osfh == -1) {
+        errno = EBADF;
+        return -1;
+    }
+    HANDLE h = reinterpret_cast<HANDLE>(osfh);
+    BY_HANDLE_FILE_INFORMATION bi{};
+    if (!GetFileInformationByHandle(h, &bi)) {
+        const DWORD ftype = GetFileType(h);
+        std::memset(st, 0, sizeof(*st));
+        if (ftype == FILE_TYPE_PIPE)      st->st_mode = S_IFIFO | 0600u;
+        else if (ftype == FILE_TYPE_CHAR) st->st_mode = S_IFCHR | 0600u;
+        else {
+            errno = win_err_to_errno(GetLastError());
+            return -1;
+        }
+        return 0;
+    }
+    fill_stat_from_bhfi(bi, false, st);
+    return 0;
+}
+
+int rad_win_mkdir(const char* path, mode_t mode) {
+    (void)mode;
+    if (!path || !*path) {
+        errno = EINVAL;
+        return -1;
+    }
+    const std::wstring wpath = path_to_wide(path);
+    if (!CreateDirectoryW(wpath.c_str(), nullptr)) {
+        errno = win_err_to_errno(GetLastError());
+        return -1;
+    }
+    return 0;
+}
+
+int rad_win_chmod(const char* path, mode_t mode) {
+    if (!path || !*path) {
+        errno = EINVAL;
+        return -1;
+    }
+    const std::wstring wpath = path_to_wide(path);
+    const DWORD attr = GetFileAttributesW(wpath.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        errno = win_err_to_errno(GetLastError());
+        return -1;
+    }
+    DWORD next = attr;
+    if (mode & S_IWUSR) next &= ~FILE_ATTRIBUTE_READONLY;
+    else                next |= FILE_ATTRIBUTE_READONLY;
+    if (next != attr && !SetFileAttributesW(wpath.c_str(), next)) {
+        errno = win_err_to_errno(GetLastError());
+        return -1;
+    }
+    return 0;
+}
+
+int rad_win_fchmod(int fd, mode_t mode) {
+    (void)mode;
+    if (_get_osfhandle(fd) == -1) {
+        errno = EBADF;
+        return -1;
+    }
+    return 0;
+}
+
+mode_t rad_win_umask(mode_t mask) {
+    (void)mask;
+    return 0022u;
+}
+
+int rad_win_link(const char* oldpath, const char* newpath) {
+    if (!oldpath || !newpath) {
+        errno = EINVAL;
+        return -1;
+    }
+    const std::wstring wo = path_to_wide(oldpath);
+    const std::wstring wn = path_to_wide(newpath);
+    if (!CreateHardLinkW(wn.c_str(), wo.c_str(), nullptr)) {
+        errno = win_err_to_errno(GetLastError());
+        return -1;
+    }
+    return 0;
+}
+
+int rad_win_symlink(const char* target, const char* linkpath) {
+    if (!target || !linkpath) {
+        errno = EINVAL;
+        return -1;
+    }
+    const std::wstring wt = path_to_wide(target);
+    const std::wstring wl = path_to_wide(linkpath);
+    DWORD flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
+    const DWORD attr = GetFileAttributesW(wt.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        flags |= SYMBOLIC_LINK_FLAG_DIRECTORY;
+    }
+    if (!CreateSymbolicLinkW(wl.c_str(), wt.c_str(), flags)) {
+        errno = win_err_to_errno(GetLastError());
+        return -1;
+    }
+    return 0;
+}
+
+ssize_t rad_win_readlink(const char* path, char* buf, size_t bufsiz) {
+    if (!path || !buf || bufsiz == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (std::strcmp(path, "/proc/self/exe") == 0) {
+        wchar_t wexe[4096];
+        const DWORD n = GetModuleFileNameW(nullptr, wexe,
+                                           static_cast<DWORD>(sizeof(wexe) / sizeof(wexe[0])));
+        if (n == 0 || n >= sizeof(wexe) / sizeof(wexe[0])) {
+            errno = EIO;
+            return -1;
+        }
+        const std::string u8 = wide_to_utf8(wexe, static_cast<int>(n));
+        const size_t copy = std::min(u8.size(), bufsiz);
+        std::memcpy(buf, u8.data(), copy);
+        return static_cast<ssize_t>(copy);
+    }
+    const std::wstring wpath = path_to_wide(path);
+    HANDLE h = CreateFileW(wpath.c_str(),
+                           FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr,
+                           OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS,
+                           nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = win_err_to_errno(GetLastError());
+        return -1;
+    }
+    wchar_t wout[4096];
+    const DWORD n = GetFinalPathNameByHandleW(h, wout,
+                                              static_cast<DWORD>(sizeof(wout) / sizeof(wout[0])),
+                                              FILE_NAME_NORMALIZED);
+    CloseHandle(h);
+    if (n == 0 || n >= sizeof(wout) / sizeof(wout[0])) {
+        errno = EINVAL;
+        return -1;
+    }
+    const wchar_t* p = wout;
+    DWORD len = n;
+    if (len > 4 && std::wcsncmp(p, L"\\\\?\\", 4) == 0) {
+        p += 4;
+        len -= 4;
+    }
+    const std::string u8 = wide_to_utf8(p, static_cast<int>(len));
+    const size_t copy = std::min(u8.size(), bufsiz);
+    std::memcpy(buf, u8.data(), copy);
+    return static_cast<ssize_t>(copy);
+}
+
+char* rad_win_realpath(const char* path, char* resolved_path) {
+    if (!path || !*path) {
+        errno = EINVAL;
+        return nullptr;
+    }
+    const std::wstring wpath = path_to_wide(path);
+    HANDLE h = CreateFileW(wpath.c_str(),
+                           FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr,
+                           OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS,
+                           nullptr);
+    std::string u8;
+    if (h != INVALID_HANDLE_VALUE) {
+        wchar_t wout[4096];
+        const DWORD n = GetFinalPathNameByHandleW(h, wout,
+                                                  static_cast<DWORD>(sizeof(wout) / sizeof(wout[0])),
+                                                  FILE_NAME_NORMALIZED);
+        CloseHandle(h);
+        if (n == 0 || n >= sizeof(wout) / sizeof(wout[0])) {
+            errno = ENOENT;
+            return nullptr;
+        }
+        const wchar_t* p = wout;
+        DWORD len = n;
+        if (len > 4 && std::wcsncmp(p, L"\\\\?\\", 4) == 0) {
+            p += 4;
+            len -= 4;
+        }
+        u8 = wide_to_utf8(p, static_cast<int>(len));
+    } else {
+        errno = win_err_to_errno(GetLastError());
+        return nullptr;
+    }
+    if (!resolved_path) {
+        char* out = static_cast<char*>(std::malloc(u8.size() + 1));
+        if (!out) { errno = ENOMEM; return nullptr; }
+        std::memcpy(out, u8.c_str(), u8.size() + 1);
+        return out;
+    }
+    if (u8.size() + 1 > PATH_MAX) {
+        errno = ENAMETOOLONG;
+        return nullptr;
+    }
+    std::memcpy(resolved_path, u8.c_str(), u8.size() + 1);
+    return resolved_path;
+}
+
+/* ------------------------------------------------------------------ flock */
+
+int flock(int fd, int operation) {
+    const intptr_t osfh = _get_osfhandle(fd);
+    if (osfh == -1) {
+        errno = EBADF;
+        return -1;
+    }
+    HANDLE h = reinterpret_cast<HANDLE>(osfh);
+    OVERLAPPED ov{};
+    if (operation & LOCK_UN) {
+        if (!UnlockFileEx(h, 0, 0xFFFFFFFFu, 0xFFFFFFFFu, &ov)) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_NOT_LOCKED) return 0;
+            errno = win_err_to_errno(err);
+            return -1;
+        }
+        return 0;
+    }
+    DWORD flags = 0;
+    if (operation & LOCK_EX) flags |= LOCKFILE_EXCLUSIVE_LOCK;
+    if (operation & LOCK_NB) flags |= LOCKFILE_FAIL_IMMEDIATELY;
+    if (!LockFileEx(h, flags, 0, 0xFFFFFFFFu, 0xFFFFFFFFu, &ov)) {
+        const DWORD err = GetLastError();
+        errno = (err == ERROR_LOCK_VIOLATION) ? EWOULDBLOCK : win_err_to_errno(err);
+        return -1;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ mkdtemp / mkstemp / mkostemp */
+
+namespace {
+void fill_random_6(char out[6]) {
+    static constexpr char kAlpha[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+    unsigned char rnd[6];
+    if (!SystemFunction036(rnd, sizeof(rnd))) {
+        LARGE_INTEGER ctr{};
+        QueryPerformanceCounter(&ctr);
+        uint64_t x = static_cast<uint64_t>(ctr.QuadPart) ^
+                     (static_cast<uint64_t>(GetCurrentProcessId()) << 32) ^
+                     static_cast<uint64_t>(GetCurrentThreadId());
+        for (int i = 0; i < 6; ++i) {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            rnd[i] = static_cast<unsigned char>(x & 0xffu);
+        }
+    }
+    for (int i = 0; i < 6; ++i) out[i] = kAlpha[rnd[i] % (sizeof(kAlpha) - 1)];
+}
+}  /* namespace */
+
+char* rad_win_mkdtemp(char* tmpl) {
+    if (!tmpl) { errno = EINVAL; return nullptr; }
+    const size_t len = std::strlen(tmpl);
+    if (len < 6 || std::strcmp(tmpl + len - 6, "XXXXXX") != 0) {
+        errno = EINVAL;
+        return nullptr;
+    }
+    for (int attempt = 0; attempt < 256; ++attempt) {
+        fill_random_6(tmpl + len - 6);
+        const std::wstring wpath = path_to_wide(tmpl);
+        if (CreateDirectoryW(wpath.c_str(), nullptr)) return tmpl;
+        const DWORD err = GetLastError();
+        if (err != ERROR_ALREADY_EXISTS) {
+            errno = win_err_to_errno(err);
+            return nullptr;
+        }
+    }
+    errno = EEXIST;
+    return nullptr;
+}
+
+int rad_win_mkostemp(char* tmpl, int flags) {
+    if (!tmpl) { errno = EINVAL; return -1; }
+    const size_t len = std::strlen(tmpl);
+    if (len < 6 || std::strcmp(tmpl + len - 6, "XXXXXX") != 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    for (int attempt = 0; attempt < 256; ++attempt) {
+        fill_random_6(tmpl + len - 6);
+        const int fd = rad_win_open(tmpl, O_RDWR | O_CREAT | O_EXCL | (flags & O_CLOEXEC), 0600);
+        if (fd >= 0) return fd;
+        if (errno != EEXIST) return -1;
+    }
+    errno = EEXIST;
+    return -1;
+}
+
+int rad_win_mkstemp(char* tmpl) {
+    return rad_win_mkostemp(tmpl, O_CLOEXEC);
+}
+
+/* ------------------------------------------------------------------ pipe / sleep / sysconf / statvfs */
+
+int rad_win_pipe2(int fds[2], int flags) {
+    if (!fds) { errno = EINVAL; return -1; }
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = (flags & O_CLOEXEC) ? FALSE : TRUE;
+    HANDLE hr = nullptr, hw = nullptr;
+    if (!CreatePipe(&hr, &hw, &sa, 0)) {
+        errno = win_err_to_errno(GetLastError());
+        return -1;
+    }
+    const int rfd = _open_osfhandle(reinterpret_cast<intptr_t>(hr), _O_RDONLY | _O_BINARY);
+    if (rfd < 0) { CloseHandle(hr); CloseHandle(hw); errno = EMFILE; return -1; }
+    const int wfd = _open_osfhandle(reinterpret_cast<intptr_t>(hw), _O_WRONLY | _O_BINARY);
+    if (wfd < 0) { _close(rfd); CloseHandle(hw); errno = EMFILE; return -1; }
+    fds[0] = rfd;
+    fds[1] = wfd;
+    return 0;
+}
+
+int rad_win_pipe(int fds[2]) { return rad_win_pipe2(fds, 0); }
+
+int rad_win_usleep(unsigned int usec) {
+    if (usec == 0) {
+        SwitchToThread();
+        return 0;
+    }
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr,
+                                          CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                          TIMER_ALL_ACCESS);
+    if (timer) {
+        LARGE_INTEGER due{};
+        due.QuadPart = -static_cast<LONGLONG>(usec) * 10LL;
+        if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+            WaitForSingleObject(timer, INFINITE);
+        }
+        CloseHandle(timer);
+        return 0;
+    }
+    Sleep((usec + 999u) / 1000u);
+    return 0;
+}
+
+unsigned int rad_win_sleep(unsigned int seconds) {
+    Sleep(seconds * 1000u);
+    return 0;
+}
+
+long rad_win_sysconf(int name) {
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    switch (name) {
+    case _SC_PAGESIZE:
+        return static_cast<long>(si.dwPageSize ? si.dwPageSize : 4096u);
+    case _SC_NPROCESSORS_ONLN: {
+        DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+        return static_cast<long>(n ? n : (si.dwNumberOfProcessors ? si.dwNumberOfProcessors : 1u));
+    }
+    case _SC_PHYS_PAGES: {
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (!GlobalMemoryStatusEx(&ms)) return -1;
+        const uint64_t pg = si.dwPageSize ? si.dwPageSize : 4096u;
+        return static_cast<long>(ms.ullTotalPhys / pg);
+    }
+    case _SC_OPEN_MAX:
+        return 2048;
+    default:
+        errno = EINVAL;
+        return -1;
+    }
+}
+
+int statvfs(const char* path, struct statvfs* buf) {
+    if (!path || !buf) { errno = EINVAL; return -1; }
+    std::memset(buf, 0, sizeof(*buf));
+    const std::wstring wpath = path_to_wide(path);
+    ULARGE_INTEGER avail{}, total{}, free_b{};
+    if (!GetDiskFreeSpaceExW(wpath.c_str(), &avail, &total, &free_b)) {
+        errno = win_err_to_errno(GetLastError());
+        return -1;
+    }
+    constexpr uint64_t kBlk = 4096u;
+    buf->f_bsize   = kBlk;
+    buf->f_frsize  = kBlk;
+    buf->f_blocks  = total.QuadPart / kBlk;
+    buf->f_bfree   = free_b.QuadPart / kBlk;
+    buf->f_bavail  = avail.QuadPart / kBlk;
+    buf->f_namemax = 255;
+    return 0;
+}
+
+int fstatvfs(int fd, struct statvfs* buf) {
+    if (!buf) { errno = EINVAL; return -1; }
+    const intptr_t osfh = _get_osfhandle(fd);
+    if (osfh == -1) { errno = EBADF; return -1; }
+    wchar_t wout[4096];
+    const DWORD n = GetFinalPathNameByHandleW(reinterpret_cast<HANDLE>(osfh), wout,
+                                              static_cast<DWORD>(sizeof(wout) / sizeof(wout[0])),
+                                              FILE_NAME_NORMALIZED);
+    if (n == 0 || n >= sizeof(wout) / sizeof(wout[0])) {
+        errno = EIO;
+        return -1;
+    }
+    const std::string u8 = wide_to_utf8(wout, static_cast<int>(n));
+    return statvfs(u8.c_str(), buf);
+}
+
+/* ------------------------------------------------------------------ dirent */
+
+DIR* opendir(const char* name) {
+    if (!name || !*name) { errno = ENOENT; return nullptr; }
+    std::wstring wdir = path_to_wide(name);
+    const DWORD attr = GetFileAttributesW(wdir.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        errno = win_err_to_errno(GetLastError());
+        return nullptr;
+    }
+    if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        errno = ENOTDIR;
+        return nullptr;
+    }
+    if (!wdir.empty() && wdir.back() != L'\\' && wdir.back() != L'/') wdir.push_back(L'\\');
+    wdir.push_back(L'*');
+
+    auto* d = new (std::nothrow) rad_win_dir();
+    if (!d) { errno = ENOMEM; return nullptr; }
+    d->pattern = wdir;
+    d->hfind = FindFirstFileExW(wdir.c_str(), FindExInfoBasic, &d->fdata,
+                                FindExSearchNameMatch, nullptr, 0);
+    if (d->hfind == INVALID_HANDLE_VALUE) {
+        const DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND) {
+            d->eof = true;
+            return d;
+        }
+        delete d;
+        errno = win_err_to_errno(err);
+        return nullptr;
+    }
+    d->first = true;
+    return d;
+}
+
+struct dirent* readdir(DIR* dirp) {
+    if (!dirp || dirp->eof || dirp->hfind == INVALID_HANDLE_VALUE) return nullptr;
+    if (!dirp->first) {
+        if (!FindNextFileW(dirp->hfind, &dirp->fdata)) {
+            dirp->eof = true;
+            return nullptr;
+        }
+    } else {
+        dirp->first = false;
+    }
+    const std::string u8 = wide_to_utf8(dirp->fdata.cFileName);
+    std::memset(&dirp->ent, 0, sizeof(dirp->ent));
+    const size_t copy = std::min(u8.size(), sizeof(dirp->ent.d_name) - 1);
+    std::memcpy(dirp->ent.d_name, u8.data(), copy);
+    dirp->ent.d_name[copy] = '\0';
+    if (dirp->fdata.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+        dirp->ent.d_type = DT_LNK;
+    else if (dirp->fdata.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+        dirp->ent.d_type = DT_DIR;
+    else
+        dirp->ent.d_type = DT_REG;
+    return &dirp->ent;
+}
+
+int closedir(DIR* dirp) {
+    if (!dirp) { errno = EBADF; return -1; }
+    if (dirp->hfind != INVALID_HANDLE_VALUE) FindClose(dirp->hfind);
+    delete dirp;
+    return 0;
+}
+
+void rewinddir(DIR* dirp) {
+    if (!dirp) return;
+    if (dirp->hfind != INVALID_HANDLE_VALUE) FindClose(dirp->hfind);
+    dirp->hfind = FindFirstFileExW(dirp->pattern.c_str(), FindExInfoBasic, &dirp->fdata,
+                                   FindExSearchNameMatch, nullptr, 0);
+    dirp->first = true;
+    dirp->eof   = (dirp->hfind == INVALID_HANDLE_VALUE);
+}
+
+/* ------------------------------------------------------------------ pthread / sched / resource / random */
+
+pthread_t rad_win_pthread_self(void) {
+    return static_cast<pthread_t>(GetCurrentThreadId());
+}
+
+int rad_win_pthread_setname_np(pthread_t thread, const char* name) {
+    (void)thread;
+    if (!name) return EINVAL;
+    using SetDescFn = HRESULT(WINAPI*)(HANDLE, PCWSTR);
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    if (k32) {
+        auto fn = reinterpret_cast<SetDescFn>(GetProcAddress(k32, "SetThreadDescription"));
+        if (fn) {
+            const std::wstring wn = utf8_to_wide(name);
+            (void)fn(GetCurrentThread(), wn.c_str());
+        }
+    }
+    return 0;
+}
+
+int rad_win_pthread_setaffinity_np(pthread_t thread, size_t cpusetsize, const cpu_set_t* cpuset) {
+    (void)thread;
+    if (!cpuset || cpusetsize == 0) return EINVAL;
+    DWORD_PTR mask = 0;
+    for (int i = 0; i < 64 && i < CPU_SETSIZE; ++i) {
+        if (CPU_ISSET(i, cpuset)) mask |= (static_cast<DWORD_PTR>(1) << i);
+    }
+    if (mask == 0) return EINVAL;
+    return SetThreadAffinityMask(GetCurrentThread(), mask) != 0 ? 0 : EINVAL;
+}
+
+int rad_win_pthread_getaffinity_np(pthread_t thread, size_t cpusetsize, cpu_set_t* cpuset) {
+    (void)thread;
+    if (!cpuset || cpusetsize < sizeof(cpu_set_t)) return EINVAL;
+    return rad_win_sched_getaffinity(0, cpusetsize, cpuset) == 0 ? 0 : EINVAL;
+}
+
+int rad_win_sched_yield(void) {
+    SwitchToThread();
+    return 0;
+}
+
+int rad_win_sched_getaffinity(pid_t pid, size_t cpusetsize, cpu_set_t* mask) {
+    (void)pid;
+    if (!mask || cpusetsize < sizeof(cpu_set_t)) { errno = EINVAL; return -1; }
+    CPU_ZERO(mask);
+    DWORD_PTR pm = 0, sm = 0;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &pm, &sm)) {
+        for (int i = 0; i < 64; ++i) {
+            if (pm & (static_cast<DWORD_PTR>(1) << i)) CPU_SET(i, mask);
+        }
+        return 0;
+    }
+    const long n = rad_win_sysconf(_SC_NPROCESSORS_ONLN);
+    for (long i = 0; i < n && i < CPU_SETSIZE; ++i) CPU_SET(static_cast<int>(i), mask);
+    return 0;
+}
+
+int getrlimit(int resource, struct rlimit* rlim) {
+    if (!rlim) { errno = EINVAL; return -1; }
+    if (resource == RLIMIT_NOFILE) {
+        rlim->rlim_cur = 2048;
+        rlim->rlim_max = 8192;
+        return 0;
+    }
+    rlim->rlim_cur = RLIM_INFINITY;
+    rlim->rlim_max = RLIM_INFINITY;
+    return 0;
+}
+
+int setrlimit(int resource, const struct rlimit* rlim) {
+    (void)resource;
+    (void)rlim;
+    return 0;
+}
+
+int getrusage(int who, struct rusage* usage) {
+    (void)who;
+    if (!usage) { errno = EINVAL; return -1; }
+    std::memset(usage, 0, sizeof(*usage));
+    FILETIME ct{}, et{}, kt{}, ut{};
+    if (GetProcessTimes(GetCurrentProcess(), &ct, &et, &kt, &ut)) {
+        auto to_tv = [](const FILETIME& ft, struct timeval* tv) {
+            const uint64_t t100 = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+            const uint64_t us = t100 / 10ULL;
+            tv->tv_sec  = static_cast<long>(us / 1000000ULL);
+            tv->tv_usec = static_cast<long>(us % 1000000ULL);
+        };
+        to_tv(ut, &usage->ru_utime);
+        to_tv(kt, &usage->ru_stime);
+    }
+    PROCESS_MEMORY_COUNTERS pmc{};
+    pmc.cb = sizeof(pmc);
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+        usage->ru_maxrss = static_cast<long>(pmc.PeakWorkingSetSize / 1024u);
+    }
+    return 0;
+}
+
+ssize_t getrandom(void* buf, size_t buflen, unsigned int flags) {
+    (void)flags;
+    if (!buf && buflen > 0) { errno = EINVAL; return -1; }
+    size_t done = 0;
+    while (done < buflen) {
+        const ULONG chunk = static_cast<ULONG>(std::min<size_t>(buflen - done, 0x40000000u));
+        if (!SystemFunction036(static_cast<uint8_t*>(buf) + done, chunk)) {
+            errno = EIO;
+            return -1;
+        }
+        done += chunk;
+    }
+    return static_cast<ssize_t>(done);
+}
+
+}  /* extern "C" */
+
+#endif /* _WIN32 */

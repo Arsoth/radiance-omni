@@ -7,8 +7,10 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-include(CheckPIESupported)
-check_pie_supported(OUTPUT_VARIABLE RAD_PIE_OUT LANGUAGES C CXX)
+if(NOT WIN32)
+  include(CheckPIESupported)
+  check_pie_supported(OUTPUT_VARIABLE RAD_PIE_OUT LANGUAGES C CXX)
+endif()
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE RelWithDebInfo)
@@ -45,6 +47,10 @@ if(RAD_OMNI_ONLY)
   # OMNI-ONLY — DO NOT UPSTREAM: exposes Radiance Omni smart auto-defaults and opt-out switches.
   # Setting -DRAD_OMNI_ONLY=OFF builds 100% stock upstream behavior without modifying abi/.
   add_compile_definitions(RAD_OMNI_ONLY=1)
+endif()
+
+if(WIN32)
+  include(${CMAKE_CURRENT_SOURCE_DIR}/win/cmake/RadWindows.cmake)
 endif()
 
 # ---------------------------------------------------------------- HIP detection
@@ -176,9 +182,14 @@ if(RAD_TSAN)
   add_link_options(-fsanitize=thread)
 endif()
 
-add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
+add_compile_options(
+  $<$<COMPILE_LANGUAGE:C,CXX,HIP>:-Wall>
+  $<$<COMPILE_LANGUAGE:C,CXX,HIP>:-Wextra>
+  $<$<COMPILE_LANGUAGE:C,CXX,HIP>:-Wno-unused-parameter>
+  $<$<COMPILE_LANGUAGE:C,CXX,HIP>:-Wno-missing-field-initializers>)
 
 # Host-only compiler and linker hardening (never passed to HIP or CUDA device translation units).
+if(NOT WIN32)
 include(CheckCCompilerFlag)
 include(CheckCXXCompilerFlag)
 include(CheckCSourceCompiles)
@@ -241,6 +252,7 @@ foreach(_lopt IN ITEMS -z,relro -z,now -z,noexecstack)
     add_link_options("LINKER:${_lopt}")
   endif()
 endforeach()
+endif()
 
 # Before the ABI: its INSTALL_INTERFACE path uses CMAKE_INSTALL_INCLUDEDIR, which would otherwise
 # expand to nothing and silently export the wrong include directory.
@@ -578,7 +590,8 @@ endif()
 # libbw: NVIDIA Ada (sm_89) + Blackwell (sm_120) CUDA kernel plugin.
 # On CUDA builds produces radiance_home/kernels/libbw.so + bw_selftest; on CPU test builds
 # produces testkernels/bw_schema_probe.so so schema sync is verified on every host.
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libbw/CMakeLists.txt)
+# On Windows, libbw is built in PR 2 (CUDA Windows); skip in CPU-only PR 1 builds.
+if((NOT WIN32 OR RAD_CUDA_FOUND) AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libbw/CMakeLists.txt)
   add_subdirectory(libbw)
 endif()
 # libavx: the production host kernels (x86 SIMD, dispatched by CPU feature), built on every x86-64.
@@ -677,6 +690,9 @@ add_subdirectory(plugin/nemochonk_ktq)
 add_subdirectory(tools)
 if(RAD_BUILD_TESTS)
   add_subdirectory(tests)
+endif()
+if(WIN32)
+  rad_windows_finalize()
 endif()
 
 # ---------------------------------------------------------------- the installed package

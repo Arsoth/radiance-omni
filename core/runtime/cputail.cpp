@@ -16,7 +16,11 @@
 #include <cstring>
 #include <immintrin.h>
 #include <x86intrin.h>   /* _mm_monitorx / _mm_mwaitx: clang declares them here, not in immintrin.h */
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <linux/futex.h>
+#endif
 #include <fstream>
 #include <mutex>
 #include <pthread.h>
@@ -82,11 +86,21 @@ __attribute__((target("waitpkg"))) void ct_arm_u(const volatile void* line) {
 __attribute__((target("waitpkg"))) void ct_nap_u() { (void)_umwait(0, __rdtsc() + kNapCycles); }
 
 void futex_wait(std::atomic<uint32_t>* w, uint32_t v, long ms) {
+#ifdef _WIN32
+    uint32_t expected = v;
+    const DWORD timeout_ms = ms > 0 ? static_cast<DWORD>(ms) : 0u;
+    WaitOnAddress(w, &expected, sizeof(uint32_t), timeout_ms);
+#else
     timespec ts{ ms / 1000, (ms % 1000) * 1000000L };
     syscall(SYS_futex, (uint32_t*)w, FUTEX_WAIT_PRIVATE, v, &ts, nullptr, 0);
+#endif
 }
 void futex_wake_all(std::atomic<uint32_t>* w) {
+#ifdef _WIN32
+    WakeByAddressAll(w);
+#else
     syscall(SYS_futex, (uint32_t*)w, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+#endif
 }
 
 /* Waits until done() or *stop; spins a while, then naps with MWAITX on `line` (a store there wakes

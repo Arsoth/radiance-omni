@@ -228,9 +228,19 @@ struct Buf {
     uint8_t* p = nullptr;
     int64_t  n = 0;
     explicit Buf(int64_t bytes) : n(bytes) {
+#ifdef _WIN32
+        p = (uint8_t*)_aligned_malloc((size_t)((bytes + 63) / 64 * 64), 64);
+#else
         p = (uint8_t*)std::aligned_alloc(64, (size_t)((bytes + 63) / 64 * 64));
+#endif
     }
-    ~Buf() { std::free(p); }
+    ~Buf() {
+#ifdef _WIN32
+        _aligned_free(p);
+#else
+        std::free(p);
+#endif
+    }
     Buf(const Buf&) = delete;
     Buf& operator=(const Buf&) = delete;
 };

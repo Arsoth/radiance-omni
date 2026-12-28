@@ -609,7 +609,11 @@ int write_file_atomic(const std::string& dst_path, const void* data, size_t len,
         ::unlink(tmp_path.c_str());
         return rc;
     }
+#ifdef _WIN32
+    if (rad_win_rename(tmp_path.c_str(), dst_path.c_str()) != 0) {
+#else
     if (::rename(tmp_path.c_str(), dst_path.c_str()) != 0) {
+#endif
         if (err) *err = dst_path + ": rename failed (" + std::strerror(errno) + ")";
         ::unlink(tmp_path.c_str());
         return RAD_E_IO;
@@ -1720,7 +1724,11 @@ int omni_patch_apply(const OmniPatchApplyOptions& opts, OmniPatchApplyResult* ou
             }
             ::unlink(tmp_out.c_str());
         } else {
+#ifdef _WIN32
+            if (rad_win_rename(tmp_out.c_str(), opts.out_omni_path.c_str()) != 0) {
+#else
             if (::rename(tmp_out.c_str(), opts.out_omni_path.c_str()) != 0) {
+#endif
                 return fail(RAD_E_IO, opts.out_omni_path + ": rename failed (" + std::strerror(errno) + ")");
             }
         }
@@ -1787,7 +1795,11 @@ int omni_patch_apply(const OmniPatchApplyOptions& opts, OmniPatchApplyResult* ou
     }
     if (check_fault(OmniPatchFaultPoint::AfterJournalTmpWrite, err)) return RAD_E_IO;
 
+#ifdef _WIN32
+    if (rad_win_rename(rb_tmp.c_str(), rb_path.c_str()) != 0) {
+#else
     if (::rename(rb_tmp.c_str(), rb_path.c_str()) != 0) {
+#endif
         ::unlink(rb_tmp.c_str());
         return fail(RAD_E_IO, rb_path + ": atomic journal commit rename failed (" + std::strerror(errno) + ")");
     }

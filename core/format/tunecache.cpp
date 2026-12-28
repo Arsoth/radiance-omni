@@ -307,7 +307,11 @@ int TuneCache::save(const std::string& home) const {
         ::unlink(tmp.c_str());
         return RAD_E_IO;
     }
+#ifdef _WIN32
+    if (rad_win_rename(tmp.c_str(), path.c_str()) != 0) {
+#else
     if (::rename(tmp.c_str(), path.c_str()) != 0) {
+#endif
         RAD_ERR("%s -> %s: %s", tmp.c_str(), path.c_str(), std::strerror(errno));
         ::unlink(tmp.c_str());
         return RAD_E_IO;
