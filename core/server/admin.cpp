@@ -185,7 +185,48 @@ HttpResponse Server::handle_tokenize(const HttpRequest& req) {
         ChatRenderOptions opt;
         opt.add_generation_prompt = get_bool_or(b, "add_generation_prompt", true);
         opt.split_media = false;
+#ifdef RAD_OMNI_ONLY
+        {
+            const bool agp_named =
+                b.contains("add_generation_prompt") && !b.at("add_generation_prompt").is_null();
+            std::string cont;
+            auto cf = b.find("continue_final_message");
+            if (cf != b.end() && !cf->is_null()) {
+                if (cf->is_boolean()) cont = cf->get<bool>() ? "auto" : "";
+                else if (cf->is_string() && (*cf == "content" || *cf == "reasoning_content"))
+                    cont = cf->get<std::string>();
+                else
+                    return error_response(
+                        err_bad("continue_final_message",
+                                "expected a boolean, \"content\" or \"reasoning_content\""),
+                        req.peer);
+                if (!cont.empty() && agp_named && opt.add_generation_prompt)
+                    return error_response(
+                        err_bad("continue_final_message",
+                                "cannot be combined with add_generation_prompt true"),
+                        req.peer);
+            }
+            const json& last = msgs->back();
+            const bool ends_assistant =
+                last.is_object() && last.contains("role") && last.at("role") == "assistant";
+            if (cont.empty() && cf == b.end() && ends_assistant && !agp_named) cont = "auto";
+            if (!cont.empty()) {
+                if (!ends_assistant)
+                    return error_response(
+                        err_bad("continue_final_message",
+                                "the last message is not an assistant message to continue"),
+                        req.peer);
+                opt.continue_final = cont;
+                opt.add_generation_prompt = false;
+            }
+        }
+#endif
         apply_template_defaults(b, lim_, &opt);
+#ifdef RAD_OMNI_ONLY
+        const RequestThinking tok_says = request_thinking(b);
+        const bool tok_effort_from_default_kw =
+            !tok_says.effort && lim_.default_template_kwargs.count("reasoning_effort") > 0;
+#endif
         auto kw = b.find("chat_template_kwargs");
         if (kw != b.end() && kw->is_object()) {
             for (auto it = kw->begin(); it != kw->end(); ++it) {
@@ -197,9 +238,58 @@ HttpResponse Server::handle_tokenize(const HttpRequest& req) {
                                 "reserved template variable cannot be overridden"),
                         req.peer);
                 opt.template_kwargs[k] = json_dump(it.value());
+#ifdef RAD_OMNI_ONLY
+                if (k == "enable_thinking" && it.value().is_boolean())
+                    opt.enable_thinking = it.value().get<bool>();
+#endif
             }
         }
         map_reasoning_effort(lim_, &opt);
+#ifdef RAD_OMNI_ONLY
+        /* OMNI-ONLY — DO NOT UPSTREAM: Mirror parse_thinking() spellings (`reasoning`, `thinking`,
+         * top-level `enable_thinking`, `reasoning_effort`, and `lim_.default_reasoning_effort`) so
+         * `/tokenize` counts the exact same prompt as `/v1/chat/completions`. */
+        std::string tok_grouped_effort;
+        if (auto ro = b.find("reasoning"); ro != b.end() && ro->is_object()) {
+            if (auto en = ro->find("enabled"); en != ro->end() && en->is_boolean())
+                opt.enable_thinking = en->get<bool>();
+            if (auto ef = ro->find("effort"); ef != ro->end() && ef->is_string())
+                tok_grouped_effort = ef->get<std::string>();
+        }
+        if (auto th = b.find("thinking"); th != b.end() && th->is_object()) {
+            if (auto tp = th->find("type"); tp != th->end() && tp->is_string()) {
+                const std::string& t = tp->get_ref<const std::string&>();
+                if (t == "disabled" || t == "between_tools") opt.enable_thinking = false;
+                else if (t == "enabled" || t == "adaptive")  opt.enable_thinking = true;
+            }
+        }
+        if (auto et = b.find("enable_thinking"); et != b.end() && et->is_boolean())
+            opt.enable_thinking = et->get<bool>();
+        std::string tok_effort;
+        if (auto re = b.find("reasoning_effort"); re != b.end() && re->is_string())
+            tok_effort = re->get<std::string>();
+        if (tok_effort.empty()) tok_effort = tok_grouped_effort;
+        if (auto m = lim_.reasoning_effort_map.find(tok_effort);
+            !tok_effort.empty() && m != lim_.reasoning_effort_map.end())
+            tok_effort = m->second;
+        if (tok_effort.empty()) {
+            const std::string& def = lim_.default_reasoning_effort;
+            const bool off = is_off_effort(def);
+            if (!opt.enable_thinking && tok_says.thinking && !tok_says.effort &&
+                lim_.template_off_efforts.empty()) {
+                if (tok_effort_from_default_kw) opt.template_kwargs.erase("reasoning_effort");
+            } else if (off ? !tok_says.thinking : !tok_says.effort) {
+                tok_effort = def;
+            }
+        }
+        if (!tok_effort.empty()) {
+            if (is_off_effort(tok_effort))
+                apply_off_effort(lim_.template_off_efforts, tok_effort, /*replace=*/false, &opt);
+            else
+                opt.template_kwargs.emplace("reasoning_effort", json(tok_effort).dump());
+        }
+        apply_nothink_low_effort_fallback(lim_, &opt);
+#endif
 
         json tools = json::array();
         auto t = b.find("tools");
@@ -209,6 +299,9 @@ HttpResponse Server::handle_tokenize(const HttpRequest& req) {
         std::string why;
         if (const int rs = deps_.chat->apply(*msgs, tools, opt, &render, &why); rs < 0)
             return error_response(template_refusal(opt, lim_, rs, why), req.peer);
+#ifdef RAD_OMNI_ONLY
+        (void)apply_universal_zero_thinking_suffix(deps_.chat, deps_.tok, opt, &render);
+#endif
         toks = deps_.tok->encode_no_special_spans(render.prompt,
                                                   get_bool_or(b, "add_special_tokens", false),
                                                   render.input_spans);

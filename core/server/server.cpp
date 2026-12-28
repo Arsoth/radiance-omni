@@ -434,11 +434,17 @@ void Server::check_template_defaults(std::string* kwargs_why, std::string* effor
 std::vector<std::string> Server::probe_reasoning_efforts() {
     lim_.reasoning_efforts.clear();
     lim_.template_off_efforts.clear();
+#ifdef RAD_OMNI_ONLY
+    lim_.template_nothink_needs_low_effort = false;
+#endif
     if (!deps_.chat) return {};
     /* Before the levels, and whatever they turn out to be: a template that takes any word can
      * still be one that reads "none" as a level and never reads enable_thinking. The renders
      * below send neither word, so they do not depend on this. */
     lim_.template_off_efforts = probe_off_efforts(*deps_.chat);
+#ifdef RAD_OMNI_ONLY
+    lim_.template_nothink_needs_low_effort = probe_nothink_needs_low_effort(*deps_.chat);
+#endif
     OaiLimits l = lim_;
     l.default_template_kwargs.clear();
     l.default_reasoning_effort.clear();
@@ -2507,10 +2513,16 @@ int Server::ttc_start_judge(const OaiRequest& r, TtcMode mode,
         opt.allow_defer_think = false;
         opt.grammar = critic_gbnf;
         opt.quiet = true;
+#ifdef RAD_OMNI_ONLY
+        apply_nothink_low_effort_fallback(lim_, &opt);
+#endif
         ChatRender render;
         std::string why;
         if (deps_.chat->apply(msgs, json::array(), opt, &render, &why) == RAD_OK &&
             !render.prompt.empty()) {
+#ifdef RAD_OMNI_ONLY
+            (void)apply_universal_zero_thinking_suffix(deps_.chat, deps_.tok, opt, &render);
+#endif
             rendered = render.prompt;
             judge_req->reply_parser = render.parser;
             judge_req->preserved_tokens = render.preserved_tokens;
@@ -2743,6 +2755,9 @@ int Server::ttc_start_refine(const OaiRequest& r, std::string_view route_name,
             opt.json_schema = r.ttc_json_schema;
         }
         opt.quiet = true;
+#ifdef RAD_OMNI_ONLY
+        apply_nothink_low_effort_fallback(lim_, &opt);
+#endif
         ChatRender render;
         std::string why;
         if (deps_.chat->apply(msgs, json::array(), opt, &render, &why) == RAD_OK &&
@@ -2763,6 +2778,9 @@ int Server::ttc_start_refine(const OaiRequest& r, std::string_view route_name,
                 }
                 render = std::move(eager);
             }
+#ifdef RAD_OMNI_ONLY
+            (void)apply_universal_zero_thinking_suffix(deps_.chat, deps_.tok, opt, &render);
+#endif
             rendered = render.prompt;
             refine_req->reply_parser = render.parser;
             refine_req->preserved_tokens = render.preserved_tokens;
