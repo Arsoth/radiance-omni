@@ -26,16 +26,19 @@ jobs:
         with:
           arch: x64
 
-      - name: Locate pre-installed VS 2022 LLVM Clang & Ninja
+      - name: Locate pre-installed VS LLVM Clang & Ninja
         shell: pwsh
         run: |
-          $llvmDirs = @(
+          $llvmDirs = @()
+          if ($env:llvmX64) { $llvmDirs += $env:llvmX64 }
+          $llvmDirs += @(
+            "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\Llvm\x64\bin",
             "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin",
             "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\Llvm\x64\bin",
             "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin",
             "C:\Program Files\LLVM\bin"
           )
-          $llvmBin = $llvmDirs | Where-Object { Test-Path (Join-Path $_ "clang++.exe") } | Select-Object -First 1
+          $llvmBin = $llvmDirs | Where-Object { $_ -and (Test-Path (Join-Path $_ "clang++.exe")) } | Select-Object -First 1
           if (-not $llvmBin) {
             throw "Could not find pre-installed VS LLVM clang++.exe"
           }

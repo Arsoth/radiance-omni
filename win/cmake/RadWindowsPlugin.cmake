@@ -29,6 +29,7 @@ function(rad_win_find_openmp)
       get_filename_component(_cc_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
       find_file(_rad_omp_dll NAMES libomp.dll
         HINTS "${_cc_dir}" "${_cc_dir}/../bin"
+              "$ENV{llvmX64}"
               "C:/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/Llvm/x64/bin"
               "C:/Program Files/Microsoft Visual Studio/2022/Professional/VC/Tools/Llvm/x64/bin"
               "C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/Llvm/x64/bin"

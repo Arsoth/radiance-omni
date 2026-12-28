@@ -45,7 +45,7 @@ add_compile_options(
   $<$<COMPILE_LANGUAGE:C,CXX,HIP>:${RAD_WIN_PRELUDE}>)
 
 # Keep compatibility headers ahead of UCRT system headers (as SYSTEM so zero warnings leak).
-include_directories(SYSTEM BEFORE "${RAD_WIN_COMPAT_INC}")
+include_directories(BEFORE SYSTEM "${RAD_WIN_COMPAT_INC}")
 
 # ------------------------------------------------------------------ rad_win_compat library
 add_library(rad_win_compat STATIC
