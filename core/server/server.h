@@ -410,6 +410,13 @@ public:
     const std::vector<std::string>& template_off_efforts() const {
         return lim_.template_off_efforts;
     }
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: True when the template does not read `enable_thinking`,
+     * lacks `"none"`/`"off"` on its effort ladder, and accepts `"low"` as a distinct level. */
+    bool template_nothink_needs_low_effort() const {
+        return lim_.template_nothink_needs_low_effort;
+    }
+#endif
     /* Renders each --reasoning-effort-map target as a request's effort. Empty when the template
      * takes all of them; otherwise the first refusal, naming the target. */
     std::string check_reasoning_effort_map() const;

@@ -168,6 +168,10 @@ int Engine::run_diagnose() {
      * prompt chat traffic gets. */
     const std::vector<std::string> off_efforts =
         use_chat ? server::probe_off_efforts(chat) : std::vector<std::string>();
+#ifdef RAD_OMNI_ONLY
+    const bool nothink_low =
+        use_chat ? server::probe_nothink_needs_low_effort(chat) : false;
+#endif
     auto render = [&](const json& messages, std::vector<int32_t>* out) -> int {
         char tag[64];
         std::snprintf(tag, sizeof tag, "diagnose request %llu", (unsigned long long)++salt_n);
@@ -178,6 +182,10 @@ int Engine::run_diagnose() {
             if (server::is_off_effort(def))
                 server::apply_off_effort(off_efforts, def, /*replace=*/false, &o);
             else if (!def.empty()) o.template_kwargs.emplace("reasoning_effort", json(def).dump());
+#ifdef RAD_OMNI_ONLY
+            if (!o.enable_thinking && nothink_low)
+                o.template_kwargs.emplace("reasoning_effort", json("low").dump());
+#endif
             server::ChatRender r;
             std::string why;
             const int st = chat.apply(msgs, json::array(), o, &r, &why);
@@ -185,6 +193,9 @@ int Engine::run_diagnose() {
                 RAD_ERR("diagnose: the chat template refused a workload prompt: %s", why.c_str());
                 return st;
             }
+#ifdef RAD_OMNI_ONLY
+            (void)server::apply_universal_zero_thinking_suffix(&chat, &tok, o, &r);
+#endif
             *out = tok.encode(r.prompt, false, /*parse_special=*/true);
         } else {
             std::string text;

@@ -1509,6 +1509,174 @@ void apply_off_effort(const std::vector<std::string>& template_off, const std::s
     else opt->template_kwargs.emplace("reasoning_effort", json(eff).dump());
 }
 
+#ifdef RAD_OMNI_ONLY
+/* OMNI-ONLY — DO NOT UPSTREAM: True Zero-Thinking helpers for Muse Glimmer 1.5 (ATEM) and
+ * NemoChonk (Mistral Tekken v15 `[THINK]`/`[/THINK]`). */
+bool probe_nothink_needs_low_effort(const IChatTemplate& chat) {
+    const json messages = json::array({ json{ { "role", "user" }, { "content", "Hello" } } });
+    auto render = [&](bool think, const char* effort, ChatRender* out) {
+        ChatRenderOptions opt;
+        opt.quiet = true;
+        opt.enable_thinking = think;
+        if (effort) opt.template_kwargs["reasoning_effort"] = json(effort).dump();
+        std::string why;
+        return chat.apply(messages, json::array(), opt, out, &why) >= 0;
+    };
+    auto same = [](const ChatRender& a, const ChatRender& b) {
+        return a.prompt == b.prompt && a.think_starts_open == b.think_starts_open &&
+               a.think_open == b.think_open && a.think_close == b.think_close;
+    };
+    ChatRender plain, off;
+    if (!render(true, nullptr, &plain) || !render(false, nullptr, &off)) return false;
+    /* Templates that already react to enable_thinking=false keep their own effort handling. */
+    if (!same(plain, off)) return false;
+
+    /* Require a strict effort ladder (matching Server::probe_reasoning_efforts): a template that
+     * accepts a nonsense word either ignores reasoning_effort or silently falls back to its own
+     * default (e.g. Hunyuan V3 `no_think` or non-strict whitelists), so probe matches cannot
+     * prove that a higher level is the default. */
+    ChatRender r_bad;
+    if (render(true, "radiance-probe-not-a-level", &r_bad)) return false;
+
+    /* Strict-ladder templates that accept an explicit off/minimal level (e.g. Inkling 2
+     * `none`/`minimal`, a `"none"`-default strict ladder, or `no_think`) must never be promoted
+     * to `"low"`. */
+    for (const char* w : { "none", "off", "minimal", "no_think" }) {
+        ChatRender r;
+        if (render(true, w, &r)) return false;
+    }
+
+    ChatRender r_low;
+    if (!render(true, "low", &r_low) || r_low.prompt == plain.prompt) return false;
+    /* Never let `"low"` open a reasoning block that the template's own default left closed
+     * (e.g. Hunyuan V3 where default is `no_think` closed and `"low"` opens `<think>`). */
+    if (!plain.think_starts_open && r_low.think_starts_open) return false;
+
+    /* Only substitute `"low"` when the template's default actually matches a strictly higher
+     * reasoning effort (`medium` / `high` / `xhigh` / `max`, e.g. Muse 1.5's `xhigh`). */
+    for (const char* w : { "medium", "high", "xhigh", "max" }) {
+        ChatRender r;
+        if (render(true, w, &r) && r.prompt == plain.prompt) return true;
+    }
+    return false;
+}
+
+void apply_nothink_low_effort_fallback(const OaiLimits& lim, ChatRenderOptions* opt) {
+    if (!opt || !lim.template_nothink_needs_low_effort) return;
+    if (opt->enable_thinking || !opt->add_generation_prompt || !opt->continue_final.empty())
+        return;
+    opt->template_kwargs.emplace("reasoning_effort", json("low").dump());
+}
+
+static bool tok_has_single_special(const ITokenizer* tok, std::string_view marker) {
+    if (!tok) return true;
+    /* FakeTokenizer in server unit tests leaves vocab_info().kind empty (1 token per byte);
+     * real TokenizerBridge always populates kind ("bpe", "unigram", "wordpiece", ...). */
+    if (tok->vocab_info().kind.empty()) return true;
+    const std::string s(marker);
+    const std::vector<int32_t> ids = tok->encode(s, /*add_special=*/false, /*parse_special=*/true);
+    if (ids.size() != 1) return false;
+    const int32_t id = ids[0];
+    const bool is_special = tok->is_special_or_added_token(id) || tok->reply_bytes(id).empty();
+    return is_special && tok->token_bytes(id) == s;
+}
+
+std::string apply_universal_zero_thinking_suffix(const IChatTemplate* chat,
+                                                 const ITokenizer* tok,
+                                                 const ChatRenderOptions& opt,
+                                                 ChatRender* render) {
+    if (!render || render->prompt.empty()) return {};
+    if (opt.enable_thinking || !opt.add_generation_prompt || !opt.continue_final.empty())
+        return {};
+
+    auto tail_outside_input_spans = [&](size_t tail_len) -> bool {
+        if (render->prompt.size() < tail_len) return false;
+        const size_t pos = render->prompt.size() - tail_len;
+        for (const auto& sp : render->input_spans)
+            if (sp.second > pos) return false;
+        return true;
+    };
+
+    /* 1. Muse Glimmer 1.5 (ATEM multi-channel): append closed `to=self` block right after
+     * trailing `<|start|>assistant` (idempotent if a custom template already emitted it). */
+    static constexpr std::string_view kAtemTail   = "<|start|>assistant";
+    static constexpr std::string_view kAtemSuffix = " to=self<|message|><|eom|><|start|>assistant";
+    if (render->prompt.ends_with(kAtemTail) &&
+        tail_outside_input_spans(kAtemTail.size())) {
+        /* Check idempotency: already ends with `to=self<|message|>[ws]*<|eom|>[ws]*<|start|>assistant`
+         * strictly outside caller `input_spans`. */
+        auto already_closed_atem = [&]() -> bool {
+            const std::string_view p = render->prompt;
+            size_t end = p.size() - kAtemTail.size();
+            auto is_ws = [](unsigned char c) {
+                return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+            };
+            while (end > 0 && is_ws((unsigned char)p[end - 1])) --end;
+            static constexpr std::string_view kEom = "<|eom|>";
+            if (end < kEom.size() || p.substr(end - kEom.size(), kEom.size()) != kEom)
+                return false;
+            end -= kEom.size();
+            while (end > 0 && is_ws((unsigned char)p[end - 1])) --end;
+            static constexpr std::string_view kSelfOpen = "to=self<|message|>";
+            if (end < kSelfOpen.size() ||
+                p.substr(end - kSelfOpen.size(), kSelfOpen.size()) != kSelfOpen)
+                return false;
+            const size_t block_pos = end - kSelfOpen.size();
+            return tail_outside_input_spans(p.size() - block_pos);
+        };
+        if (already_closed_atem()) return {};
+
+        const bool format_is_atem =
+            (render->think_open == "to=self<|message|>" &&
+             render->think_close.rfind("<|eom|>", 0) == 0);
+        bool source_is_atem = false;
+        if (!format_is_atem && render->think_open.empty() && chat) {
+            const std::string src = chat->source();
+            source_is_atem = !src.empty() &&
+                             src.find("to=self<|message|>") != std::string::npos &&
+                             src.find("<|eom|>") != std::string::npos;
+        }
+        if ((format_is_atem || source_is_atem) &&
+            tok_has_single_special(tok, "<|start|>") &&
+            tok_has_single_special(tok, "<|message|>") &&
+            tok_has_single_special(tok, "<|eom|>")) {
+            render->prompt.append(kAtemSuffix);
+            return std::string(kAtemSuffix);
+        }
+        return {};
+    }
+
+    /* 2. NemoChonk (Mistral Tekken v15 `[THINK]`/`[/THINK]`): append empty `[THINK][/THINK]`
+     * right after trailing `[/INST]` or `[/TOOL_RESULTS]` (a prompt already ending in
+     * `[THINK][/THINK]` does not match either tail and is idempotently untouched). */
+    static constexpr std::string_view kInstTail  = "[/INST]";
+    static constexpr std::string_view kToolTail  = "[/TOOL_RESULTS]";
+    static constexpr std::string_view kThinkPair = "[THINK][/THINK]";
+    const bool ends_inst = render->prompt.ends_with(kInstTail) &&
+                           tail_outside_input_spans(kInstTail.size());
+    const bool ends_tool = !ends_inst && render->prompt.ends_with(kToolTail) &&
+                           tail_outside_input_spans(kToolTail.size());
+    if (ends_inst || ends_tool) {
+        const bool format_is_mistral_think =
+            (render->think_open == "[THINK]" && render->think_close == "[/THINK]");
+        bool source_is_mistral_think = false;
+        if (!format_is_mistral_think && render->think_open.empty() && chat) {
+            const std::string src = chat->source();
+            source_is_mistral_think = !src.empty() &&
+                                      src.find("[THINK]") != std::string::npos &&
+                                      src.find("[/THINK]") != std::string::npos;
+        }
+        if ((format_is_mistral_think || source_is_mistral_think) &&
+            tok_has_single_special(tok, "[THINK]") &&
+            tok_has_single_special(tok, "[/THINK]")) {
+            render->prompt.append(kThinkPair);
+            return std::string(kThinkPair);
+        }
+    }
+    return {};
+}
+#endif
+
 std::string off_efforts_note(const std::vector<std::string>& template_off) {
     auto has = [&](const char* w) {
         return std::find(template_off.begin(), template_off.end(), w) != template_off.end();
@@ -1572,6 +1740,10 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
     }
     const RequestThinking says = request_thinking(b);
     apply_template_defaults(b, lim, opt);
+#ifdef RAD_OMNI_ONLY
+    const bool effort_from_default_kw =
+        !says.effort && lim.default_template_kwargs.count("reasoning_effort") > 0;
+#endif
 
     if (has_kw) {
         for (auto it = kw->begin(); it != kw->end(); ++it) {
@@ -1696,7 +1868,21 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
     if (effort.empty()) {
         const std::string& def = lim.default_reasoning_effort;
         const bool off = is_off_effort(def);
+#ifdef RAD_OMNI_ONLY
+        /* OMNI-ONLY — DO NOT UPSTREAM: When a request explicitly disables thinking without naming
+         * an effort on a non-ladder template (`template_off_efforts.empty()`), do not inject a
+         * non-off deployment default effort (e.g. --reasoning-effort high|medium), which would
+         * override enable_thinking=false on Mistral v15 and Muse 1.5 (while keeping ladder
+         * templates like Inkling 2 untouched). */
+        if (!opt->enable_thinking && says.thinking && !says.effort &&
+            lim.template_off_efforts.empty()) {
+            if (effort_from_default_kw) opt->template_kwargs.erase("reasoning_effort");
+        } else if (off ? !says.thinking : !says.effort) {
+            effort = def;
+        }
+#else
         if (off ? !says.thinking : !says.effort) effort = def;
+#endif
     }
     if (!effort.empty()) {
         if (is_off_effort(effort))
@@ -3590,6 +3776,12 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
      * sees the exact resolved level and whether the client explicitly named it. */
     out->reasoning_effort          = resolved_effort;
     out->reasoning_effort_explicit = effort_explicit;
+#ifdef RAD_OMNI_ONLY
+    /* OMNI-ONLY — DO NOT UPSTREAM: Render with `reasoning_effort = "low"` when thinking is
+     * disabled on a template that ignores `enable_thinking` and lacks `"none"`/`"off"` (e.g.
+     * Muse 1.5 ATEM), after `out->reasoning_effort` has already captured the caller's effort. */
+    apply_nothink_low_effort_fallback(lim, &opt);
+#endif
     /* The request's reasoning_format overrides the deployment's (--reasoning-format), applied by
      * parse_thinking's template defaults. */
     if (!rfmt.empty()) opt.reasoning_format = rfmt;
@@ -3818,6 +4010,10 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
                                                  : (out->tools_present ? "tools" : "grammar");
     RAD_TRY(compile_grammar(d, out, gparam, err));
 
+#ifdef RAD_OMNI_ONLY
+    const std::string zero_think_suffix =
+        apply_universal_zero_thinking_suffix(d.chat, d.tok, opt, &render);
+#endif
     const std::string& rendered = render.prompt;
 
     PromptInput p;
@@ -3860,10 +4056,20 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
      * that point further from the prompt's end. The scheduler snapshots the linear state there
      * (Request::history_end). A media prompt's tokens are not its text's, so it is left out. */
     if (media.empty() && opt.add_generation_prompt) {
+#ifdef RAD_OMNI_ONLY
+        const std::string history_gen_prompt =
+            zero_think_suffix.empty() ? render.generation_prompt
+                                      : (render.generation_prompt + zero_think_suffix);
+        p.history_end = chat_history_end(*d.tok, rendered, history_gen_prompt, p.tokens, lead,
+                                         &render.input_spans);
+        RAD_DEBUG("chat: generation prompt of %zu bytes; the history ends at token %lld of %zu",
+                  history_gen_prompt.size(), (long long)p.history_end, p.tokens.size());
+#else
         p.history_end = chat_history_end(*d.tok, rendered, render.generation_prompt, p.tokens, lead,
                                          &render.input_spans);
         RAD_DEBUG("chat: generation prompt of %zu bytes; the history ends at token %lld of %zu",
                   render.generation_prompt.size(), (long long)p.history_end, p.tokens.size());
+#endif
     }
     if (lim.msg_boundary_ckpt && media.empty() && messages.is_array() && messages.size() >= 2) {
         chat_msg_boundary_hints(d, messages, tools, opt, rendered, p.tokens, lead, p.history_end,

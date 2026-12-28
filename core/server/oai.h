@@ -371,6 +371,11 @@ struct OaiLimits {
     /* OMNI-ONLY — DO NOT UPSTREAM: <think>-deferred reasoner grammar toggle
      * (--no-defer-think-grammar / defer-think-grammar: false opts out). */
     bool        defer_think_grammar = true;
+    /* OMNI-ONLY — DO NOT UPSTREAM: True when the chat template does NOT read `enable_thinking`,
+     * lacks `"none"`/`"off"` on its own effort ladder, and accepts `"low"` as a distinct level
+     * (e.g. Muse Glimmer 1.5 ATEM whose default is `"xhigh"`). When thinking is explicitly turned
+     * off, rendering with `reasoning_effort = "low"` avoids falling back to `"xhigh"`. */
+    bool        template_nothink_needs_low_effort = false;
 #endif
     /* --msg-boundary-ckpt: extract bounded chat message-boundary token offsets on /v1/chat/completions
      * for hybrid linear-state checkpoint placement. Default false. */
@@ -423,6 +428,31 @@ inline bool is_off_effort(const std::string& word) {
  * deployment's default without a server. */
 void apply_off_effort(const std::vector<std::string>& template_off, const std::string& word,
                       bool replace, ChatRenderOptions* opt);
+
+#ifdef RAD_OMNI_ONLY
+/* OMNI-ONLY — DO NOT UPSTREAM: True Zero-Thinking helpers for templates that do not emit a
+ * closed empty thought block when thinking is disabled (Muse Glimmer 1.5 ATEM and NemoChonk
+ * Mistral Tekken v15 `[THINK]`/`[/THINK]`). */
+bool probe_nothink_needs_low_effort(const IChatTemplate& chat);
+
+/* When thinking is explicitly disabled on a template probed to need `"low"` (does not read
+ * `enable_thinking`, lacks `"none"`/`"off"`, accepts `"low"` as a distinct effort), inject
+ * `reasoning_effort = "low"` for rendering when no caller effort was already set. */
+void apply_nothink_low_effort_fallback(const OaiLimits& lim, ChatRenderOptions* opt);
+
+/* When thinking is explicitly disabled (`!opt.enable_thinking && opt.add_generation_prompt &&
+ * opt.continue_final.empty()`), append a closed empty thought block onto `render->prompt` for:
+ *   - Muse Glimmer 1.5 (ATEM): ` to=self<|message|><|eom|><|start|>assistant` after trailing
+ *     `<|start|>assistant` (idempotent if already closed).
+ *   - NemoChonk (Mistral v15 `[THINK]`/`[/THINK]`): `[THINK][/THINK]` after trailing `[/INST]`
+ *     or `[/TOOL_RESULTS]` (idempotent if already closed).
+ * Leaves Qwen4, Qwen3.8, Gemma-4, GPT-OSS Harmony, and non-reasoning models 100% untouched.
+ * Returns the exact suffix appended (empty when nothing was appended). */
+std::string apply_universal_zero_thinking_suffix(const IChatTemplate* chat,
+                                                 const ITokenizer* tok,
+                                                 const ChatRenderOptions& opt,
+                                                 ChatRender* render);
+#endif
 
 /* What "none" and "minimal" do on this deployment, as a clause for the startup log and for the
  * 400 that lists the levels: they turn thinking off, or are the template's own levels. */
