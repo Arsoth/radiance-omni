@@ -532,6 +532,42 @@ TEST(mistrallarge5_vision_steps_encoder_and_scatter_passes) {
         native_encs(b);
         RadBuildCtx ctx = build_ctx();
         REQUIRE_EQ(mistrallarge5::declare(&b, plain.meta(), &ctx), RAD_OK);
+        /* Verify rad_kv_group_head_span recording & boundary validation on kv_gdp_state. */
+        rad_kvgroup gdp_g = 0;
+        for (size_t i = 0; i < b.kv_groups.size(); ++i) {
+            if (b.kv_groups[i].name == "kv_gdp_state") {
+                gdp_g = (rad_kvgroup)(i + 1);
+                CHECK_EQ(b.kv_groups[i].head_off, (int64_t)0);
+                CHECK_EQ(b.kv_groups[i].n_head_all, (int64_t)24);
+                CHECK_EQ(b.kv_groups[i].d.n_head_kv, (int64_t)24);
+            }
+        }
+        REQUIRE(gdp_g != 0);
+        CHECK_EQ(rad_kv_group_head_span(nullptr, gdp_g, 0, 24), (int)RAD_E_INVAL);
+        CHECK_EQ(rad_kv_group_head_span(&b, 0, 0, 24), (int)RAD_E_INVAL);
+        CHECK_EQ(rad_kv_group_head_span(&b, (rad_kvgroup)(b.kv_groups.size() + 1), 0, 24),
+                 (int)RAD_E_INVAL);
+        CHECK_EQ(rad_kv_group_head_span(&b, gdp_g, -1, 24), (int)RAD_E_INVAL);
+        CHECK_EQ(rad_kv_group_head_span(&b, gdp_g, 0, 0), (int)RAD_E_INVAL);
+        CHECK_EQ(rad_kv_group_head_span(&b, gdp_g, 1, 24), (int)RAD_E_INVAL);
+        CHECK_EQ(rad_kv_group_head_span(&b, gdp_g, INT64_MAX, 24), (int)RAD_E_INVAL);
+        /* TP=2 rank 1 records head_off=12, n_head_all=24 on kv_gdp_state. */
+        {
+            RadBuilder b2;
+            native_encs(b2);
+            RadBuildCtx ctx2 = build_ctx(1, 2);
+            REQUIRE_EQ(mistrallarge5::declare(&b2, plain.meta(), &ctx2), RAD_OK);
+            bool found_r1 = false;
+            for (const RecKV& k : b2.kv_groups) {
+                if (k.name == "kv_gdp_state") {
+                    found_r1 = true;
+                    CHECK_EQ(k.head_off, (int64_t)12);
+                    CHECK_EQ(k.n_head_all, (int64_t)24);
+                    CHECK_EQ(k.d.n_head_kv, (int64_t)12);
+                }
+            }
+            CHECK(found_r1);
+        }
         auto trunk = kit(b, {}, { 4 });
         std::vector<uint16_t> rows(3072, 0);
         std::vector<int32_t> at{ 1 };

@@ -588,8 +588,10 @@ TEST(state_edit_tracker_prefix_preempt_and_cast_route_gate) {
     };
 
     /* (A) Route-gated mode (`--state-edit-route-gate on`) with default routes:
-     * matches shipped `.omni` CAST names (`reason`, `agentic`) as well as `coding_math_reason`,
-     * leaving prose/neutral/tool_agent/abstained/unsteered bit-identical (`0.00 ms`). */
+     * matches shipped `.omni` CAST coding/math/reasoning/agentic names across all Tier-1 recurrent
+     * schemas (Qwen4: `reason`, `agentic`; NemoChonk/Muse: `coding_math_reason`, `agentic_tools`;
+     * Qwen3.8-27B/QFN: `code_tech`, `math_general`, `code_review`; Gemma-4 is pure attention and
+     * N/A), leaving all prose/neutral/IF/critical_review/abstained/unsteered routes bit-identical. */
     StateEditSeqTracker tr;
     tr.configure(/*route_gated=*/true, /*skip_nothink=*/true, Config{}.state_edit_routes);
 
@@ -662,6 +664,51 @@ TEST(state_edit_tracker_prefix_preempt_and_cast_route_gate) {
     tr.on_cast_route(110, 3);  /* tool_agent */
     CHECK(!tr.should_apply(110, true, true, true, false, route_names));
 
+    /* Shipped Qwen3.8-27B & Qwen3.8-Next-Flash 9-route `.omni` CAST schema:
+     * ONLY `code_tech`, `math_general`, `code_review` fire; all other 6 routes
+     * (including `neutral_strict` and `prose_creative`) stay strictly bit-identical. */
+    const std::vector<std::string> qwen38_routes = {
+        "code_tech", "math_general", "prose_creative", "critical_review", "code_review",
+        "structured_extraction", "professional_writing", "source_grounded", "neutral_strict"
+    };
+    const bool qwen38_want[9] = { true, true, false, false, true, false, false, false, false };
+    for (int32_t r = 0; r < 9; ++r) {
+        const uint64_t sid = 120 + (uint64_t)r;
+        tr.on_prefill_chunk(sid, 0, false);
+        tr.on_cast_route(sid, r);
+        CHECK_EQ(tr.should_apply(sid, true, true, true, false, qwen38_routes), qwen38_want[r]);
+        if (qwen38_want[r]) {
+            tr.mark_applied(sid);
+            CHECK(!tr.should_apply(sid, false, true, true, false, qwen38_routes));
+        }
+    }
+
+    /* Shipped NemoChonk-Nano-95B & Muse 1.5 4-route `.omni` CAST schema:
+     * `coding_math_reason` and `agentic_tools` fire; `prose_writing` and `neutral_qa` stay skipped. */
+    const std::vector<std::string> nemochonk_routes = {
+        "coding_math_reason", "agentic_tools", "prose_writing", "neutral_qa"
+    };
+    const bool nemochonk_want[4] = { true, true, false, false };
+    for (int32_t r = 0; r < 4; ++r) {
+        const uint64_t sid = 140 + (uint64_t)r;
+        tr.on_prefill_chunk(sid, 0, false);
+        tr.on_cast_route(sid, r);
+        CHECK_EQ(tr.should_apply(sid, true, true, true, false, nemochonk_routes), nemochonk_want[r]);
+    }
+
+    /* Shipped Qwen4-35B-A3B 7-route `.omni` CAST schema:
+     * `reason` and `agentic` fire; `explain`, `neutral`, `prose_de`, `prose_en`, `eval_verify` stay skipped. */
+    const std::vector<std::string> qwen4_routes = {
+        "reason", "agentic", "explain", "neutral", "prose_de", "prose_en", "eval_verify"
+    };
+    const bool qwen4_want[7] = { true, true, false, false, false, false, false };
+    for (int32_t r = 0; r < 7; ++r) {
+        const uint64_t sid = 150 + (uint64_t)r;
+        tr.on_prefill_chunk(sid, 0, false);
+        tr.on_cast_route(sid, r);
+        CHECK_EQ(tr.should_apply(sid, true, true, true, false, qwen4_routes), qwen4_want[r]);
+    }
+
     /* (B) LPTune As-Is mode (`--state-edit-route-gate off`): fires on every live sequence once. */
     StateEditSeqTracker tr_asis;
     tr_asis.configure(/*route_gated=*/false, /*skip_nothink=*/false, "");
@@ -686,7 +733,8 @@ TEST(state_edit_cli_flags_and_defaults) {
     CHECK(c.state_edit_path.empty());
     CHECK(std::fabs(c.state_edit_scale - 1.0f) < 1e-6f);
     CHECK(!c.state_edit_route_gate);
-    CHECK_EQ(c.state_edit_routes, std::string("reason,agentic,coding_math_reason"));
+    CHECK_EQ(c.state_edit_routes,
+             std::string("reason,agentic,coding_math_reason,agentic_tools,code_tech,math_general,code_review"));
     CHECK(!c.state_edit_skip_nothink);
 
     const char* argv_ok[] = {
