@@ -997,8 +997,7 @@ int rad_win_rename(const char* oldpath, const char* newpath) {
         std::vector<uint8_t> buf(sizeof(FILE_RENAME_INFO) + name_bytes, 0);
         auto* fri = reinterpret_cast<FILE_RENAME_INFO*>(buf.data());
         fri->Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS |
-                     FILE_RENAME_FLAG_POSIX_SEMANTICS |
-                     FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE;
+                     FILE_RENAME_FLAG_POSIX_SEMANTICS;
         fri->RootDirectory  = nullptr;
         fri->FileNameLength = static_cast<DWORD>(name_bytes);
         std::memcpy(fri->FileName, wn.data(), name_bytes);
@@ -1008,7 +1007,19 @@ int rad_win_rename(const char* oldpath, const char* newpath) {
         if (ok) return 0;
     }
     if (!MoveFileExW(wo.c_str(), wn.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        errno = win_err_to_errno(GetLastError());
+        DWORD err = GetLastError();
+        if (err == ERROR_ACCESS_DENIED) {
+            const DWORD dst_attr = GetFileAttributesW(wn.c_str());
+            if (dst_attr != INVALID_FILE_ATTRIBUTES && (dst_attr & FILE_ATTRIBUTE_READONLY)) {
+                SetFileAttributesW(wn.c_str(), dst_attr & ~FILE_ATTRIBUTE_READONLY);
+                if (MoveFileExW(wo.c_str(), wn.c_str(),
+                                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                    return 0;
+                }
+                err = GetLastError();
+            }
+        }
+        errno = win_err_to_errno(err);
         return -1;
     }
     return 0;
