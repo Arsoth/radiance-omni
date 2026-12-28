@@ -77,11 +77,13 @@ typedef unsigned int mode_t;
 
 #ifndef _DEV_T_DEFINED
 #define _DEV_T_DEFINED
+typedef unsigned int _dev_t;
 typedef uint64_t dev_t;
 #endif
 
 #ifndef _INO_T_DEFINED
 #define _INO_T_DEFINED
+typedef unsigned short _ino_t;
 typedef uint64_t ino_t;
 #endif
 
