@@ -22,6 +22,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#ifdef _WIN32
+#include <functional>
+#endif
 #include <deque>
 #include <initializer_list>
 #include <iosfwd>
