@@ -88,6 +88,7 @@ function(_rad_win_extract_host_exports out_var)
     "${CMAKE_SOURCE_DIR}/abi/rad_device.h"
     "${CMAKE_SOURCE_DIR}/kernelcommon/npack/npack_runtime_view.h")
 
+  string(ASCII 1 _rad_sentinel)
   set(_all_syms "")
   foreach(_hdr IN LISTS _headers)
     if(NOT EXISTS "${_hdr}")
@@ -95,9 +96,9 @@ function(_rad_win_extract_host_exports out_var)
     endif()
     file(READ "${_hdr}" _txt)
     # 1. Strip /* ... */ block comments (using sentinel so non-greedy matching is exact in CMake).
-    string(REPLACE "\x01" "" _txt "${_txt}")
-    string(REPLACE "*/" "\x01" _txt "${_txt}")
-    string(REGEX REPLACE "/\\*[^\x01]*\x01" " " _txt "${_txt}")
+    string(REPLACE "${_rad_sentinel}" "" _txt "${_txt}")
+    string(REPLACE "*/" "${_rad_sentinel}" _txt "${_txt}")
+    string(REGEX REPLACE "/\\*[^${_rad_sentinel}]*${_rad_sentinel}" " " _txt "${_txt}")
     # 2. Strip // line comments.
     string(REGEX REPLACE "//[^\n]*" "" _txt "${_txt}")
     # 3. Join line continuations and drop preprocessor lines (#...).

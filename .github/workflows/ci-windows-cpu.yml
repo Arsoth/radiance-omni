@@ -2,7 +2,7 @@ name: Windows CPU CI (Clang + Ninja)
 
 on:
   push:
-    branches: [ main, 'feat/v340-windows-port*' ]
+    branches: [ main ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
