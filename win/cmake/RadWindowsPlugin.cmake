@@ -46,9 +46,10 @@ function(rad_win_find_openmp)
 
   if(TARGET OpenMP::OpenMP_CXX)
     # Strip any MSVC OpenMP 2.0 include dir that FindOpenMP may have attached, and use LLVM's.
+    # Language-gate to C/CXX/HIP so nvcc (-ccbin cl.exe) never sees Clang's resource dir (vadefs.h #include_next).
     if(_rad_omp_inc)
       set_target_properties(OpenMP::OpenMP_CXX PROPERTIES
-        INTERFACE_INCLUDE_DIRECTORIES "${_rad_omp_inc}")
+        INTERFACE_INCLUDE_DIRECTORIES "$<$<COMPILE_LANGUAGE:C,CXX,HIP>:${_rad_omp_inc}>")
     endif()
     # Try to find libomp.dll beside the found libomp.lib for runtime staging.
     if(NOT RAD_WIN_LIBOMP_DLL)
@@ -84,9 +85,10 @@ function(rad_win_find_openmp)
     set_target_properties(OpenMP::OpenMP_CXX PROPERTIES
       IMPORTED_LOCATION "${_rad_omp_lib}"
       INTERFACE_COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CXX>:-fopenmp>")
+    # Language-gate to C/CXX/HIP so nvcc (-ccbin cl.exe) never sees Clang's resource dir (vadefs.h #include_next).
     if(_rad_omp_inc)
       set_target_properties(OpenMP::OpenMP_CXX PROPERTIES
-        INTERFACE_INCLUDE_DIRECTORIES "${_rad_omp_inc}")
+        INTERFACE_INCLUDE_DIRECTORIES "$<$<COMPILE_LANGUAGE:C,CXX,HIP>:${_rad_omp_inc}>")
     endif()
     set(OpenMP_CXX_FOUND TRUE CACHE BOOL "Found VS LLVM OpenMP" FORCE)
     if(_rad_omp_dll)
@@ -120,6 +122,48 @@ endfunction()
 rad_win_find_openmp()
 rad_win_find_builtins()
 
+# Enable CUDA (nvcc -ccbin cl.exe) without letting CMake's Platform/Windows-MSVC.cmake
+# clobber Clang GNU driver link variables (CMAKE_LINK_LIBRARY_FLAG, CMAKE_LINK_LIBRARY_SUFFIX,
+# CMAKE_LIBRARY_PATH_FLAG, CMAKE_LINK_DEF_FILE_FLAG).
+macro(rad_win_enable_cuda)
+  if(WIN32)
+    if(NOT DEFINED CMAKE_CUDA_HOST_COMPILER OR NOT CMAKE_CUDA_HOST_COMPILER)
+      find_program(_rad_win_msvc_cl cl)
+      if(_rad_win_msvc_cl)
+        set(CMAKE_CUDA_HOST_COMPILER "${_rad_win_msvc_cl}" CACHE FILEPATH
+            "CUDA host compiler (MSVC cl.exe)" FORCE)
+        message(STATUS "radiance(win): using CUDA host compiler ${CMAKE_CUDA_HOST_COMPILER}")
+      endif()
+    endif()
+    foreach(_rad_var IN ITEMS
+        CMAKE_LIBRARY_PATH_FLAG
+        CMAKE_LINK_LIBRARY_FLAG
+        CMAKE_LINK_LIBRARY_SUFFIX
+        CMAKE_LINK_DEF_FILE_FLAG)
+      if(DEFINED ${_rad_var})
+        set(_rad_had_${_rad_var} TRUE)
+        set(_rad_saved_${_rad_var} "${${_rad_var}}")
+      else()
+        set(_rad_had_${_rad_var} FALSE)
+      endif()
+    endforeach()
+  endif()
+  enable_language(CUDA)
+  if(WIN32)
+    foreach(_rad_var IN ITEMS
+        CMAKE_LIBRARY_PATH_FLAG
+        CMAKE_LINK_LIBRARY_FLAG
+        CMAKE_LINK_LIBRARY_SUFFIX
+        CMAKE_LINK_DEF_FILE_FLAG)
+      if(_rad_had_${_rad_var})
+        set(${_rad_var} "${_rad_saved_${_rad_var}}")
+      else()
+        unset(${_rad_var})
+      endif()
+    endforeach()
+  endif()
+endmacro()
+
 # Apply Windows plugin DLL configuration:
 #   - Export all plugin entry points cleanly without modifying abi/ headers.
 #   - Delay-load virtual `radiance_host.dll` redirected to the host `.exe` by rad_delayload_hook.cpp.
@@ -144,7 +188,7 @@ function(rad_win_plugin tgt kind)
     ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/plugin_implibs/${kind}")
 
   if(TARGET radiance::host_imports)
-    target_link_libraries(${tgt} PRIVATE radiance::host_imports delayimp.lib)
+    target_link_libraries(${tgt} PRIVATE radiance::host_imports delayimp)
     target_link_options(${tgt} PRIVATE "-Wl,/DELAYLOAD:radiance_host.dll")
   endif()
   if(TARGET radiance::win_compat)

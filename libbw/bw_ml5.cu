@@ -1195,10 +1195,7 @@ static std::atomic<int> g_gdp_smem_hi[64];
 
 static inline bool ml5_mul_ok(int64_t a, int64_t b, int64_t* out) {
     if (a <= 0 || b <= 0) return false;
-    const __int128 prod = static_cast<__int128>(a) * static_cast<__int128>(b);
-    if (prod > static_cast<__int128>(INT64_MAX)) return false;
-    *out = static_cast<int64_t>(prod);
-    return true;
+    return !bw::bw_checked_mul_i64(a, b, out);
 }
 
 static int gdp_launch_common(const RadArgs* a, RadStream s, int acc_at, bool verify, bool anchor) {

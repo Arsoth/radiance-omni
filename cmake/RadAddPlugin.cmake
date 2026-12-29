@@ -283,10 +283,15 @@ function(rad_cudafy tgt)
     CUDA_ARCHITECTURES "${_rad_cuda_arches}"
     CUDA_SEPARABLE_COMPILATION OFF)
   target_compile_definitions(${tgt} PRIVATE RAD_CUDA_HAS_SM120_PTX=${_rad_has_sm120_ptx})
+  if(WIN32)
+    set(_rad_cuda_host_fp "-Xcompiler=/fp:precise")
+  else()
+    set(_rad_cuda_host_fp "-Xcompiler=-ffp-contract=off,-fno-fast-math")
+  endif()
   target_compile_options(${tgt} PRIVATE
     $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CONFIG:Debug>>:-O0;-g>
     $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CONFIG:Debug>>>:-O3>
-    $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--ftz=false;--prec-div=true;--prec-sqrt=true;-Xcompiler=-ffp-contract=off,-fno-fast-math>)
+    $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--ftz=false;--prec-div=true;--prec-sqrt=true;${_rad_cuda_host_fp}>)
   target_link_libraries(${tgt} PRIVATE CUDA::cudart)
 endfunction()
 

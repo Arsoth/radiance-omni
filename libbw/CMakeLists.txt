@@ -23,7 +23,11 @@ if(NOT COMMAND rad_add_plugin)
           "CUDA target architectures inherited from radiance SDK" FORCE)
     endif()
   endif()
-  enable_language(CUDA)
+  if(WIN32 AND COMMAND rad_win_enable_cuda)
+    rad_win_enable_cuda()
+  else()
+    enable_language(CUDA)
+  endif()
   set(RAD_CUDA_FOUND ON)
 endif()
 
@@ -37,7 +41,7 @@ set(BW_HOST_SRCS
 )
 set_source_files_properties(
   ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/ktqimport/common/ktq_hpack.c
-  PROPERTIES COMPILE_OPTIONS "-std=c99;-ffp-contract=off;-fno-fast-math")
+  PROPERTIES COMPILE_OPTIONS "$<$<NOT:$<C_COMPILER_ID:MSVC>>:-std=c99;-ffp-contract=off;-fno-fast-math>")
 
 set(BW_KTQ_INCLUDES
   ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/ktqimport/include
@@ -51,7 +55,7 @@ set(BW_KTQ_ORACLE_SRCS
   ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/ktqimport/common/ktq_hpack.c
 )
 set_source_files_properties(${BW_KTQ_ORACLE_SRCS} PROPERTIES
-  COMPILE_OPTIONS "-std=c99;-ffp-contract=off;-fno-fast-math")
+  COMPILE_OPTIONS "$<$<NOT:$<C_COMPILER_ID:MSVC>>:-std=c99;-ffp-contract=off;-fno-fast-math>")
 
 set(BW_CUDA_SRCS
   bw_arch_caps.cu
@@ -107,7 +111,11 @@ if(RAD_CUDA_FOUND)
   # CMAKE_CUDA_ARCHITECTURES list embeds compute_120+ PTX (never "120-real" / "120a-real" alone).
   rad_cuda_has_sm120_ptx(_bw_has_sm120_ptx "${CMAKE_CUDA_ARCHITECTURES}")
 
-  add_library(libbw MODULE ${BW_HOST_SRCS} ${BW_CUDA_SRCS})
+  if(WIN32)
+    add_library(libbw SHARED ${BW_HOST_SRCS} ${BW_CUDA_SRCS})
+  else()
+    add_library(libbw MODULE ${BW_HOST_SRCS} ${BW_CUDA_SRCS})
+  endif()
   target_link_libraries(libbw PRIVATE radiance::abi CUDA::cudart CUDA::cublasLt Threads::Threads)
   target_compile_definitions(libbw PRIVATE
     RAD_HAVE_CUDA=1
@@ -121,6 +129,9 @@ if(RAD_CUDA_FOUND)
     CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}"
     CUDA_SEPARABLE_COMPILATION OFF
     LIBRARY_OUTPUT_DIRECTORY ${RAD_PLUGIN_OUT}/kernels)
+  if(WIN32)
+    rad_win_plugin(libbw kernels)
+  endif()
   # Preserve Radiance's cross-rank determinism policy (--fmad=false, IEEE-754 div/sqrt/ftz);
   # hot GEMM/quant loops use explicit fmaf() where FMA is desired.
   target_compile_options(libbw PRIVATE
@@ -129,7 +140,11 @@ if(RAD_CUDA_FOUND)
   set_source_files_properties(bw_spechub.cu PROPERTIES
     COMPILE_OPTIONS "--fmad=false;--ftz=false;--prec-div=true;--prec-sqrt=true")
 
-  install(TARGETS libbw LIBRARY DESTINATION ${CMAKE_INSTALL_DATADIR}/radiance/kernels)
+  if(WIN32)
+    install(FILES $<TARGET_FILE:libbw> DESTINATION ${CMAKE_INSTALL_DATADIR}/radiance/kernels)
+  else()
+    install(TARGETS libbw LIBRARY DESTINATION ${CMAKE_INSTALL_DATADIR}/radiance/kernels)
+  endif()
 
   # Parity selftest comparing libbw directly against libref on live Blackwell hardware.
   add_executable(bw_selftest bw_selftest.cpp ${BW_KTQ_ORACLE_SRCS})
@@ -148,7 +163,11 @@ else()
   # tests/kernel_schema_sync.sh and tools/ops_doc_check.sh verify 0 schema disagreements on CPU).
   if(RAD_BUILD_TESTS)
     find_package(Threads REQUIRED)
-    add_library(bw_schema_probe MODULE ${BW_HOST_SRCS} bw_stubs.cpp)
+    if(WIN32)
+      add_library(bw_schema_probe SHARED ${BW_HOST_SRCS} bw_stubs.cpp)
+    else()
+      add_library(bw_schema_probe MODULE ${BW_HOST_SRCS} bw_stubs.cpp)
+    endif()
     target_link_libraries(bw_schema_probe PRIVATE radiance::abi Threads::Threads)
     target_include_directories(bw_schema_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../plugin/spechub ${BW_KTQ_INCLUDES})
     file(MAKE_DIRECTORY ${RAD_PLUGIN_OUT}/testkernels/bwprobe)
@@ -156,6 +175,9 @@ else()
       PREFIX ""
       OUTPUT_NAME "bw_schema_probe"
       LIBRARY_OUTPUT_DIRECTORY ${RAD_PLUGIN_OUT}/testkernels/bwprobe)
+    if(WIN32)
+      rad_win_plugin(bw_schema_probe testkernels/bwprobe)
+    endif()
 
     # Also build bw_selftest in CPU-only mode so `--cpu-dry-run` validates every libref call,
     # buffer size, and expected-value assertion locally without a GPU.

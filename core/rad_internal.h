@@ -22,10 +22,16 @@ namespace rad {
 /* Normal operation is a few lines. Everything verbose is off by default (spec §16). */
 enum class Log { Error = 0, Warn = 1, Info = 2, Debug = 3, Trace = 4 };
 
+#if defined(__GNUC__) || defined(__clang__)
+#define RAD_FMT_PRINTF(a, b) __attribute__((format(printf, a, b)))
+#else
+#define RAD_FMT_PRINTF(a, b)
+#endif
+
 void log_set_level(Log l);
 Log  log_level();
 void log_emit(Log l, const char* file, int line, const char* fmt, ...)
-     __attribute__((format(printf, 4, 5)));
+     RAD_FMT_PRINTF(4, 5);
 /* rad_mono_ns of the last line written at any level; StallWatch reads it as progress. 0 before
  * the first. */
 uint64_t log_last_line_ns();
@@ -139,10 +145,10 @@ private:
 
 /* An unrecoverable condition: a device fault, a corrupt container, an invariant broken. Prints
  * and exits non-zero rather than serving from a wedged queue (spec §17). */
-[[noreturn]] void fatal(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+[[noreturn]] void fatal(const char* fmt, ...) RAD_FMT_PRINTF(1, 2);
 
 /* ------------------------------------------------------------------ small helpers */
-std::string fmt(const char* f, ...) __attribute__((format(printf, 1, 2)));
+std::string fmt(const char* f, ...) RAD_FMT_PRINTF(1, 2);
 
 inline int64_t align_up(int64_t v, int64_t a) { return (v + a - 1) / a * a; }
 

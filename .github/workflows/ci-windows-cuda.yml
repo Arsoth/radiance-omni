@@ -1,0 +1,312 @@
+name: Windows CUDA 12.8 CI (Clang + NVCC + Ninja)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows-cuda:
+    name: Windows 11 x64 CUDA 12.8 (sm_89;sm_120, Clang + NVCC + Ninja)
+    runs-on: windows-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Initialize MSVC x64 developer environment (v143 14.44 toolset for CUDA 12.8 + SDK + UCRT)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+          # Pin v143 (14.44 / _MSC_VER 1944): CUDA 12.8.1 officially supports VS 2022 v143,
+          # whereas VS 18's default 14.52 (_MSC_VER 1952) crashes CUDA 12.8 cudafe++ (0xC0000005).
+          toolset: '14.44'
+
+      - name: Install NVIDIA CUDA Toolkit 12.8.1 (nvcc + cudart + cublas)
+        uses: Jimver/cuda-toolkit@v0.2.36
+        id: cuda-toolkit
+        with:
+          cuda: '12.8.1'
+          method: 'network'
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev"]'
+
+      - name: Locate pre-installed VS LLVM Clang, Ninja, MSVC cl.exe, and CUDA 12.8
+        shell: pwsh
+        env:
+          CUDA_TOOLKIT_PATH: ${{ steps.cuda-toolkit.outputs.CUDA_PATH }}
+        run: |
+          $llvmDirs = @()
+          if ($env:llvmX64) { $llvmDirs += $env:llvmX64 }
+          $llvmDirs += @(
+            "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\Llvm\x64\bin",
+            "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\x64\bin",
+            "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\Llvm\x64\bin",
+            "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin",
+            "C:\Program Files\LLVM\bin"
+          )
+          $llvmBin = $llvmDirs | Where-Object { $_ -and (Test-Path (Join-Path $_ "clang++.exe")) } | Select-Object -First 1
+          if (-not $llvmBin) {
+            throw "Could not find pre-installed VS LLVM clang++.exe"
+          }
+          Write-Host "Using LLVM bin: $llvmBin"
+          "$llvmBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+          $cudaPath = $env:CUDA_TOOLKIT_PATH
+          if (-not $cudaPath) { $cudaPath = $env:CUDA_PATH }
+          if (-not $cudaPath -or -not (Test-Path (Join-Path $cudaPath "bin\nvcc.exe"))) {
+            throw "Could not find nvcc.exe under CUDA_PATH='$cudaPath'"
+          }
+          $cudaBin = Join-Path $cudaPath "bin"
+          Write-Host "Using CUDA bin: $cudaBin"
+          "$cudaBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          $clPath = (Get-Command cl.exe -ErrorAction Stop).Source
+          Write-Host "Using MSVC cl.exe: $clPath"
+          $clVerOut = (& $clPath 2>&1 | Out-String)
+          Write-Host $clVerOut
+          # CUDA 12.8.1 host_config.h caps _MSC_VER < 1950 (VS 2022). On VS 18+ (19.50+),
+          # pass -allow-unsupported-compiler to nvcc cleanly.
+          # Parallelize multi-arch (sm_89 + sm_120) nvcc codegen across 2 threads per TU.
+          $extraCudaFlags = "--threads 2"
+          if ($clVerOut -match "Version\s+(\d+)\.(\d+)") {
+            $clMaj = [int]$Matches[1]
+            $clMin = [int]$Matches[2]
+            if ($clMaj -gt 19 -or ($clMaj -eq 19 -and $clMin -ge 50)) {
+              Write-Host "Detected MSVC $clMaj.$clMin (>= 19.50); enabling -allow-unsupported-compiler for CUDA 12.8"
+              $extraCudaFlags = "$extraCudaFlags -allow-unsupported-compiler"
+            }
+          }
+          "RAD_EXTRA_CUDA_FLAGS=$extraCudaFlags" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          & (Join-Path $llvmBin "clang++.exe") --version
+          & (Join-Path $llvmBin "lld-link.exe") --version
+          & (Join-Path $cudaBin "nvcc.exe") --version
+          ninja --version
+          cmake --version
+
+      - name: Configure CMake (CUDA 12.8 sm_89;sm_120, Clang host + NVCC cl.exe, RAD_OMNI_ONLY=ON)
+        shell: pwsh
+        run: |
+          $cmakeArgs = @(
+            "-S", ".",
+            "-B", "build",
+            "-G", "Ninja",
+            "-DCMAKE_C_COMPILER=clang",
+            "-DCMAKE_CXX_COMPILER=clang++",
+            "-DCMAKE_LINKER=lld-link",
+            "-DCMAKE_CUDA_COMPILER=nvcc",
+            "-DCMAKE_CUDA_HOST_COMPILER=cl",
+            "-DCMAKE_CUDA_ARCHITECTURES=89-real;120-real;120-virtual",
+            "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
+            "-DRAD_WITH_CUDA=ON",
+            "-DRAD_WITH_HIP=OFF",
+            "-DRAD_WITH_FFMPEG=OFF",
+            "-DRAD_OMNI_ONLY=ON",
+            "-DRAD_BUILD_TESTS=ON"
+          )
+          if ($env:RAD_EXTRA_CUDA_FLAGS) {
+            $cmakeArgs += "-DCMAKE_CUDA_FLAGS=$($env:RAD_EXTRA_CUDA_FLAGS)"
+          }
+          cmake @cmakeArgs
+
+      - name: Build radiance.exe, libbw.dll, bw_selftest.exe, libref.dll, libavx.dll, libquant.dll, and arch plugins
+        shell: pwsh
+        run: |
+          cmake --build build --parallel --target `
+            radiance `
+            libbw `
+            bw_selftest `
+            libref `
+            libavx `
+            libquant `
+            spechub `
+            glm `
+            qwen35_bf16 `
+            qwen35_fp8 `
+            qwen4exp_fp8 `
+            gemma4_bf16 `
+            llama_fp8 `
+            rad-info `
+            omni-pack `
+            rad-schemas `
+            cos_exec_cli
+
+      - name: Verify staged CUDA redistributable DLLs and PE exports / delay-imports
+        shell: pwsh
+        run: |
+          # 1. Verify EULA Attachment A CUDA DLLs + libomp.dll are staged beside radiance.exe
+          #    and NEVER inside radiance_home\kernels\ (which loader.cpp scans as kernel plugins).
+          $requiredDlls = @("cudart64_12.dll", "cublasLt64_12.dll", "cublas64_12.dll", "libomp.dll")
+          foreach ($dll in $requiredDlls) {
+            $inBin = Join-Path "build\bin" $dll
+            if (-not (Test-Path $inBin)) {
+              throw "Missing required staged runtime DLL: $inBin"
+            }
+            $inKernels = Join-Path "build\radiance_home\kernels" $dll
+            if (Test-Path $inKernels) {
+              throw "Non-plugin runtime DLL must not be placed in kernels/: $inKernels"
+            }
+          }
+          Write-Host "Staged runtime DLL placement verified!"
+
+          # 2. Inspect libbw.dll PE exports, imports, and delay-imports using dumpbin.
+          $libbw = (Resolve-Path "build\radiance_home\kernels\libbw.dll").Path
+          $exportsOut = (& dumpbin /EXPORTS $libbw 2>&1 | Out-String)
+          $requiredExports = @(
+            "rad_plugin_abi_version",
+            "rad_plugin_abi_layout",
+            "rad_plugin_info",
+            "rad_plugin_open",
+            "rad_plugin_close",
+            "rad_plugin_freed",
+            "rad_kernel_schema_count",
+            "rad_kernel_schema_at",
+            "rad_kernel_count",
+            "rad_kernel_at"
+          )
+          foreach ($sym in $requiredExports) {
+            if ($exportsOut -notmatch "\b$sym\b") {
+              throw "libbw.dll missing required PE export: $sym"
+            }
+          }
+          if ($exportsOut -notmatch "([0-9A-Fa-f]+)\s+number of names") {
+            throw "dumpbin /EXPORTS output did not contain 'number of names' header for libbw.dll"
+          }
+          $nExports = [Convert]::ToInt32($Matches[1], 16)
+          Write-Host "libbw.dll PE export count: $nExports (0x$($Matches[1]))"
+          if ($nExports -le 0 -or $nExports -ge 65535) {
+            throw "libbw.dll invalid/overflow PE export count ($nExports)"
+          }
+
+          $libbwDeps = (& dumpbin /DEPENDENTS $libbw 2>&1 | Out-String)
+          $libbwRegDeps = ($libbwDeps -split "(?i)Image has the following delay load dependencies:")[0]
+          if ($libbwRegDeps -match "(?i)radiance_host\.dll") {
+            throw "libbw.dll has a non-delayed import on virtual radiance_host.dll!"
+          }
+          if ($libbwDeps -match "(?i)nvcuda\.dll") {
+            throw "libbw.dll directly links nvcuda.dll (must stay loadable on driver-free hosts)!"
+          }
+          if ($libbwRegDeps -notmatch "(?i)cudart64_12\.dll" -or $libbwRegDeps -notmatch "(?i)cublasLt64_12\.dll") {
+            throw "libbw.dll missing expected CUDA 12 runtime DLL imports (cudart64_12.dll / cublasLt64_12.dll)"
+          }
+
+          # 3. Verify radiance.exe exports and PE regular vs delay-import separation matching loader.cpp.
+          $radExe = (Resolve-Path "build\bin\radiance.exe").Path
+          $exeExportsOut = (& dumpbin /EXPORTS $radExe 2>&1 | Out-String)
+          foreach ($dllPath in @(
+            $libbw,
+            (Resolve-Path "build\radiance_home\quantizers\libquant.dll").Path,
+            (Resolve-Path "build\radiance_home\architectures\qwen4exp_fp8.dll").Path
+          )) {
+            $depOut = (& dumpbin /DEPENDENTS $dllPath 2>&1 | Out-String)
+            Write-Host "=== Dependents of $(Split-Path -Leaf $dllPath) ==="
+            Write-Host $depOut
+            # Split regular dependencies from delay-load dependencies (dumpbin /IMPORTS prints both!).
+            $regSection = ($depOut -split "(?i)Image has the following delay load dependencies:")[0]
+            if ($regSection -match "(?i)radiance_host\.dll") {
+              throw "$dllPath has a non-delayed import on virtual radiance_host.dll!"
+            }
+          }
+          $archDepOut = (& dumpbin /DEPENDENTS (Resolve-Path "build\radiance_home\architectures\qwen4exp_fp8.dll").Path 2>&1 | Out-String)
+          $archDelayParts = $archDepOut -split "(?i)Image has the following delay load dependencies:"
+          if ($archDelayParts.Count -lt 2 -or $archDelayParts[1] -notmatch "(?i)radiance_host\.dll") {
+            throw "qwen4exp_fp8.dll missing expected delay-load dependency on radiance_host.dll"
+          }
+          if ($exeExportsOut -notmatch "\brad_dev_alloc\b") {
+            throw "radiance.exe missing expected host ABI export rad_dev_alloc"
+          }
+          Write-Host "PE export and delay-import verification passed!"
+
+      - name: Verify rad-schemas.exe libbw.dll (0 disagreements vs libref.dll) and radiance.exe --help (CUDA/LLVM stripped from PATH)
+        shell: pwsh
+        run: |
+          # Strip CUDA Toolkit and LLVM dirs from PATH to prove our staged bin\ DLLs are self-contained.
+          $env:PATH = (($env:PATH -split ';') | Where-Object { $_ -and $_ -notmatch "(?i)(NVIDIA GPU Computing Toolkit|\\Llvm\\)" }) -join ';'
+          $env:RADIANCE_HOME = (Resolve-Path "build\radiance_home").Path
+          .\build\bin\radiance.exe --help > $null
+          if ($LASTEXITCODE -ne 0) {
+            throw "radiance.exe --help failed with exit code $LASTEXITCODE"
+          }
+          $bwSchemas = (& .\build\bin\rad-schemas.exe .\build\radiance_home\kernels\libbw.dll 2>&1)
+          if ($LASTEXITCODE -ne 0) {
+            $bwSchemas | ForEach-Object { Write-Host $_ }
+            throw "rad-schemas.exe libbw.dll failed with exit code $LASTEXITCODE"
+          }
+          $diffOut = (& .\build\bin\rad-schemas.exe .\build\radiance_home\kernels\libbw.dll .\build\radiance_home\kernels\libref.dll 2>&1)
+          if ($LASTEXITCODE -ne 0) {
+            $diffOut | ForEach-Object { Write-Host $_ }
+            throw "rad-schemas.exe libbw.dll libref.dll reported schema disagreement (exit $LASTEXITCODE)"
+          }
+          $bwLines = ($bwSchemas | Measure-Object).Count
+          Write-Host "rad-schemas.exe libbw.dll vs libref.dll succeeded ($bwLines lines, 0 schema disagreements)!"
+
+      - name: Run bw_selftest.exe --catalogue-only and --cpu-dry-run (100% pass gate, CUDA/LLVM stripped from PATH)
+        shell: pwsh
+        run: |
+          # Strip CUDA Toolkit and LLVM dirs from PATH to prove staged bin\ DLLs load standalone on driver-free hosts.
+          $env:PATH = (($env:PATH -split ';') | Where-Object { $_ -and $_ -notmatch "(?i)(NVIDIA GPU Computing Toolkit|\\Llvm\\)" }) -join ';'
+          $catOut = (& .\build\bin\bw_selftest.exe --catalogue-only .\build\radiance_home\kernels\libbw.dll 2>&1)
+          $catExit = $LASTEXITCODE
+          $catOut | ForEach-Object { Write-Host $_ }
+          if ($catExit -ne 0) {
+            throw "bw_selftest.exe --catalogue-only failed (exit $catExit)"
+          }
+          $catText = ($catOut -join "`n")
+          if ($catText -notmatch "target=.*sm_89" -or $catText -notmatch "target=.*sm_120" -or $catText -notmatch "target=.*compute_120") {
+            throw "bw_selftest.exe --catalogue-only did not report expected targets (sm_89 sm_120 compute_120)"
+          }
+
+          $dryOut = (& .\build\bin\bw_selftest.exe --cpu-dry-run .\build\radiance_home\kernels\libbw.dll .\build\radiance_home\kernels\libref.dll 2>&1)
+          $dryExit = $LASTEXITCODE
+          $dryOut | Select-Object -Last 40 | ForEach-Object { Write-Host $_ }
+          if ($dryExit -ne 0) {
+            $dryOut | Where-Object { $_ -match "FAIL" } | ForEach-Object { Write-Host $_ }
+            throw "bw_selftest.exe --cpu-dry-run failed (exit $dryExit)"
+          }
+          $dryText = ($dryOut -join "`n")
+          if ($dryText -notmatch "summary:\s*(\d+)\s+passed,\s*0\s+failed") {
+            throw "bw_selftest.exe --cpu-dry-run did not report 0 failures"
+          }
+          $nPassed = [int]$Matches[1]
+          if ($nPassed -lt 600) {
+            throw "bw_selftest.exe --cpu-dry-run passed count unexpectedly low: $nPassed"
+          }
+          Write-Host "bw_selftest.exe --cpu-dry-run PASSED: $nPassed passed, 0 failed!"
+
+      - name: Stage Windows CUDA smoke-test bundle for live L4 (sm_89) / RTX 5090 (sm_120) testing
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "radiance-win64-cuda12-smoke"
+          New-Item -ItemType Directory -Force -Path `
+            (Join-Path $stage "bin"), `
+            (Join-Path $stage "share\radiance\kernels"), `
+            (Join-Path $stage "share\radiance\quantizers"), `
+            (Join-Path $stage "share\radiance\architectures") | Out-Null
+
+          Copy-Item build\bin\radiance.exe, build\bin\bw_selftest.exe, build\bin\rad-schemas.exe, build\bin\rad-info.exe, build\bin\*.dll `
+            (Join-Path $stage "bin")
+          Copy-Item build\radiance_home\kernels\libbw.dll, build\radiance_home\kernels\libref.dll, build\radiance_home\kernels\libavx.dll `
+            (Join-Path $stage "share\radiance\kernels")
+          Copy-Item build\radiance_home\quantizers\libquant.dll `
+            (Join-Path $stage "share\radiance\quantizers")
+          Copy-Item build\radiance_home\architectures\*.dll `
+            (Join-Path $stage "share\radiance\architectures")
+
+      - name: Upload Windows CUDA smoke-test artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: radiance-win64-cuda12-smoke
+          path: ${{ runner.temp }}\radiance-win64-cuda12-smoke
+          retention-days: 7
+          if-no-files-found: error

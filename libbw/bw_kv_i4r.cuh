@@ -23,7 +23,51 @@
 #pragma once
 
 #include "bw_common.cuh"
+
+/* MSVC host compiler (nvcc -ccbin cl.exe on Windows) lacks GCC/Clang __atomic_* builtins used
+ * by abi/rad_kv_i4r.h::rad_kv_i4r_rot_mask(). Provide a scoped x86-64 shim without touching abi/. */
+#if defined(_MSC_VER) && !defined(__clang__) && !defined(__atomic_load_n)
+#if !defined(_M_X64) && !defined(_M_AMD64)
+#error "bw_kv_i4r.cuh MSVC atomic shim requires x86-64 TSO memory ordering"
+#endif
+#include <intrin.h>
+#define BW_MSVC_DEFINED_ATOMIC_SHIM 1
+#ifndef __ATOMIC_RELAXED
+#define BW_MSVC_DEFINED_ATOMIC_ORDERS 1
+#define __ATOMIC_RELAXED 0
+#define __ATOMIC_ACQUIRE 2
+#define __ATOMIC_RELEASE 3
+#define __ATOMIC_ACQ_REL 4
+#define __ATOMIC_SEQ_CST 5
+#endif
+static inline int bw_msvc_atomic_load_int(const int* p, int /*order*/) {
+    const int v = *reinterpret_cast<const volatile int*>(p);
+    _ReadWriteBarrier();
+    return v;
+}
+static inline void bw_msvc_atomic_store_int(int* p, int v, int /*order*/) {
+    static_assert(sizeof(long) == sizeof(int), "Win64 LLP64 int/long size match");
+    (void)_InterlockedExchange(reinterpret_cast<volatile long*>(p), static_cast<long>(v));
+}
+#define __atomic_load_n(ptr, order)       bw_msvc_atomic_load_int((ptr), (order))
+#define __atomic_store_n(ptr, val, order) bw_msvc_atomic_store_int((ptr), (val), (order))
+#endif
+
 #include "rad_kv_i4r.h"
+
+#ifdef BW_MSVC_DEFINED_ATOMIC_SHIM
+#undef __atomic_load_n
+#undef __atomic_store_n
+#undef BW_MSVC_DEFINED_ATOMIC_SHIM
+#ifdef BW_MSVC_DEFINED_ATOMIC_ORDERS
+#undef __ATOMIC_RELAXED
+#undef __ATOMIC_ACQUIRE
+#undef __ATOMIC_RELEASE
+#undef __ATOMIC_ACQ_REL
+#undef __ATOMIC_SEQ_CST
+#undef BW_MSVC_DEFINED_ATOMIC_ORDERS
+#endif
+#endif
 
 #include <cstdint>
 
