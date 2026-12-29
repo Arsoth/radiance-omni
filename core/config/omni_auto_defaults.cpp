@@ -340,12 +340,42 @@ void resolve_kv_cache_policy(const ModelDefaultProfile* profile,
                              Config* cfg,
                              ResolvedDefaults* out) {
     /* Roll back any prior omni-auto KV assignment so re-resolving on a changed mode/context
-     * is cleanly idempotent and never leaks a stale auto-promoted dtype into cfg->kv_cache_dtype. */
+     * is cleanly idempotent and never leaks a stale auto-promoted dtype or PRO-KV flag. */
     if (auto it = cfg->given.find("--kv-cache-dtype");
         it != cfg->given.end() && it->second.rfind("omni-auto", 0) == 0) {
         cfg->given.erase(it);
         cfg->kv_cache_dtype = "bf16";
     }
+    if (auto it = cfg->given.find("--kv-prokv");
+        it != cfg->given.end() && it->second.rfind("omni-auto", 0) == 0) {
+        cfg->given.erase(it);
+        cfg->kv_prokv = false;
+    }
+    if (auto it = cfg->given.find("--kv-sliding-bf16");
+        it != cfg->given.end() && it->second.rfind("omni-auto", 0) == 0) {
+        cfg->given.erase(it);
+        cfg->kv_sliding_bf16 = false;
+    }
+    if (auto it = cfg->given.find("--kv-sink-tokens");
+        it != cfg->given.end() && it->second.rfind("omni-auto", 0) == 0) {
+        cfg->given.erase(it);
+        cfg->kv_sink_tokens = 0;
+    }
+
+    const uint32_t cur_backend = detect_policy_backend(ctx.gpu_arch, ctx.device_backend);
+    const bool user_prokv = has_user_flag(*cfg, "--kv-prokv");
+    const bool user_swa   = has_user_flag(*cfg, "--kv-sliding-bf16");
+    const bool user_sink  = has_user_flag(*cfg, "--kv-sink-tokens");
+    /* OMNI-ONLY v3.4.0: Gemma-4 dense global h512 v_from_k=1 PRO-KV i6-4r bundle is
+     * empirically verified ONLY on AMD RDNA4 (libr4d, kBackendR4d: 120/140 vs 118/140 dev,
+     * 20/20 32K/64K multi-hop recall, 2.84x context, 4.14x DFlash2 verify). NEVER auto-enabled
+     * on NVIDIA libbw (until ported & certified), CPU host, Gemma-4 MoE, or without PRO-KV. */
+    const bool gemma4_prokv_cert =
+        (ctx.model_arch == "gemma4") && (cur_backend == kBackendR4d) && ctx.has_gemma4_prokv_ops;
+    const bool user_opted_out_prokv_bundle =
+        (user_prokv && !cfg->kv_prokv) ||
+        (user_swa && !cfg->kv_sliding_bf16) ||
+        (user_sink && cfg->kv_sink_tokens == 0);
 
     const bool profile_wants_i8 =
         profile &&
@@ -369,7 +399,9 @@ void resolve_kv_cache_policy(const ModelDefaultProfile* profile,
         profile->kv_cache_dtype.has_value() &&
         (*profile->kv_cache_dtype == "i6r" || *profile->kv_cache_dtype == "i4r");
     const bool profile_wants_rot = profile_wants_i64r || profile_wants_i6r;
-    const bool profile_wants_verified = profile_wants_i8 || profile_wants_fp8 || profile_wants_rot;
+    const bool profile_wants_gemma4_prokv = gemma4_prokv_cert && !user_opted_out_prokv_bundle;
+    const bool profile_wants_verified =
+        profile_wants_i8 || profile_wants_fp8 || profile_wants_rot || profile_wants_gemma4_prokv;
 
     std::string   target_kv;
     bool          target_supported = false;
@@ -378,10 +410,11 @@ void resolve_kv_cache_policy(const ModelDefaultProfile* profile,
     std::string   promote_reason;
     std::string   unsupported_reason;
 
-    const uint32_t cur_backend = detect_policy_backend(ctx.gpu_arch, ctx.device_backend);
     out->model_profile.active_backend = verified_backends_name(cur_backend);
     out->model_profile.verified_i64r_backends =
-        profile ? verified_backends_name(profile->verified_i64r_backends) : "none";
+        gemma4_prokv_cert
+            ? verified_backends_name(kBackendR4d)
+            : (profile ? verified_backends_name(profile->verified_i64r_backends) : "none");
     out->model_profile.verified_i6r_backends =
         profile ? verified_backends_name(profile->verified_i6r_backends) : "none";
     out->model_profile.verified_i4r_backends =
@@ -393,7 +426,15 @@ void resolve_kv_cache_policy(const ModelDefaultProfile* profile,
         return base + " (" + detail + ")";
     };
 
-    if (profile_wants_fp8) {
+    if (profile_wants_gemma4_prokv) {
+        target_kv        = "i6-4r";
+        target_supported = true;
+        target_source    = DefaultSource::AutoModel;
+        resolved_status  = KvTestStatus::VerifiedI6_4r;
+        promote_reason   =
+            "Gemma-4 RDNA4 verified PRO-KV i6-4r (120/140 vs 118/140 dev, 20/20 32K/64K recall, "
+            "2.84x context, 4.14x DFlash2 verify; kv-prokv=on, kv-sliding-bf16=on, kv-sink-tokens=4)";
+    } else if (profile_wants_fp8) {
         if (ctx.probe.kv_fp8_ok != 0) {
             target_kv        = "fp8";
             target_supported = true;
@@ -585,6 +626,10 @@ void resolve_kv_cache_policy(const ModelDefaultProfile* profile,
          * --no-omni-defaults / deterministic / KLD / calib / cvec_capture suppressed promotion. */
         out->model_profile.kv_fallback_reason.clear();
     }
+    if (gemma4_prokv_cert && user_opted_out_prokv_bundle &&
+        !master_disabled && !mode_blocks_verified) {
+        out->model_profile.kv_test_status = KvTestStatus::VerifiedI6_4r;
+    }
     if (profile && profile_wants_verified) {
         if (policy_promotes && (!given || cur_val == target_kv)) {
             out->model_profile.kv_test_status = resolved_status;
@@ -668,17 +713,140 @@ void resolve_kv_cache_policy(const ModelDefaultProfile* profile,
         e.source            = master_disabled ? DefaultSource::BaseDefault : DefaultSource::AutoModel;
         e.reason            = profile->kv_evidence;
         e.changed_from_base = false;
+    } else if (gemma4_prokv_cert && user_opted_out_prokv_bundle &&
+               !master_disabled && !mode_blocks_verified) {
+        e.value             = "bf16";
+        e.opt_out_hint      = "--kv-cache-dtype i6-4r --kv-prokv on --kv-sliding-bf16 on --kv-sink-tokens 4";
+        e.is_lossy_guard    = true;
+        e.source            = DefaultSource::OptOut;
+        e.reason            = "kept lossless bf16 because user opted out of Gemma-4 PRO-KV bundle";
+        e.changed_from_base = false;
     } else {
         e.value             = cur_val;
         e.opt_out_hint      = "--kv-cache-dtype i8";
         e.is_lossy_guard    = true;
         e.source            = DefaultSource::BaseDefault;
-        e.reason            = profile && !profile->kv_evidence.empty()
-                                  ? profile->kv_evidence
-                                  : "untested model -- stays safe lossless bf16";
+        if (ctx.model_arch == "gemma4" && cur_backend == kBackendR4d &&
+            !ctx.has_gemma4_prokv_ops && !ctx.gemma4_prokv_probe_fail_reason.empty()) {
+            e.reason = "kept lossless bf16 (Gemma-4 PRO-KV unavailable: " +
+                       ctx.gemma4_prokv_probe_fail_reason + ")";
+        } else {
+            e.reason = profile && !profile->kv_evidence.empty()
+                           ? profile->kv_evidence
+                           : "untested model -- stays safe lossless bf16";
+        }
         e.changed_from_base = (cur_val != "bf16");
     }
     out->entries.push_back(std::move(e));
+
+    /* Companion PRO-KV flags for Gemma-4 RDNA4 when rotated KV (i6-4r / i6r / i4r) is active
+     * (either auto-promoted above or explicitly requested by the user without opting out of
+     * the PRO-KV bundle). Respects explicit opt-outs (--kv-prokv off, --kv-sliding-bf16 off,
+     * --kv-sink-tokens 0) and deterministic/KLD/calib/capture/--no-omni-defaults. */
+    const std::string final_kv = cfg->kv_cache_dtype.empty() ? "bf16" : cfg->kv_cache_dtype;
+    const bool final_kv_is_rot =
+        (final_kv == "i6-4r" || final_kv == "i64r" || final_kv == "i6r" || final_kv == "i4r");
+    const bool auto_prokv_companions =
+        gemma4_prokv_cert && !master_disabled && !mode_blocks_verified &&
+        final_kv_is_rot && !user_opted_out_prokv_bundle;
+
+    if (auto_prokv_companions || (gemma4_prokv_cert && (user_prokv || user_swa || user_sink))) {
+        /* 1. kv-prokv */
+        {
+            ResolvedDefault pe;
+            pe.key          = "kv-prokv";
+            pe.base_value   = "off";
+            pe.opt_out_hint = "--kv-prokv off";
+            if (user_prokv) {
+                pe.value             = cfg->kv_prokv ? "on" : "off";
+                pe.changed_from_base = cfg->kv_prokv;
+                if (!cfg->kv_prokv) {
+                    pe.source = (!master_disabled && !mode_blocks_verified)
+                                    ? DefaultSource::OptOut
+                                    : DefaultSource::LegacyOptinIgnored;
+                    pe.reason = "explicitly disabled by user (--kv-prokv off)";
+                } else if (auto_prokv_companions) {
+                    pe.source = DefaultSource::LegacyOptinIgnored;
+                    pe.reason = "matches Gemma-4 RDNA4 PRO-KV auto-default";
+                } else {
+                    pe.source = DefaultSource::UserOverride;
+                    pe.reason = "explicit user --kv-prokv on";
+                }
+            } else if (auto_prokv_companions) {
+                cfg->kv_prokv = true;
+                cfg->given["--kv-prokv"] = "omni-auto (gemma4-prokv)";
+                pe.value             = "on";
+                pe.source            = DefaultSource::AutoModel;
+                pe.reason            = "Gemma-4 RDNA4 PRO-KV pre-RoPE K/V centering for lossless-parity " + final_kv + " global KV";
+                pe.changed_from_base = true;
+            }
+            if (!pe.value.empty()) out->entries.push_back(std::move(pe));
+        }
+
+        /* 2. kv-sliding-bf16 */
+        {
+            ResolvedDefault se;
+            se.key          = "kv-sliding-bf16";
+            se.base_value   = "off";
+            se.opt_out_hint = "--kv-sliding-bf16 off";
+            if (user_swa) {
+                se.value             = cfg->kv_sliding_bf16 ? "on" : "off";
+                se.changed_from_base = cfg->kv_sliding_bf16;
+                if (!cfg->kv_sliding_bf16) {
+                    se.source = (!master_disabled && !mode_blocks_verified)
+                                    ? DefaultSource::OptOut
+                                    : DefaultSource::LegacyOptinIgnored;
+                    se.reason = "explicitly disabled by user (--kv-sliding-bf16 off)";
+                } else if (auto_prokv_companions) {
+                    se.source = DefaultSource::LegacyOptinIgnored;
+                    se.reason = "matches Gemma-4 RDNA4 PRO-KV lossless sliding-window BF16 default";
+                } else {
+                    se.source = DefaultSource::UserOverride;
+                    se.reason = "explicit user --kv-sliding-bf16 on";
+                }
+            } else if (auto_prokv_companions) {
+                cfg->kv_sliding_bf16 = true;
+                cfg->given["--kv-sliding-bf16"] = "omni-auto (gemma4-prokv)";
+                se.value             = "on";
+                se.source            = DefaultSource::AutoModel;
+                se.reason            = "keeps Gemma-4 50 sliding-window layers in lossless bf16 alongside PRO-KV " + final_kv + " global KV";
+                se.changed_from_base = true;
+            }
+            if (!se.value.empty()) out->entries.push_back(std::move(se));
+        }
+
+        /* 3. kv-sink-tokens */
+        {
+            ResolvedDefault ke;
+            ke.key          = "kv-sink-tokens";
+            ke.base_value   = "0";
+            ke.opt_out_hint = "--kv-sink-tokens 0";
+            if (user_sink) {
+                ke.value             = std::to_string(cfg->kv_sink_tokens);
+                ke.changed_from_base = (cfg->kv_sink_tokens != 0);
+                if (cfg->kv_sink_tokens == 0) {
+                    ke.source = (!master_disabled && !mode_blocks_verified)
+                                    ? DefaultSource::OptOut
+                                    : DefaultSource::LegacyOptinIgnored;
+                    ke.reason = "explicitly disabled by user (--kv-sink-tokens 0)";
+                } else if (auto_prokv_companions && cfg->kv_sink_tokens == 4) {
+                    ke.source = DefaultSource::LegacyOptinIgnored;
+                    ke.reason = "matches Gemma-4 RDNA4 PRO-KV 4-token lossless <bos> sink default";
+                } else {
+                    ke.source = DefaultSource::UserOverride;
+                    ke.reason = "explicit user --kv-sink-tokens";
+                }
+            } else if (auto_prokv_companions) {
+                cfg->kv_sink_tokens = 4;
+                cfg->given["--kv-sink-tokens"] = "omni-auto (gemma4-prokv)";
+                ke.value             = "4";
+                ke.source            = DefaultSource::AutoModel;
+                ke.reason            = "preserves 4 lossless bf16 <bos> attention-sink tokens per sequence for Gemma-4 PRO-KV";
+                ke.changed_from_base = true;
+            }
+            if (!ke.value.empty()) out->entries.push_back(std::move(ke));
+        }
+    }
 }
 
 /* Helper: true when live free-VRAM headroom after actual on-card static weights is < 4.5 GiB
@@ -1265,6 +1433,97 @@ void resolve_max_num_seqs(const AutoPolicyContext& ctx,
         tier_label  = "24 GB VRAM tier (19-27 GiB/card)";
     }
 
+    /* OMNI-ONLY v3.4.0: Hybrid SWA+Global KV-sliding headroom guard.
+     * On dense hybrid SWA+Global models with large BF16 sliding pools (e.g. Gemma-4-31B-it on
+     * 1x 32 GB where 50 sliding layers in BF16 cost ~0.80 GiB/seq + ~1.56 GiB step slack),
+     * blind max-num-seqs=8 reserves ~7.70 GiB for sliding windows and starves kv_global down
+     * to ~8K tokens! Step unset max-num-seqs down across { 8, 4, 2 } when needed so kv_global
+     * comfortably fits the tier context (e.g. 131072 on 1x 32 GB) while roomy deployments
+     * (TP=2, 96 GB, or small quantized sliding pools) stay untouched at 8. */
+    bool stepped_for_swa = false;
+    const int64_t pre_swa_target = target_seqs;
+    if (eligible && target_seqs > 2 &&
+        ctx.kv_bytes_per_tok_bf16 > 0 && ctx.kv_window_bytes_per_seq_bf16 > 0 &&
+        ctx.static_weight_bytes_per_card >= 0) {
+        const std::string eff_kv_dt = cfg->kv_cache_dtype.empty() ? "bf16" : cfg->kv_cache_dtype;
+        const int64_t kv_bpt        = scaled_kv_bytes_per_tok(ctx.kv_bytes_per_tok_bf16, eff_kv_dt);
+        const bool swa_bf16         = cfg->kv_sliding_bf16 && ctx.model_arch == "gemma4";
+        const int64_t kv_win_seq    = swa_bf16
+                                          ? ctx.kv_window_bytes_per_seq_bf16
+                                          : scaled_kv_bytes_per_tok(ctx.kv_window_bytes_per_seq_bf16, eff_kv_dt);
+        if (kv_bpt > 0 && kv_win_seq > 0) {
+            /* Use explicit user max_tok (else stock 2048) so double-resolve stays 100%
+             * idempotent even if resolve_max_num_batched_tokens_guard() later lowers max_tok. */
+            const int64_t eff_max_tok =
+                (has_user_flag(*cfg, "--max-num-batched-tokens") && cfg->max_tok > 0)
+                    ? cfg->max_tok : 2048;
+            const __int128 kv_win_step =
+                (ctx.kv_window_tokens > 0)
+                    ? (((__int128)kv_win_seq * (__int128)eff_max_tok) /
+                       ((__int128)ctx.kv_window_tokens + 32))
+                    : (__int128)0;
+            const int64_t overhead =
+                ctx.est_overhead_bytes_per_card > 0
+                    ? ctx.est_overhead_bytes_per_card
+                    : (eff_vram <= kVram16GbTierBytes ? (1280ll << 20) : (2560ll << 20));
+            const __int128 vis_extra =
+                (!ctx.static_weights_include_vision && cfg->tower_placement != TablePlacement::Ram &&
+                 ctx.vision_tower_bytes_per_card > 0)
+                    ? (__int128)ctx.vision_tower_bytes_per_card
+                    : (__int128)0;
+            const __int128 static_w = (__int128)ctx.static_weight_bytes_per_card + vis_extra;
+            const __int128 expert_w = (__int128)std::max<int64_t>(0, ctx.expert_weight_bytes_per_card);
+            /* When unbounded kv_draft_bytes_per_tok is known, charge it exactly per token below
+             * rather than adding a redundant 384 MiB flat cushion. */
+            const __int128 draft_kv_est =
+                (ctx.has_dflash2 && ctx.kv_draft_bytes_per_tok <= 0)
+                    ? (__int128)(384ll << 20) : (__int128)(64ll << 20);
+            const __int128 elastic_est =
+                ((__int128)eff_vram > static_w + (__int128)overhead + draft_kv_est)
+                    ? ((__int128)eff_vram - static_w - (__int128)overhead - draft_kv_est)
+                    : (__int128)0;
+            /* Mirror resolve_max_model_len(): on tiered MoE where experts exceed elastic VRAM
+             * (or --placement expert_tiered), experts spill to host RAM rather than driving
+             * avail_kv to 0; keep 25% of elastic VRAM as KV headroom. */
+            __int128 avail_kv = elastic_est;
+            if (expert_w > 0) {
+                const bool tiered = (cfg->placement == "expert_tiered") || (expert_w >= elastic_est);
+                avail_kv = tiered ? (elastic_est / 4) : (elastic_est - expert_w);
+            }
+
+            int64_t tier_ctx = kMaxCtx32GbCap;
+            if      (eff_vram <= kVram16GbTierBytes)    tier_ctx = kMaxCtx16GbCap;
+            else if (eff_vram <  kVram32GbTierMinBytes) tier_ctx = kMaxCtx24GbCap;
+            else if (eff_vram >= kVram80GbTierMinBytes) tier_ctx = kMaxCtx80GbCap;
+            int64_t ctx_goal = (ctx.model_n_ctx_train > 0)
+                                   ? std::min<int64_t>(ctx.model_n_ctx_train, tier_ctx)
+                                   : tier_ctx;
+            if (has_user_flag(*cfg, "--max-model-len") && cfg->max_ctx > 0) {
+                ctx_goal = cfg->max_ctx;
+            }
+            const __int128 total_bpt =
+                (__int128)kv_bpt + (__int128)std::max<int64_t>(0, ctx.kv_draft_bytes_per_tok);
+            const __int128 global_need = (__int128)ctx_goal * total_bpt;
+            auto fits_seqs = [&](int64_t s) -> bool {
+                const __int128 fixed_b =
+                    (__int128)std::max<int64_t>(0, ctx.kv_fixed_bytes_per_seq) * (__int128)s;
+                const __int128 win_b = (__int128)kv_win_seq * (__int128)s + kv_win_step;
+                return fixed_b + win_b + global_need <= avail_kv;
+            };
+            if (!fits_seqs(target_seqs)) {
+                int64_t chosen = 2;
+                for (int64_t cand : { (int64_t)8, (int64_t)4, (int64_t)2 }) {
+                    if (cand >= target_seqs) continue;
+                    if (fits_seqs(cand)) { chosen = cand; break; }
+                }
+                if (chosen < target_seqs) {
+                    target_seqs     = chosen;
+                    stepped_for_swa = true;
+                }
+            }
+        }
+    }
+
     const bool mode_blocks   = cfg->deterministic || cfg->kld() || cfg->calib() || cvec_capture;
     const bool policy_active = eligible && !master_disabled && !mode_blocks;
 
@@ -1277,7 +1536,8 @@ void resolve_max_num_seqs(const AutoPolicyContext& ctx,
         e.value = std::to_string(cfg->max_seqs);
         if (policy_active && cfg->max_seqs == target_seqs) {
             e.source = DefaultSource::LegacyOptinIgnored;
-            e.reason = std::string("matches ") + tier_label + " concurrency cap (" +
+            e.reason = std::string("matches ") + tier_label +
+                       (stepped_for_swa ? " + hybrid SWA+Global KV headroom cap (" : " concurrency cap (") +
                        std::to_string(target_seqs) + ")";
         } else if (policy_active && cfg->max_seqs == kBaseMaxNumSeqs) {
             e.source = DefaultSource::OptOut;
@@ -1289,12 +1549,17 @@ void resolve_max_num_seqs(const AutoPolicyContext& ctx,
         e.changed_from_base = (cfg->max_seqs != kBaseMaxNumSeqs);
     } else if (policy_active && (cfg->max_seqs > target_seqs || was_omni_auto)) {
         cfg->max_seqs = target_seqs;
-        cfg->given["--max-num-seqs"] = "omni-auto (hw-vram)";
+        cfg->given["--max-num-seqs"] = stepped_for_swa ? "omni-auto (hw-vram-swa)" : "omni-auto (hw-vram)";
         e.value             = std::to_string(target_seqs);
         e.source            = DefaultSource::AutoHw;
-        e.reason            = std::string(tier_label) + ": caps unset max-num-seqs (256 -> " +
-                              std::to_string(target_seqs) +
-                              ") to avoid multi-GiB staging & recurrent-state bloat";
+        e.reason            = stepped_for_swa
+            ? (std::string(tier_label) +
+               ": steps unset max-num-seqs (256 -> " + std::to_string(target_seqs) +
+               ") so sliding-window KV pool does not starve global context (pass --max-num-seqs " +
+               std::to_string(pre_swa_target) + " to override)")
+            : (std::string(tier_label) + ": caps unset max-num-seqs (256 -> " +
+               std::to_string(target_seqs) +
+               ") to avoid multi-GiB staging & recurrent-state bloat");
         e.changed_from_base = (target_seqs != kBaseMaxNumSeqs);
     } else if (policy_active) {
         /* Already <= target_seqs without omni-auto tag (e.g. caller pre-lowered max_seqs). */
@@ -1944,11 +2209,13 @@ void resolve_max_model_len(const AutoPolicyContext& ctx,
         const __int128 kv_fixed_rec =
             (__int128)std::max<int64_t>(0, ctx.kv_fixed_bytes_per_seq) * (__int128)eff_seqs;
 
+        const __int128 total_bpt_one =
+            (__int128)kv_bpt + (__int128)std::max<int64_t>(0, ctx.kv_draft_bytes_per_tok);
         auto fits_one = [&](int64_t cand) -> bool {
             const __int128 kv_win_b = effective_window_kv_bytes(
                 kv_bpt, kv_win_seq, ctx.kv_window_tokens, eff_seqs, cand, (__int128)cand,
                 cfg->max_tok > 0 ? cfg->max_tok : 2048);
-            return kv_fixed_rec + kv_win_b + (__int128)cand * (__int128)kv_bpt <=
+            return kv_fixed_rec + kv_win_b + (__int128)cand * total_bpt_one <=
                    (__int128)kv_budget_for_one;
         };
 
@@ -2512,6 +2779,10 @@ void resolve_qwen4_dflash2(const ModelDefaultProfile* profile,
             }
             const bool causal_needs_tiered = placement_is_tiered || weights_need_tiered;
 
+            const bool arch_couple_supported =
+                ctx.dflash2_arch_allows_couple &&
+                (!profile || !profile->dflash2_couple_requires_causal || ctx.dflash2_is_causal);
+
             bool causal_ewma_applied = false;
             /* 0. Causal DFlash2 adaptive depth (all-VRAM: EWMA d in {3,5,7} capped at 7;
              *    ExpertTiered: fixed d=3) + num-speculative-tokens resolution. */
@@ -2527,7 +2798,8 @@ void resolve_qwen4_dflash2(const ModelDefaultProfile* profile,
                     cfg->draft_depth_load ||
                     cfg->draft_window != DraftWindow::Fixed ||
                     ctx.probe.tree_pays != 0 ||
-                    !couple_ops_ready;
+                    !couple_ops_ready ||
+                    !arch_couple_supported;
                 const bool causal_ewma_policy_active =
                     !master_disabled && !causal_needs_tiered && !mode_blocks_causal_ewma;
                 const bool user_blocks_causal_ewma =
@@ -2687,7 +2959,8 @@ void resolve_qwen4_dflash2(const ModelDefaultProfile* profile,
                 cfg->draft_verify_traversal ||
                 cfg->draft_window != DraftWindow::Fixed ||
                 ctx.probe.tree_pays != 0 ||
-                !couple_ops_ready;
+                !couple_ops_ready ||
+                !arch_couple_supported;
             const bool muse_policy_active = !master_disabled && !mode_blocks_block_verify;
             const bool muse_user_blocks =
                 user_coupling || user_verify || cfg->spec_online_estimator ||
@@ -2756,11 +3029,15 @@ void resolve_qwen4_dflash2(const ModelDefaultProfile* profile,
                 } else {
                     e.value             = "off";
                     e.source            = DefaultSource::BaseDefault;
-                    e.reason            = !couple_ops_ready
-                                              ? "inactive (coupled DFlash2 ops unavailable on backend)"
-                                              : (user_verify
-                                                     ? "kept off because user explicitly configured --draft-verify"
-                                                     : "inactive for current execution mode");
+                    e.reason            = !arch_couple_supported
+                                              ? (ctx.dflash2_is_causal
+                                                     ? "inactive (DFlash2 variant declares no coupled MTP planes)"
+                                                     : "inactive (non-causal DFlash2 architecture declares no coupled MTP planes)")
+                                              : (!couple_ops_ready
+                                                     ? "inactive (coupled DFlash2 ops unavailable on backend)"
+                                                     : (user_verify
+                                                            ? "kept off because user explicitly configured --draft-verify"
+                                                            : "inactive for current execution mode"));
                     e.changed_from_base = false;
                 }
                 out->entries.push_back(std::move(e));
@@ -2810,11 +3087,15 @@ void resolve_qwen4_dflash2(const ModelDefaultProfile* profile,
                 } else {
                     e.value             = cur_verify;
                     e.source            = DefaultSource::BaseDefault;
-                    e.reason            = !couple_ops_ready
-                                              ? "kept token (coupled DFlash2 ops unavailable on backend)"
-                                              : (user_coupling
-                                                     ? "kept token because user explicitly configured --draft-coupling"
-                                                     : "kept token for current execution mode");
+                    e.reason            = !arch_couple_supported
+                                              ? (ctx.dflash2_is_causal
+                                                     ? "kept token (DFlash2 variant declares no coupled MTP planes)"
+                                                     : "kept token (non-causal DFlash2 architecture declares no coupled MTP planes)")
+                                              : (!couple_ops_ready
+                                                     ? "kept token (coupled DFlash2 ops unavailable on backend)"
+                                                     : (user_coupling
+                                                            ? "kept token because user explicitly configured --draft-coupling"
+                                                            : "kept token for current execution mode"));
                     e.changed_from_base = (cur_verify != "token");
                 }
                 out->entries.push_back(std::move(e));

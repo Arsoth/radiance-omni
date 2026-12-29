@@ -409,6 +409,7 @@ const std::vector<ModelDefaultProfile>& model_default_profiles() {
             /*verified_i64r_backends=*/kBackendNone,
             /*omni_tools_default=*/"off",
             /*dflash2_causal_default_depth=*/3,
+            /*dflash2_couple_requires_causal=*/true,
         },
     };
     return kProfiles;

@@ -119,6 +119,7 @@ struct ModelDefaultProfile {
      * (bare `radiance <model>` always defaults to `off`). `"omni_5"` for Qwen4-35B-A3B, `"off"` elsewhere. */
     std::string                omni_tools_default = "off";
     int                        dflash2_causal_default_depth = 0;     /* >0 => default num-speculative-tokens on causal DFlash2 when probe.draft_depth > this (e.g. NemoChonk d=3) */
+    bool                       dflash2_couple_requires_causal = false; /* true => arch plugin only declares coupled MTP planes on causal DFlash2 (e.g. mistrallarge5 tlwu vs non-causal TensorFold) */
 };
 
 /* Static read-only registry of all known Wave-2 per-model profiles. */

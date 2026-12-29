@@ -1,6 +1,7 @@
 /* tests/think_close_parser_test.cpp -- adversarial tests for `</think>` token-ID gating and
  * code-span / quoted-literal guarding across streaming, non-streaming, Detokenizer, and TTC. */
 #include "chatparse_test_util.h"
+#include "../arch/common/rad_gemma4_chat.h"
 #include "../arch/mistrallarge5/chat.h"
 #include "server/bridges.h"
 #include "server/ttc.h"
@@ -2396,6 +2397,234 @@ TEST(nemochonk_tekken_rc1_live_tight_close_patterns) {
             check_all_splits(*p_qwen, "Use ```python.</think>```python\n</think>Ok");
         CHECK_EQ(m_bt.reasoning, "Use ```python.</think>```python\n");
         CHECK_EQ(m_bt.content, "Ok");
+    }
+}
+
+/* 13. v3.4.0 Gemma-4 `<channel|>` protocol-close streaming & non-streaming regression suite:
+ *     - Reproduces the exact `V330_GEMMA4_PROKV_GONOGO_AB_REPORT.md` 18/20 leak where Gemma-4
+ *       drafts a 4-space-indented fenced JSON block inside `<|channel>thought\n`, closes with
+ *       the genuine `<channel|>` control token directly (no newline), and opens the visible
+ *       answer with ```` ```json ````.
+ *     - Verifies 0 `<channel|>` leaks across one-shot, 1-byte, 3-byte, 7-byte, and every 2-way
+ *       split (including mid-`<channel|>` boundaries), tight quotes/backticks/fences, and empty
+ *       visible tails.
+ *     - Verifies Layer 1 token-ID gating STILL keeps ordinary BPE sub-tokens literally spelling
+ *       `<channel|>` inside reasoning text while the genuine `<channel|>` control token closes
+ *       immediately.
+ *     - Verifies live HTTP SSE `stream: true` (1-token AND multi-token DFlash2 chunks) matches
+ *       `stream: false` byte-for-byte with 0 `<channel|>` leaks in `delta.reasoning_content` or
+ *       `delta.content`. */
+TEST(gemma4_channel_close_zero_stream_leak_and_token_gate) {
+    const ChatFormat g4_fmt = rad_chattest::format_from_abi(rad::arch::gemma4_chat_format());
+
+    auto make_g4_parser = [&](bool starts_open) {
+        const std::string gp = starts_open ? "<|turn>model\n<|channel>thought\n" : "<|turn>model\n";
+        return rad_chattest::make_parser(g4_fmt, gp, nullptr);
+    };
+
+    /* 1. Exact `rec_32k_01` repro: 4-space indented fence + tight `<channel|>```json`! */
+    const std::string rec_thought =
+        "* `cal_code`: \"CAL-2HSN-657\"\n"
+        "* `audit_digest`: \"AUD-Y7S9-246\"\n\n"
+        "    ```json\n"
+        "    {\n"
+        "      \"cal_code\": \"CAL-2HSN-657\",\n"
+        "      \"audit_digest\": \"AUD-Y7S9-246\"\n"
+        "    }\n"
+        "    ```";
+    const std::string rec_answer =
+        "```json\n"
+        "{\n"
+        "  \"cal_code\": \"CAL-2HSN-657\",\n"
+        "  \"audit_digest\": \"AUD-Y7S9-246\"\n"
+        "}\n"
+        "```";
+    {
+        auto p_open = make_g4_parser(/*starts_open=*/true);
+        const std::string reply = rec_thought + "<channel|>" + rec_answer;
+        const size_t close_end = rec_thought.size() + std::string("<channel|>").size();
+        const std::vector<size_t> gate = { close_end };
+
+        /* Both ungated and Layer-1 token-gated must produce 0 leaks across all byte splits! */
+        const ReplyMessage m_ungated = check_all_splits(*p_open, reply, nullptr);
+        CHECK_EQ(m_ungated.reasoning, rec_thought);
+        CHECK_EQ(m_ungated.content, rec_answer);
+        CHECK(m_ungated.reasoning.find("<channel|>") == std::string::npos);
+        CHECK(m_ungated.content.find("<channel|>") == std::string::npos);
+
+        const ReplyMessage m_gated = check_all_splits(*p_open, reply, &gate);
+        CHECK_EQ(m_gated.reasoning, rec_thought);
+        CHECK_EQ(m_gated.content, rec_answer);
+        CHECK(m_gated.reasoning.find("<channel|>") == std::string::npos);
+        CHECK(m_gated.content.find("<channel|>") == std::string::npos);
+    }
+
+    /* 2. Tight quotes, backticks, fenced code blocks, and `<|channel>thought\n` in reply! */
+    {
+        auto p_closed = make_g4_parser(/*starts_open=*/false);
+        struct Case {
+            std::string thought;
+            std::string answer;
+        };
+        const std::vector<Case> cases = {
+            { "Check `x` then ```", "```python\nprint(1)\n```" },
+            { "Draft \"quoted\"", "\"Final quoted answer\"" },
+            { "```json\n{\"a\": 1}\n```", "```json\n{\"a\": 1}\n```" },
+            { "Inline `a", "`b`" },
+            { "", "```json\n{\"empty_think\": true}\n```" },
+            { "Done thinking", "" },
+        };
+        for (const auto& tc : cases) {
+            const std::string reply = "<|channel>thought\n" + tc.thought + "<channel|>" + tc.answer;
+            const size_t close_end =
+                std::string("<|channel>thought\n").size() + tc.thought.size() +
+                std::string("<channel|>").size();
+            const std::vector<size_t> gate = { close_end };
+            const ReplyMessage m = check_all_splits(*p_closed, reply, &gate);
+            CHECK_EQ(m.reasoning, tc.thought);
+            CHECK_EQ(m.content, tc.answer);
+            CHECK(m.reasoning.find("<channel|>") == std::string::npos);
+            CHECK(m.content.find("<channel|>") == std::string::npos);
+        }
+    }
+
+    /* 3. Layer 1 token-ID gate STILL protects ordinary BPE sub-tokens literally spelling
+     *    `<channel|>` inside reasoning while letting the genuine control token close! */
+    {
+        auto p_open = make_g4_parser(/*starts_open=*/true);
+        const std::string lit_thought = "Format uses `<channel|>` to end thought\n    ```";
+        const std::string reply = lit_thought + "<channel|>" + rec_answer;
+        const size_t real_close_end = lit_thought.size() + std::string("<channel|>").size();
+        const std::vector<size_t> gate = { real_close_end };
+        const ReplyMessage m = check_all_splits(*p_open, reply, &gate);
+        CHECK_EQ(m.reasoning, lit_thought);
+        CHECK_EQ(m.content, rec_answer);
+        CHECK(m.content.find("<channel|>") == std::string::npos);
+    }
+
+    /* 4. End-to-end HTTP Server SSE (`stream: true`, 1-token AND 6-token DFlash2 chunks) vs
+     *    blocking (`stream: false`) with Gemma-4 control token `<channel|>` + BPE sub-tokens! */
+    {
+        VocabBuild vb;
+        vb.kind = RAD_TOK_BPE;
+        vb.unk  = 0;
+        vb.bos  = 1;
+        vb.eos  = 2;
+        vb.tokens = {
+            /*  0 */ "<unk>",
+            /*  1 */ "<bos>",
+            /*  2 */ "<eos>",
+            /*  3 */ "<|channel>",
+            /*  4 */ "<channel|>",
+            /*  5 */ "thought\n",
+            /*  6 */ "    ```json\n{\"k\":1}\n    ```",
+            /*  7 */ "```json\n{\"k\":1}\n```",
+            /*  8 */ "Note `",
+            /*  9 */ "<chan",
+            /* 10 */ "nel|>",
+            /* 11 */ "` literal\n",
+        };
+        vb.types = {
+            RAD_TT_UNKNOWN, RAD_TT_CONTROL, RAD_TT_CONTROL, RAD_TT_CONTROL, RAD_TT_CONTROL,
+            RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_NORMAL,
+            RAD_TT_NORMAL, RAD_TT_NORMAL,
+        };
+        auto v = std::make_shared<Vocab>();
+        REQUIRE_EQ(v->load(std::move(vb)), RAD_OK);
+        TokenizerBridge tok(v);
+        CHECK_EQ(resolve_think_close_token(&tok, "<channel|>"), 4);
+
+        PreservingChatTemplate tmpl;
+        tmpl.think_open        = "<|channel>thought\n";
+        tmpl.think_close       = "<channel|>";
+        tmpl.think_starts_open = false;
+        tmpl.preserved         = { "<|channel>", "<channel|>" };
+        tmpl.real_parser       = std::make_shared<ReplyParserBridge>(make_g4_parser(/*starts_open=*/false));
+
+        TokenScheduler sched;
+        Deps deps;
+        deps.sched = &sched;
+        deps.tok   = &tok;
+        deps.chat  = &tmpl;
+        ServerOptions opt;
+        opt.model_id = "gemma4-test";
+        opt.max_seqs = 4;
+        opt.max_ctx  = 4096;
+        Server srv(deps, opt);
+
+        /* Tokens: <|channel> thought\n Note ` <chan nel|> ` literal\n    ```json...``` <channel|> ```json...``` */
+        const std::vector<int32_t> toks = { 3, 5, 8, 9, 10, 11, 6, 4, 7 };
+        const std::string expected_r = "Note `<channel|>` literal\n    ```json\n{\"k\":1}\n    ```";
+        const std::string expected_c = "```json\n{\"k\":1}\n```";
+
+        /* Non-streaming baseline */
+        sched.manual = false;
+        sched.reply_tokens = toks;
+        const HttpResponse block_res = srv.router().call(
+            "POST", "/v1/chat/completions",
+            R"({"model":"gemma4-test","messages":[{"role":"user","content":"hi"}]})");
+        sched.join_all();
+        REQUIRE_EQ(block_res.status, 200);
+        const json bj = json::parse(block_res.body);
+        const auto& bmsg = bj["choices"][0]["message"];
+        CHECK_EQ(bmsg["reasoning_content"].get<std::string>(), expected_r);
+        CHECK_EQ(bmsg["content"].get<std::string>(), expected_c);
+
+        /* Streaming: 1-token chunks AND 6-token DFlash2 multi-token chunks */
+        for (size_t chunk_toks : { (size_t)1, (size_t)2, (size_t)6 }) {
+            sched.manual = true;
+            HttpResponse sres = srv.router().call(
+                "POST", "/v1/chat/completions",
+                R"({"model":"gemma4-test","stream":true,"messages":[{"role":"user","content":"hi"}]})");
+            sched.manual = false;
+            REQUIRE_EQ(sres.status, 200);
+            REQUIRE(sres.streaming());
+            Sink* s = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(sched.mu);
+                s = sched.sinks.back();
+            }
+            std::string sse, c;
+            sres.next(c);
+            sse += c;
+            for (size_t i = 0; i < toks.size(); i += chunk_toks) {
+                const size_t end = std::min(toks.size(), i + chunk_toks);
+                for (size_t k = i; k < end; ++k) sink_push(s, toks[k]);
+                c.clear();
+                sres.next(c);
+                sse += c;
+            }
+            sink_finish(s, Finish::Stop);
+            for (int k = 0; k < 64; ++k) {
+                c.clear();
+                const bool more = sres.next(c);
+                sse += c;
+                if (!more) break;
+            }
+            sched.join_all();
+
+            std::string r_stream, c_stream;
+            size_t pos = 0;
+            while (pos < sse.size()) {
+                size_t nl = sse.find('\n', pos);
+                if (nl == std::string::npos) nl = sse.size();
+                const std::string line = sse.substr(pos, nl - pos);
+                pos = nl + 1;
+                if (line.rfind("data: ", 0) != 0) continue;
+                const std::string data = line.substr(6);
+                if (data == "[DONE]") break;
+                const json cj = json::parse(data);
+                if (!cj.contains("choices") || cj["choices"].empty()) continue;
+                const auto& delta = cj["choices"][0]["delta"];
+                if (delta.contains("reasoning_content") && delta["reasoning_content"].is_string())
+                    r_stream += delta["reasoning_content"].get<std::string>();
+                if (delta.contains("content") && delta["content"].is_string())
+                    c_stream += delta["content"].get<std::string>();
+            }
+            CHECK_EQ(r_stream, expected_r);
+            CHECK_EQ(c_stream, expected_c);
+            CHECK(c_stream.find("<channel|>") == std::string::npos);
+        }
     }
 }
 

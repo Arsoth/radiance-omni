@@ -3022,20 +3022,23 @@ TEST(v310_museglimmer_and_nemochonk_verified_profiles) {
                                     map_env({ { "RADIANCE_CVEC_CAPTURE_FILE", "/tmp/cap.bin" } }));
         CHECK_EQ(c_cap.kv_cache_dtype, std::string("bf16"));
 
-        /* 5b. NemoChonk DFlash2 vs MTP-3 draft defaults:
+        /* 5b. NemoChonk DFlash2 vs MTP-3 draft defaults (v3.4.0 fix):
          *     - MTP-3 (has_dflash2 == false) keeps draft-coupling=off, draft-verify=token.
-         *     - Non-causal DFlash2 (dflash2_is_causal == false) keeps trained depth (15) while
-         *       auto-enabling lossless --draft-coupling on + --draft-verify block.
+         *     - Non-causal DFlash2 (dflash2_is_causal == false, e.g. TensorFold / sh0wie grafts)
+         *       declares NO coupled MTP planes in arch/mistrallarge5 and MUST keep
+         *       draft-coupling=off, draft-verify=token, and trained depth (15) so zero-flag boot
+         *       never crashes with "architecture declared no coupled MTP planes".
          *     - Causal DFlash2 (dflash2_is_causal == true, tlwu) resolves num-speculative-tokens
-         *       to d=3 (block=4) + draft-coupling=on + draft-verify=block, while explicit
-         *       --num-speculative-tokens 7|15|0, --draft-verify token, and --no-omni-defaults
-         *       all behave cleanly. */
+         *       to d=3 (block=4) or EWMA d=7 + draft-coupling=on + draft-verify=block, while
+         *       explicit --num-speculative-tokens 7|15|0, --draft-verify token, and
+         *       --no-omni-defaults all behave cleanly. */
         CHECK(!c_fp8.draft_coupling);
         CHECK(!c_fp8.draft_verify_block);
 
         auto df2_ctx = make_nemochonk_ctx("mistrallarge5");
         df2_ctx.has_dflash2 = true;
         df2_ctx.dflash2_is_causal = false;
+        df2_ctx.dflash2_arch_allows_couple = false;
         df2_ctx.has_dflash_couple_ops = true;
         df2_ctx.probe.draft_depth = 15;
         df2_ctx.probe.draft_depth_fixed = 1;
@@ -3048,15 +3051,44 @@ TEST(v310_museglimmer_and_nemochonk_verified_profiles) {
         CHECK_EQ(c_df2.n_spec, -1);  /* non-causal stays at trained probe.draft_depth (15) */
         CHECK_EQ(rd_df2.effective_n_spec, 15);
         CHECK(rd_df2.find("num-speculative-tokens") == nullptr);
-        CHECK(c_df2.draft_coupling);
-        CHECK(c_df2.draft_verify_block);
+        CHECK(!c_df2.draft_coupling);
+        CHECK(!c_df2.draft_verify_block);
         REQUIRE(rd_df2.find("draft-coupling") != nullptr);
-        CHECK_EQ(rd_df2.find("draft-coupling")->source, omni::DefaultSource::AutoModel);
+        CHECK_EQ(rd_df2.find("draft-coupling")->value, std::string("off"));
+        CHECK_EQ(rd_df2.find("draft-coupling")->source, omni::DefaultSource::BaseDefault);
         REQUIRE(rd_df2.find("draft-verify") != nullptr);
-        CHECK_EQ(rd_df2.find("draft-verify")->value, std::string("block"));
-        CHECK_EQ(rd_df2.find("draft-verify")->source, omni::DefaultSource::AutoModel);
+        CHECK_EQ(rd_df2.find("draft-verify")->value, std::string("token"));
+        CHECK_EQ(rd_df2.find("draft-verify")->source, omni::DefaultSource::BaseDefault);
 
-        /* Opt-out via --draft-verify token keeps draft-coupling off and verify=token. */
+        /* Even if dflash2_arch_allows_couple is left at default true, profile
+         * dflash2_couple_requires_causal=true still prevents non-causal NemoChonk coupling! */
+        auto df2_ctx_def = df2_ctx;
+        df2_ctx_def.dflash2_arch_allows_couple = true;
+        Config c_df2_def;
+        REQUIRE_EQ(parse_cli({}, &c_df2_def), RAD_OK);
+        omni::ResolvedDefaults rd_df2_def;
+        omni::resolve_auto_defaults(df2_ctx_def, &c_df2_def, &rd_df2_def, empty_env);
+        CHECK(!c_df2_def.draft_coupling);
+        CHECK(!c_df2_def.draft_verify_block);
+
+        /* Causal flag with dflash2_arch_allows_couple=false (e.g. block_readout/mixed-KV graft)
+         * also stays safely uncoupled! */
+        auto df2_ctx_nc_arch = df2_ctx;
+        df2_ctx_nc_arch.dflash2_is_causal = true;
+        df2_ctx_nc_arch.dflash2_arch_allows_couple = false;
+        Config c_df2_nca;
+        REQUIRE_EQ(parse_cli({}, &c_df2_nca), RAD_OK);
+        omni::ResolvedDefaults rd_df2_nca;
+        omni::resolve_auto_defaults(df2_ctx_nc_arch, &c_df2_nca, &rd_df2_nca, empty_env);
+        CHECK(!c_df2_nca.draft_coupling);
+        CHECK(!c_df2_nca.draft_verify_block);
+        CHECK(!c_df2_nca.draft_depth_adaptive);
+        CHECK_EQ(c_df2_nca.n_spec, 3); /* causal depth still applies, while coupling stays off */
+        REQUIRE(rd_df2_nca.find("draft-coupling") != nullptr);
+        CHECK_EQ(rd_df2_nca.find("draft-coupling")->value, std::string("off"));
+        CHECK(rd_df2_nca.find("draft-coupling")->reason.find("DFlash2 variant declares no coupled MTP planes") != std::string::npos);
+
+        /* Explicit user --draft-verify token stays token / coupling off. */
         Config c_df2_tok;
         REQUIRE_EQ(parse_cli({ "--draft-verify", "token" }, &c_df2_tok), RAD_OK);
         omni::ResolvedDefaults rd_df2_tok;
@@ -6725,6 +6757,265 @@ TEST(v330_headroom_gated_vision_placement_and_multiagent_patches_guardrail) {
             omni::resolve_auto_defaults(hyb_ctrl, &c_hyb, &rd_hyb, empty_env);
             CHECK_EQ(c_hyb.tower_placement, TablePlacement::Vram);
         }
+    }
+}
+
+/* v3.4.0 Smart Gemma-4 PRO-KV (RDNA4 libr4d only) + 1x 32 GB SWA max-num-seqs Auto-Defaults */
+TEST(v340_gemma4_prokv_and_1x32gb_swa_max_num_seqs_defaults) {
+    constexpr int64_t kMiB = 1LL << 20;
+    constexpr int64_t kGiB = 1LL << 30;
+    const auto empty_env = map_env({});
+
+    auto make_g4_31b = [&](const char* gpu_arch, const char* backend, int tp,
+                           int64_t static_gib_x10, bool has_prokv_ops) {
+        omni::AutoPolicyContext ctx{};
+        ctx.gpu_arch                     = gpu_arch;
+        ctx.device_backend               = backend;
+        ctx.n_cards                      = tp;
+        ctx.tp                           = tp;
+        ctx.min_card_vram_bytes          = (int64_t)(31.86 * kGiB);
+        ctx.min_card_free_vram_bytes     = (int64_t)(31.70 * kGiB);
+        ctx.host_mem_avail_bytes         = 128LL * kGiB;
+        ctx.host_mem_usable_bytes        = 120LL * kGiB;
+        ctx.model_arch                   = "gemma4";
+        ctx.model_head_dim               = 256;
+        ctx.model_gqa                    = 2;
+        ctx.model_n_ctx_train            = 262144;
+        ctx.static_weight_bytes_per_card = (static_gib_x10 * kGiB) / 10;
+        ctx.vision_tower_bytes_per_card  = 1053LL * kMiB;
+        ctx.vision_tower_present         = 1;
+        ctx.has_dflash2                  = true;
+        ctx.kv_bytes_per_tok_bf16        = (tp == 1) ? 81920 : 40960;
+        ctx.kv_window_bytes_per_seq_bf16 =
+            50LL * (16 / tp) * 2 * 256 * 2 * (1024 + 32);
+        ctx.kv_window_tokens             = 1024;
+        ctx.has_kv_i8_ops                = true;
+        ctx.has_kv_i6r_ops               = true;
+        ctx.has_kv_i64r_ops              = true;
+        ctx.has_gemma4_prokv_ops         = has_prokv_ops;
+        ctx.container_kind               = "omni";
+        ctx.is_omni_container            = true;
+        return ctx;
+    };
+
+    /* 1. 1x 32 GB R9700 (bundled DFlash2, ~20.0 GiB static) with PRO-KV ops:
+     *    auto-enables PRO-KV i6-4r bundle AND steps max-num-seqs down from 8 -> 4 so
+     *    kv_sliding BF16 does NOT starve kv_global -> max_model_len resolves to 131072! */
+    {
+        const auto ctx = make_g4_31b("gfx1201", "aql", 1, 200, /*has_prokv_ops=*/true);
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+        CHECK_EQ(c.kv_cache_dtype, std::string("i6-4r"));
+        CHECK(c.kv_prokv);
+        CHECK(c.kv_sliding_bf16);
+        CHECK_EQ(c.kv_sink_tokens, 4);
+        CHECK_EQ(rd.model_profile.kv_test_status, omni::KvTestStatus::VerifiedI6_4r);
+        CHECK_EQ(rd.model_profile.verified_i64r_backends, std::string("r4d"));
+        CHECK_EQ(c.max_seqs, 4);
+        CHECK_EQ(c.max_ctx, 131072);
+        REQUIRE(rd.find("kv-prokv") != nullptr);
+        CHECK_EQ(rd.find("kv-prokv")->value, std::string("on"));
+        CHECK_EQ(rd.find("kv-prokv")->source, omni::DefaultSource::AutoModel);
+        REQUIRE(rd.find("kv-sliding-bf16") != nullptr);
+        CHECK_EQ(rd.find("kv-sliding-bf16")->value, std::string("on"));
+        REQUIRE(rd.find("kv-sink-tokens") != nullptr);
+        CHECK_EQ(rd.find("kv-sink-tokens")->value, std::string("4"));
+        REQUIRE(rd.find("max-num-seqs") != nullptr);
+        CHECK_EQ(rd.find("max-num-seqs")->source, omni::DefaultSource::AutoHw);
+
+        /* Double-resolve idempotency on the same Config (values AND provenance sources)! */
+        omni::ResolvedDefaults rd2;
+        omni::resolve_auto_defaults(ctx, &c, &rd2, empty_env);
+        CHECK_EQ(c.kv_cache_dtype, std::string("i6-4r"));
+        CHECK(c.kv_prokv);
+        CHECK(c.kv_sliding_bf16);
+        CHECK_EQ(c.kv_sink_tokens, 4);
+        CHECK_EQ(c.max_seqs, 4);
+        CHECK_EQ(c.max_ctx, 131072);
+        REQUIRE(rd2.find("max-num-seqs") != nullptr);
+        CHECK_EQ(rd2.find("max-num-seqs")->source, omni::DefaultSource::AutoHw);
+
+        /* Mode-change rollback idempotency: re-resolving with deterministic=true reverts all 4 PRO-KV flags and max-num-seqs! */
+        c.deterministic = true;
+        omni::ResolvedDefaults rd_det;
+        omni::resolve_auto_defaults(ctx, &c, &rd_det, empty_env);
+        CHECK_EQ(c.kv_cache_dtype, std::string("bf16"));
+        CHECK(!c.kv_prokv);
+        CHECK(!c.kv_sliding_bf16);
+        CHECK_EQ(c.kv_sink_tokens, 0);
+        CHECK_EQ(c.max_seqs, omni::kBaseMaxNumSeqs);
+    }
+
+    /* 1b. Separate unscaled kv_draft_bytes_per_tok accounting (DFlash1 +10.16 KiB/tok on 1x 32 GB):
+     *     even when static weights are 18.6 GiB (no ViT), unbounded kv_draft steps max-num-seqs
+     *     from 8 -> 4 and unlocks full 131072 max_model_len! */
+    {
+        auto ctx = make_g4_31b("gfx1201", "aql", 1, 186, /*has_prokv_ops=*/true);
+        ctx.has_dflash2            = false;
+        ctx.kv_draft_bytes_per_tok = 5LL * 8 * (2 * 128 + 4); /* exact 10,400 B/tok DFlash1 i8 */
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+        CHECK_EQ(c.kv_cache_dtype, std::string("i6-4r"));
+        CHECK(c.kv_prokv);
+        CHECK_EQ(c.max_seqs, 4);
+        CHECK_EQ(c.max_ctx, 131072);
+    }
+
+    /* 2. 1x 32 GB R9700 + heavier RedHatAI DFlash2 (~22.0 GiB static, ~7.35 GiB vram_kv):
+     *    steps max-num-seqs all the way to 2 -> still unlocks full 131072 max_model_len! */
+    {
+        const auto ctx = make_g4_31b("gfx1201", "aql", 1, 220, /*has_prokv_ops=*/true);
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+        CHECK_EQ(c.kv_cache_dtype, std::string("i6-4r"));
+        CHECK(c.kv_prokv);
+        CHECK(c.kv_sliding_bf16);
+        CHECK_EQ(c.kv_sink_tokens, 4);
+        CHECK_EQ(c.max_seqs, 2);
+        CHECK_EQ(c.max_ctx, 131072);
+    }
+
+    /* 3. 2x 32 GB R9700 (TP=2): ample per-card VRAM -> enables PRO-KV i6-4r AND keeps
+     *    full max-num-seqs=8 and max_model_len=131072! */
+    {
+        const auto ctx = make_g4_31b("gfx1201", "aql", 2, 117, /*has_prokv_ops=*/true);
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+        CHECK_EQ(c.kv_cache_dtype, std::string("i6-4r"));
+        CHECK(c.kv_prokv);
+        CHECK(c.kv_sliding_bf16);
+        CHECK_EQ(c.kv_sink_tokens, 4);
+        CHECK_EQ(c.max_seqs, 8);
+        CHECK_EQ(c.max_ctx, 131072);
+    }
+
+    /* 4. NVIDIA Blackwell (sm_120) / Ada (sm_89): NEVER auto-enables PRO-KV or quantized KV
+     *    (even if has_gemma4_prokv_ops were true!) -> stays strictly lossless bf16, while
+     *    1x 32 GB still steps max-num-seqs down from 8 -> 2 so BF16 sliding doesn't crush ctx! */
+    for (const char* nv_arch : { "sm_120", "sm_89" }) {
+        const auto ctx = make_g4_31b(nv_arch, "cuda", 1, 200, /*has_prokv_ops=*/true);
+        Config c;
+        REQUIRE_EQ(parse_cli({}, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+        CHECK_EQ(c.kv_cache_dtype, std::string("bf16"));
+        CHECK(!c.kv_prokv);
+        CHECK(!c.kv_sliding_bf16);
+        CHECK_EQ(c.kv_sink_tokens, 0);
+        CHECK_EQ(rd.model_profile.kv_test_status, omni::KvTestStatus::UntestedSafeBf16);
+        CHECK_EQ(c.max_seqs, 2);
+    }
+
+    /* 5. Explicit user --kv-cache-dtype i6r on RDNA4 Gemma-4: preserves i6r AND auto-enables
+     *    PRO-KV companions (kv-prokv=on, kv-sliding-bf16=on, kv-sink-tokens=4)! */
+    {
+        const auto ctx = make_g4_31b("gfx1201", "aql", 1, 200, /*has_prokv_ops=*/true);
+        Config c;
+        REQUIRE_EQ(parse_cli({ "--kv-cache-dtype", "i6r" }, &c), RAD_OK);
+        omni::ResolvedDefaults rd;
+        omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+        CHECK_EQ(c.kv_cache_dtype, std::string("i6r"));
+        CHECK(c.kv_prokv);
+        CHECK(c.kv_sliding_bf16);
+        CHECK_EQ(c.kv_sink_tokens, 4);
+    }
+
+    /* 6. Opt-outs & blocking modes: --kv-cache-dtype bf16, --kv-prokv off, --kv-sliding-bf16 off,
+     *    --kv-sink-tokens 0, --no-omni-defaults, --deterministic, and cvec capture all revert
+     *    cleanly to lossless bf16 with PRO-KV off; explicit --max-num-seqs 8 is honored! */
+    {
+        const auto ctx = make_g4_31b("gfx1201", "aql", 1, 200, /*has_prokv_ops=*/true);
+
+        for (const std::vector<const char*>& args : {
+                 std::vector<const char*>{ "--kv-cache-dtype", "bf16" },
+                 std::vector<const char*>{ "--kv-prokv", "off" },
+                 std::vector<const char*>{ "--kv-sliding-bf16", "off" },
+                 std::vector<const char*>{ "--kv-sink-tokens", "0" },
+                 std::vector<const char*>{ "--no-omni-defaults" },
+                 std::vector<const char*>{ "--deterministic" },
+             }) {
+            Config c;
+            REQUIRE_EQ(parse_cli(args, &c), RAD_OK);
+            omni::ResolvedDefaults rd;
+            omni::resolve_auto_defaults(ctx, &c, &rd, empty_env);
+            CHECK_EQ(c.kv_cache_dtype, std::string("bf16"));
+            CHECK(!c.kv_prokv);
+            CHECK(!c.kv_sliding_bf16);
+            CHECK_EQ(c.kv_sink_tokens, 0);
+            REQUIRE(rd.find("kv-cache-dtype") != nullptr);
+            if (std::string(args[0]) != "--deterministic") {
+                CHECK_EQ(rd.find("kv-cache-dtype")->source, omni::DefaultSource::OptOut);
+            }
+        }
+
+        /* Explicit --kv-cache-dtype i6-4r + --kv-sink-tokens 0 must NOT leak auto kv-prokv / kv-sliding-bf16! */
+        {
+            Config c_s0;
+            REQUIRE_EQ(parse_cli({ "--kv-cache-dtype", "i6-4r", "--kv-sink-tokens", "0" }, &c_s0), RAD_OK);
+            omni::ResolvedDefaults rd_s0;
+            omni::resolve_auto_defaults(ctx, &c_s0, &rd_s0, empty_env);
+            CHECK_EQ(c_s0.kv_cache_dtype, std::string("i6-4r"));
+            CHECK(!c_s0.kv_prokv);
+            CHECK(!c_s0.kv_sliding_bf16);
+            CHECK_EQ(c_s0.kv_sink_tokens, 0);
+        }
+
+        /* KLD & calibration modes block PRO-KV auto-promotion cleanly. */
+        for (const std::vector<const char*>& mode_args : {
+                 std::vector<const char*>{ "--kld-ref", "/tmp/kld" },
+                 std::vector<const char*>{ "--kld-record", "/tmp/kld", "--kld-corpus", "/tmp/kld.jsonl" },
+                 std::vector<const char*>{ "--calib-corpus", "/tmp/calib.jsonl", "--calib-dir", "/tmp/calib" },
+             }) {
+            Config cm;
+            REQUIRE_EQ(parse_cli(mode_args, &cm), RAD_OK);
+            omni::ResolvedDefaults rdm;
+            omni::resolve_auto_defaults(ctx, &cm, &rdm, empty_env);
+            CHECK_EQ(cm.kv_cache_dtype, std::string("bf16"));
+            CHECK(!cm.kv_prokv);
+            CHECK(!cm.kv_sliding_bf16);
+            CHECK_EQ(cm.kv_sink_tokens, 0);
+        }
+
+        /* RDNA4 Gemma-4 with has_gemma4_prokv_ops=false (e.g. MoE 26B-A4B / E4B / YaRN):
+         * stays lossless bf16 AND surfaces gemma4_prokv_probe_fail_reason cleanly. */
+        {
+            auto moe_ctx = make_g4_31b("gfx1201", "aql", 1, 50, /*has_prokv_ops=*/false);
+            moe_ctx.expert_weight_bytes_per_card = 30LL * kGiB; /* tiered MoE */
+            moe_ctx.kv_window_bytes_per_seq_bf16 = 30LL * 8 * 2 * 256 * 2 * (1024 + 32);
+            moe_ctx.gemma4_prokv_probe_fail_reason = "Gemma-4 MoE plugin does not implement PRO-KV";
+            Config c_moe;
+            REQUIRE_EQ(parse_cli({}, &c_moe), RAD_OK);
+            omni::ResolvedDefaults rd_moe;
+            omni::resolve_auto_defaults(moe_ctx, &c_moe, &rd_moe, empty_env);
+            CHECK_EQ(c_moe.kv_cache_dtype, std::string("bf16"));
+            CHECK(!c_moe.kv_prokv);
+            REQUIRE(rd_moe.find("kv-cache-dtype") != nullptr);
+            CHECK(rd_moe.find("kv-cache-dtype")->reason.find("Gemma-4 MoE plugin does not implement PRO-KV") != std::string::npos);
+        }
+
+        Config c_cap;
+        REQUIRE_EQ(parse_cli({}, &c_cap), RAD_OK);
+        omni::ResolvedDefaults rd_cap;
+        omni::resolve_auto_defaults(ctx, &c_cap, &rd_cap,
+                                    map_env({ { "RADIANCE_CVEC_CAPTURE_FILE", "/tmp/cap.bin" } }));
+        CHECK_EQ(c_cap.kv_cache_dtype, std::string("bf16"));
+        CHECK(!c_cap.kv_prokv);
+        CHECK(!c_cap.kv_sliding_bf16);
+        CHECK_EQ(c_cap.kv_sink_tokens, 0);
+
+        Config c_s8;
+        REQUIRE_EQ(parse_cli({ "--max-num-seqs", "8" }, &c_s8), RAD_OK);
+        omni::ResolvedDefaults rd_s8;
+        omni::resolve_auto_defaults(ctx, &c_s8, &rd_s8, empty_env);
+        CHECK_EQ(c_s8.max_seqs, 8);
     }
 }
 

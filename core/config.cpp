@@ -863,7 +863,7 @@ static const Flag g_flags[] = {
     "                                    (OMNI-ONLY; default reason,agentic,coding_math_reason,agentic_tools,code_tech,math_general,code_review)" },
     { "--state-edit-min-margin","FLOAT","minimum CAST router decision margin (top1 - top2) required under\n"
     "                                    --state-edit-route-gate on (OMNI-ONLY; default 0.0 = disabled)" },
-    { "--state-edit-skip-nothink","BOOL","off (default) | on -- skip --state-edit when reasoning_effort=off /\n"
+    { "--state-edit-skip-nothink","BOOL","on (default) | off -- skip --state-edit when reasoning_effort=off /\n"
     "                                    enable_thinking=false (OMNI-ONLY)" },
 #endif
     { "-v",                   nullptr,  "verbose" },

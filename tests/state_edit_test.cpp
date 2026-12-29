@@ -740,7 +740,7 @@ TEST(state_edit_cli_flags_and_defaults) {
     CHECK_EQ(c.state_edit_routes,
              std::string("reason,agentic,coding_math_reason,agentic_tools,code_tech,math_general,code_review"));
     CHECK(std::fabs(c.state_edit_min_margin - 0.0f) < 1e-6f);
-    CHECK(!c.state_edit_skip_nothink);
+    CHECK(c.state_edit_skip_nothink);
 
     const char* argv_ok[] = {
         "radiance", "--model", "dummy.rad",
@@ -749,7 +749,7 @@ TEST(state_edit_cli_flags_and_defaults) {
         "--state-edit-route-gate", "on",
         "--state-edit-routes", "coding_math_reason,tool_agent",
         "--state-edit-min-margin", "0.85",
-        "--state-edit-skip-nothink", "on",
+        "--state-edit-skip-nothink", "off",
     };
     Config c2;
     CHECK_EQ(config_parse((int)(sizeof(argv_ok) / sizeof(argv_ok[0])),
@@ -759,7 +759,12 @@ TEST(state_edit_cli_flags_and_defaults) {
     CHECK(c2.state_edit_route_gate);
     CHECK_EQ(c2.state_edit_routes, std::string("coding_math_reason,tool_agent"));
     CHECK(std::fabs(c2.state_edit_min_margin - 0.85f) < 1e-6f);
-    CHECK(c2.state_edit_skip_nothink);
+    CHECK(!c2.state_edit_skip_nothink);
+
+    const char* argv_on[] = { "radiance", "--model", "dummy.rad", "--state-edit-skip-nothink", "on" };
+    Config c2_on;
+    CHECK_EQ(config_parse(5, const_cast<char**>(argv_on), &c2_on), RAD_OK);
+    CHECK(c2_on.state_edit_skip_nothink);
 
     /* Zero --state-edit-min-margin is valid (explicitly disables margin gate). */
     const char* argv_zero_mm[] = { "radiance", "--model", "dummy.rad", "--state-edit-min-margin", "0.0" };
