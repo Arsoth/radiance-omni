@@ -62,8 +62,57 @@ endif()
 
 set(CMAKE_HIP_PLATFORM "amd" CACHE STRING "HIP platform" FORCE)
 set(CMAKE_HIP_ROCM_ROOT "${ROCM_PATH}" CACHE PATH "ROCm root for CMake HIP language" FORCE)
+set(CMAKE_HIP_COMPILER_ROCM_ROOT "${ROCM_PATH}" CACHE PATH "ROCm root for CMake HIP compiler" FORCE)
 set(ENV{ROCM_PATH} "${ROCM_PATH}")
 set(ENV{HIP_PATH}  "${ROCM_PATH}")
+
+# TheRock's standalone `rocm_sdk_core` Windows wheel ships the full Clang HIP compiler, headers,
+# amdhip64.lib, runtime DLLs, and AMDGPU device bitcode, but moves `lib/cmake/hip-lang/` into the
+# separate `rocm_sdk_devel` tarball. When `hip-lang-config.cmake` is absent under ROCM_PATH,
+# synthesize a clean minimal hip-lang package inside the build tree (never mutating ROCM_PATH)
+# so CMake's `enable_language(HIP)` works out of the box with either wheel layout.
+if(NOT EXISTS "${ROCM_PATH}/lib/cmake/hip-lang/hip-lang-config.cmake" AND
+   NOT EXISTS "${ROCM_PATH}/lib64/cmake/hip-lang/hip-lang-config.cmake" AND
+   EXISTS "${ROCM_PATH}/lib/amdhip64.lib" AND
+   EXISTS "${ROCM_PATH}/include/hip/hip_runtime.h")
+  set(_rad_synth_rocm_lib "${CMAKE_BINARY_DIR}/win_rocm_lib")
+  set(_rad_synth_hip_cfg  "${_rad_synth_rocm_lib}/cmake/hip-lang/hip-lang-config.cmake")
+  set(_rad_hip_dll "${ROCM_PATH}/bin/amdhip64_7.dll")
+  if(NOT EXISTS "${_rad_hip_dll}")
+    set(_rad_hip_dll "${ROCM_PATH}/bin/amdhip64.dll")
+  endif()
+  file(MAKE_DIRECTORY "${_rad_synth_rocm_lib}/cmake/hip-lang")
+  file(WRITE "${_rad_synth_hip_cfg}"
+"# Synthesized by win/cmake/windows-rocm.cmake for standalone TheRock rocm_sdk_core wheels.
+set(HIP_COMPILER \"clang\")
+set(HIP_RUNTIME \"rocclr\")
+if(NOT TARGET hip-lang::amdhip64)
+  add_library(hip-lang::amdhip64 SHARED IMPORTED)
+  set_target_properties(hip-lang::amdhip64 PROPERTIES
+    IMPORTED_IMPLIB \"${ROCM_PATH}/lib/amdhip64.lib\"
+    IMPORTED_LOCATION \"${_rad_hip_dll}\"
+    INTERFACE_COMPILE_DEFINITIONS \"\$<\$<COMPILE_LANGUAGE:HIP>:__HIP_ROCclr__=1>\"
+    INTERFACE_INCLUDE_DIRECTORIES \"\$<\$<COMPILE_LANGUAGE:HIP>:${ROCM_PATH}/include>\"
+    INTERFACE_SYSTEM_INCLUDE_DIRECTORIES \"\$<\$<COMPILE_LANGUAGE:HIP>:${ROCM_PATH}/include>\")
+endif()
+if(NOT TARGET hip-lang::host)
+  add_library(hip-lang::host INTERFACE IMPORTED)
+  set_target_properties(hip-lang::host PROPERTIES
+    INTERFACE_LINK_LIBRARIES \"hip-lang::amdhip64\")
+endif()
+if(NOT TARGET hip-lang::device)
+  add_library(hip-lang::device INTERFACE IMPORTED)
+  set_target_properties(hip-lang::device PROPERTIES
+    INTERFACE_LINK_LIBRARIES \"hip-lang::host\"
+    INTERFACE_COMPILE_DEFINITIONS \"\$<\$<COMPILE_LANGUAGE:HIP>:__HIP_ROCclr__=1>\"
+    INTERFACE_INCLUDE_DIRECTORIES \"\$<\$<COMPILE_LANGUAGE:HIP>:${ROCM_PATH}/include>\"
+    INTERFACE_SYSTEM_INCLUDE_DIRECTORIES \"\$<\$<COMPILE_LANGUAGE:HIP>:${ROCM_PATH}/include>\"
+    INTERFACE_LINK_OPTIONS \"\$<\$<LINK_LANGUAGE:HIP>:--hip-link>\")
+endif()
+")
+  set(CMAKE_HIP_COMPILER_ROCM_LIB "${_rad_synth_rocm_lib}" CACHE PATH
+      "Synthesized hip-lang CMake package root for standalone rocm_sdk_core" FORCE)
+endif()
 
 # Default target architectures: RDNA4 (R9700 / RX 9070) + Strix Halo (RDNA 3.5).
 if(NOT DEFINED RAD_GPU_TARGETS OR "${RAD_GPU_TARGETS}" STREQUAL "")
