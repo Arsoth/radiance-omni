@@ -15,6 +15,7 @@ env:
   ROCM_WHEEL_VER: "10.2.0"
   ROCM_WHEEL_NAME: "rocm_sdk_core-10.2.0-py3-none-win_amd64.whl"
   ROCM_WHEEL_URL: "https://stable.repo.amd.com/rocm/core/whl-next/rocm-sdk-core/rocm_sdk_core-10.2.0-py3-none-win_amd64.whl"
+  ROCM_WHEEL_SHA256: "29bee175603f9fee6824027adf227a994be77e34d398f1700a817cbd17aa722f"
 
 jobs:
   windows-rocm:
@@ -53,6 +54,9 @@ jobs:
           curl.exe -fSL --retry 3 --retry-delay 5 -o "$whl" "$($env:ROCM_WHEEL_URL)"
           $hash = (Get-FileHash -Path "$whl" -Algorithm SHA256).Hash.ToLowerInvariant()
           Write-Host "Downloaded $($env:ROCM_WHEEL_NAME) SHA-256: $hash"
+          if ($hash -ne $env:ROCM_WHEEL_SHA256) {
+            throw "SHA-256 mismatch for $($env:ROCM_WHEEL_NAME): expected $($env:ROCM_WHEEL_SHA256), got $hash"
+          }
           New-Item -ItemType Directory -Force -Path "C:\rocm-sdk" | Out-Null
           python -c "import zipfile, sys; z = zipfile.ZipFile(sys.argv[1]); z.extractall(sys.argv[2]); print('Extracted', len(z.namelist()), 'entries')" "$whl" "C:\rocm-sdk"
           Remove-Item -Force "$whl"
@@ -82,16 +86,16 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           cmake -S . -B build -G Ninja `
-            -DCMAKE_TOOLCHAIN_FILE=win/cmake/windows-rocm.cmake `
-            -DROCM_PATH="$env:ROCM_PATH" `
-            -DRAD_GPU_TARGETS="gfx1201;gfx1151" `
-            -DRAD_HIP_OFFLOAD_JOBS=2 `
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo `
-            -DRAD_WITH_HIP=ON `
-            -DRAD_WITH_CUDA=OFF `
-            -DRAD_WITH_FFMPEG=OFF `
-            -DRAD_OMNI_ONLY=ON `
-            -DRAD_BUILD_TESTS=ON
+            "-DCMAKE_TOOLCHAIN_FILE=win/cmake/windows-rocm.cmake" `
+            "-DROCM_PATH=$env:ROCM_PATH" `
+            "-DRAD_GPU_TARGETS=gfx1201;gfx1151" `
+            "-DRAD_HIP_OFFLOAD_JOBS=2" `
+            "-DCMAKE_BUILD_TYPE=RelWithDebInfo" `
+            "-DRAD_WITH_HIP=ON" `
+            "-DRAD_WITH_CUDA=OFF" `
+            "-DRAD_WITH_FFMPEG=OFF" `
+            "-DRAD_OMNI_ONLY=ON" `
+            "-DRAD_BUILD_TESTS=ON"
 
       - name: Build radiance.exe, ROCm GPU plugins, arch plugins, and tools
         shell: pwsh
