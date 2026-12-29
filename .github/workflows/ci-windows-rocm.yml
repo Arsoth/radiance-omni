@@ -268,8 +268,8 @@ jobs:
                       if dll_name.startswith("amdhip64"):
                           hip_syms |= syms
                   for req in ("hipGetDeviceCount", "hipGetDeviceProperties"):
-                      if req not in hip_syms:
-                          sys.exit(f"FAIL: {p} missing required Windows HIP open-probe import `{req}`")
+                      if not any(s.startswith(req) for s in hip_syms):
+                          sys.exit(f"FAIL: {p} missing required Windows HIP open-probe import `{req}*` (got {sorted(hip_syms)})")
 
               print(f"  OK {p}: {len(exps)} exports, {len(host_syms)} verified radiance_host.dll delay-imports")
           '@ | python -
@@ -283,7 +283,7 @@ jobs:
           $env:RADIANCE_HOME = (Resolve-Path "build\radiance_home").Path
           .\build\bin\radiance.exe --help
           .\build\bin\r4d_selftest.exe --help
-          .\build\bin\rad-info.exe
+          .\build\bin\rad-info.exe --plugins
           .\build\bin\rad-schemas.exe `
             .\build\radiance_home\kernels\libr4d.dll `
             .\build\radiance_home\kernels\libhalo.dll `
