@@ -287,9 +287,9 @@ static float* s_scratch_pool = nullptr;
 static size_t s_scratch_sz = 0;
 
 template <int Bits>
-int launch_wa16_m64(long a, long wq, long bsz, size_t off_scale, size_t off_zero, size_t off_hi,
-                    long y, int M, int N, int K, int a_ld, int y_ld,
-                    int wv, int sk, int mb, int npw, int nt, int acc, long stream,
+int launch_wa16_m64(int64_t a, int64_t wq, int64_t bsz, size_t off_scale, size_t off_zero, size_t off_hi,
+                    int64_t y, int M, int N, int K, int a_ld, int y_ld,
+                    int wv, int sk, int mb, int npw, int nt, int acc, int64_t stream,
                     void* scratch_buf = nullptr, size_t scratch_bytes = 0)
 {
     if (!a || !wq || !bsz || !y) return -1;
@@ -454,7 +454,7 @@ int rad_gemm_nt_q_wa16_m64_impl(const RadArgs* a, RadStream s)
     const int e = launch_wa16_m64<Bits>(r3d_addr(A), r3d_addr(B), r3d_addr(BS),
                                         off_s, off_z, off_h,
                                         r3d_addr(Y), (int)M, (int)N, (int)K, (int)ap, (int)yp,
-                                        wv, sk, mb, npw, nt, acc, (long)(uintptr_t)s,
+                                        wv, sk, mb, npw, nt, acc, (int64_t)(uintptr_t)s,
                                         a->scratch, (size_t)(a->scratch_bytes > 0 ? a->scratch_bytes : 0));
     if (e == 0) return RAD_OK;
     return R3D_NO(e == -1 ? RAD_E_INVAL : e == -2 ? RAD_E_SHAPE : RAD_E_DEVICE);
@@ -526,11 +526,11 @@ extern "C" int64_t r3d_scratch_gemm_nt_q_wa16_m64(const RadArgs* a)
     return ntiles * max_sk * mtiles * 256 * (int64_t)sizeof(float);
 }
 
-extern "C" int r3d_gemm_nt_q_w4a16_m64(long a, long wq, long bsz, size_t off_scale,
-                                       size_t off_zero, long y, int M, int N, int K,
+extern "C" int r3d_gemm_nt_q_w4a16_m64(int64_t a, int64_t wq, int64_t bsz, size_t off_scale,
+                                       size_t off_zero, int64_t y, int M, int N, int K,
                                        int a_ld, int y_ld,
                                        int wv, int sk, int mb, int npw, int nt, int acc,
-                                       long stream)
+                                       int64_t stream)
 {
     return launch_wa16_m64<4>(a, wq, bsz, off_scale, off_zero, 0, y, M, N, K, a_ld, y_ld,
                               wv, sk, mb, npw, nt, acc, stream);
@@ -558,11 +558,11 @@ extern "C" int r3d_relayout_gemm_nt_q_w4a16(const RadParam* p, int n_p, int oper
     return rad_planes_relayout(enc, sel, pl, n, dst, dst_bytes);
 }
 
-extern "C" int r3d_gemm_nt_q_w5a16_m64(long a, long wq, long bsz, size_t off_scale,
-                                       size_t off_zero, size_t off_hi, long y, int M, int N,
+extern "C" int r3d_gemm_nt_q_w5a16_m64(int64_t a, int64_t wq, int64_t bsz, size_t off_scale,
+                                       size_t off_zero, size_t off_hi, int64_t y, int M, int N,
                                        int K, int a_ld, int y_ld,
                                        int wv, int sk, int mb, int npw, int nt,
-                                       long stream)
+                                       int64_t stream)
 {
     return launch_wa16_m64<5>(a, wq, bsz, off_scale, off_zero, off_hi, y, M, N, K, a_ld, y_ld,
                               wv, sk, mb, npw, nt, 0, stream);

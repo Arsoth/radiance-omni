@@ -137,9 +137,9 @@ struct Wres4Args {
   unsigned short* s_buf;
   const void*     wl;
   const void*     rl;
-  long            sld;
-  long            wst;
-  long            rst;
+  int64_t            sld;
+  int64_t            wst;
+  int64_t            rst;
   int             n;
   int             n8;
   uint32_t        inv_n8;
@@ -155,8 +155,8 @@ template <bool PIECED, class CH = R4dUnchained, bool WRES = false>
 __global__ void twoshot_4rank_coded_u4_kernel(
     const int4* __restrict__ in4, R4DArWidePeers<char, 3> peers, const char* __restrict__ my_base,
     unsigned int* __restrict__ my_flags, int4* __restrict__ out4,
-    unsigned int* __restrict__ seq_ctrs, ShardOff sh, long slot_stride_bytes,
-    long base_off_bytes, long shad_off_bytes, long b_off_bytes, int rank, int drain, int acq,
+    unsigned int* __restrict__ seq_ctrs, ShardOff sh, int64_t slot_stride_bytes,
+    int64_t base_off_bytes, int64_t shad_off_bytes, int64_t b_off_bytes, int rank, int drain, int acq,
     int pub, long long* gate, unsigned int* gate_ctr, int pieces_arg, Wres4Args wres = {}) {
   if constexpr (CH::on) r4d_chain_wait();
   constexpr int WS = 4;
@@ -225,7 +225,7 @@ __global__ void twoshot_4rank_coded_u4_kernel(
       uint4* dst_base = (uint4*)(pslot[p] + base_off_bytes);
       unsigned int* dst_spill = (unsigned int*)(pslot[p] + shad_off_bytes);
       for (int c = pA + wid; c < cE; c += nwarp) {
-        const long cbase = (long)c * (kNu4 * kWave) + lane;
+        const int64_t cbase = (int64_t)c * (kNu4 * kWave) + lane;
         auto enc_t = [&](int t, unsigned& b32) -> R4dArcEnc {
           const int g = c * kCg + t * kGpw + gw;
           const bool live = (g < g_len);
@@ -273,7 +273,7 @@ __global__ void twoshot_4rank_coded_u4_kernel(
     }
 
     for (int c = pA + wid; c < cE; c += nwarp) {
-      const long cbase = (long)c * (kNu4 * kWave) + lane;
+      const int64_t cbase = (int64_t)c * (kNu4 * kWave) + lane;
       uint4 pbase[NPEERS];
 #pragma unroll
       for (int p = 0; p < NPEERS; ++p) pbase[p] = peer_base[peers.rank[p]][c];
@@ -383,7 +383,7 @@ __global__ void twoshot_4rank_coded_u4_kernel(
       const unsigned int* src_spill = (const unsigned int*)(baseB + shad_off_bytes);
       int4* dst = out4 + (size_t)sh.off[owner] * kLpg;
       for (int c = pA + wid; c < cE; c += nwarp) {
-        const long cbase = (long)c * (kNu4 * kWave) + lane;
+        const int64_t cbase = (int64_t)c * (kNu4 * kWave) + lane;
         const uint4 bu = src_base[c];
         auto dec_t = [&](int t, unsigned bw, unsigned int w0, unsigned int w1, unsigned int w2) {
           const int g = c * kCg + t * kGpw + gw;
@@ -441,21 +441,21 @@ __global__ void twoshot_4rank_coded_u4_kernel(
   if constexpr (CH::on) r4d_chain_done();
 }
 
-static inline bool coded_u4_fits_slot(long n_elem, long slot_stride_bytes, const int* shard_weights = nullptr) {
+static inline bool coded_u4_fits_slot(int64_t n_elem, int64_t slot_stride_bytes, const int* shard_weights = nullptr) {
   if (n_elem < kGroup || n_elem % kGroup != 0) return false;
-  long off[5];
-  const long sg_l = r4d_ar_shard_table(n_elem / kGroup, 4, shard_weights, off);
-  const long sc_max = (sg_l + kCg - 1) / kCg;
-  const long b_off = ((sc_max * (long)kChunkBytes) + 255L) & ~255L;
+  int64_t off[5];
+  const int64_t sg_l = r4d_ar_shard_table(n_elem / kGroup, 4, shard_weights, off);
+  const int64_t sc_max = (sg_l + kCg - 1) / kCg;
+  const int64_t b_off = ((sc_max * (int64_t)kChunkBytes) + 255LL) & ~255LL;
   return 2 * b_off <= slot_stride_bytes;
 }
 
-static void launch_4rank_coded_u4(const long* peer_scratch, const long* peer_flags,
-                                  long my_scratch, long my_flags, long seq_ctrs,
-                                  long slot_stride_bytes, long inp, long out, long n_elem,
-                                  long dtype, long rank, long stream_i, long nblocks,
-                                  long nthreads, long drain, long acq, long pub, long gate,
-                                  long gate_ctr, const int* shard_weights, long pieces,
+static void launch_4rank_coded_u4(const int64_t* peer_scratch, const int64_t* peer_flags,
+                                  int64_t my_scratch, int64_t my_flags, int64_t seq_ctrs,
+                                  int64_t slot_stride_bytes, int64_t inp, int64_t out, int64_t n_elem,
+                                  int64_t dtype, int64_t rank, int64_t stream_i, int64_t nblocks,
+                                  int64_t nthreads, int64_t drain, int64_t acq, int64_t pub, int64_t gate,
+                                  int64_t gate_ctr, const int* shard_weights, int64_t pieces,
                                   bool chain = false, bool use_wres = false,
                                   Wres4Args wres = {}) {
   constexpr int WS = 4;
@@ -463,22 +463,22 @@ static void launch_4rank_coded_u4(const long* peer_scratch, const long* peer_fla
   if (rank < 0 || rank >= WS) throw std::runtime_error("coded_u4 ar: rank out of range");
   if (dtype != 0) throw std::runtime_error("coded_u4 ar: only bf16 payloads");
   if (n_elem % kGroup != 0) throw std::runtime_error("coded_u4 ar: n_elem must be multiple of 64");
-  const long n_groups = n_elem / kGroup;
+  const int64_t n_groups = n_elem / kGroup;
   if (n_groups < 1) throw std::runtime_error("coded_u4 ar: empty message");
 
-  long off[WS + 1];
-  const long sg_l = r4d_ar_shard_table(n_groups, WS, shard_weights, off);
+  int64_t off[WS + 1];
+  const int64_t sg_l = r4d_ar_shard_table(n_groups, WS, shard_weights, off);
   ShardOff sh{};
   for (int s = 0; s <= WS; ++s) sh.off[s] = (int)off[s];
   sh.sh_max = (int)sg_l;
   sh.sc_max = (int)((sg_l + kCg - 1) / kCg);
 
-  const long pay_bytes  = (long)sh.sc_max * kPayBytes;
-  const long base_off   = pay_bytes;
-  const long base_bytes = (long)sh.sc_max * kBaseBytes;
-  const long shad_off   = base_off + base_bytes;
-  const long shad_bytes = (long)sh.sc_max * kSpillBytes;
-  const long b_off      = (shad_off + shad_bytes + 255L) & ~255L;
+  const int64_t pay_bytes  = (int64_t)sh.sc_max * kPayBytes;
+  const int64_t base_off   = pay_bytes;
+  const int64_t base_bytes = (int64_t)sh.sc_max * kBaseBytes;
+  const int64_t shad_off   = base_off + base_bytes;
+  const int64_t shad_bytes = (int64_t)sh.sc_max * kSpillBytes;
+  const int64_t b_off      = (shad_off + shad_bytes + 255LL) & ~255LL;
   if (2 * b_off > slot_stride_bytes)
     throw std::runtime_error("coded_u4 ar: slot stride " + std::to_string(slot_stride_bytes) +
                              " too small (needs " + std::to_string(2 * b_off) + ")");
@@ -494,7 +494,7 @@ static void launch_4rank_coded_u4(const long* peer_scratch, const long* peer_fla
 
   if (pieces < 1 || pieces > R4D_AR_TS_MAX_PIECES)
     throw std::runtime_error("coded_u4 ar: pieces out of range");
-  const long chunks_a_block = (sh.sc_max + nb - 1) / nb;
+  const int64_t chunks_a_block = (sh.sc_max + nb - 1) / nb;
   const int np = (int)(pieces < chunks_a_block ? pieces : chunks_a_block);
 
   R4DArWidePeers<char, NPEERS> peers{};
@@ -506,11 +506,11 @@ static void launch_4rank_coded_u4(const long* peer_scratch, const long* peer_fla
     peers.rank[i]    = (i < (int)rank) ? i : i + 1;
   }
 
-  const long slot_bytes = 2L * WS * slot_stride_bytes;
-  const long flag_bytes = (long)nb * WS * (long)sizeof(unsigned int);
+  const int64_t slot_bytes = 2LL * WS * slot_stride_bytes;
+  const int64_t flag_bytes = (int64_t)nb * WS * (int64_t)sizeof(unsigned int);
   r4d_ar_check_extent(my_scratch, slot_bytes, "coded_u4 ar", "my_scratch");
   r4d_ar_check_extent(my_flags, flag_bytes, "coded_u4 ar", "my_flags");
-  r4d_ar_check_extent(seq_ctrs, 2L * R4D_AR_WIDE_MAX_BLOCKS * (long)sizeof(unsigned int),
+  r4d_ar_check_extent(seq_ctrs, 2LL * R4D_AR_WIDE_MAX_BLOCKS * (int64_t)sizeof(unsigned int),
                       "coded_u4 ar", "seq_ctrs");
   for (int i = 0; i < NPEERS; ++i) {
     r4d_ar_check_extent(peer_scratch[i], slot_bytes, "coded_u4 ar", "peer scratch");

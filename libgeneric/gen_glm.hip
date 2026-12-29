@@ -23,8 +23,8 @@ struct GemmF32W<true> {
 
 template <int R, int C, int U, bool WBF16 = false>
 __device__ __forceinline__ void
-    gemm_nt_f32_tile_body(const uint16_t* x, const void* w_raw, float* y, long xp, long wp,
-                          long yp, int m, int n, int k) {
+    gemm_nt_f32_tile_body(const uint16_t* x, const void* w_raw, float* y, int64_t xp, int64_t wp,
+                          int64_t yp, int m, int n, int k) {
     using W = GemmF32W<WBF16>;
     using w_t = typename W::val_t;
     const int lane = threadIdx.x & 31, c0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * C,
@@ -34,9 +34,9 @@ __device__ __forceinline__ void
     const w_t* w = (const w_t*)w_raw;
     const w_t* wc[C];
 #pragma unroll
-    for (int q = 0; q < R; ++q) xr[q] = x + (long)(r0 + q < m ? r0 + q : m - 1) * xp;
+    for (int q = 0; q < R; ++q) xr[q] = x + (int64_t)(r0 + q < m ? r0 + q : m - 1) * xp;
 #pragma unroll
-    for (int c = 0; c < C; ++c) wc[c] = w + (long)(c0 + c < n ? c0 + c : n - 1) * wp;
+    for (int c = 0; c < C; ++c) wc[c] = w + (int64_t)(c0 + c < n ? c0 + c : n - 1) * wp;
     float sum[R][C];
 #pragma unroll
     for (int q = 0; q < R; ++q)
@@ -82,12 +82,12 @@ __device__ __forceinline__ void
         if (r0 + q < m)
 #pragma unroll
             for (int c = 0; c < C; ++c)
-                if (c0 + c < n) y[(long)(r0 + q) * yp + c0 + c] = sum[q][c];
+                if (c0 + c < n) y[(int64_t)(r0 + q) * yp + c0 + c] = sum[q][c];
 }
 
 template <int R, int C, int U, class CH = GenUnchained, bool WBF16 = false>
 __global__ void __launch_bounds__(128)
-    gemm_nt_f32_tile_kernel(const uint16_t* x, const void* w, float* y, long xp, long wp, long yp,
+    gemm_nt_f32_tile_kernel(const uint16_t* x, const void* w, float* y, int64_t xp, int64_t wp, int64_t yp,
                             int m, int n, int k) {
     if (CH::on) gen_chain_wait();
     gemm_nt_f32_tile_body<R, C, U, WBF16>(x, w, y, xp, wp, yp, m, n, k);
@@ -105,8 +105,8 @@ inline bool pf_small_on() {
  * share x and the two row groups share w instead of every wave reloading them from global. */
 template <class CH>
 __global__ __launch_bounds__(256) void
-    gemm_nt_f32_lds_kernel(const uint16_t* x, const void* w_raw, float* y, long xp, long wp,
-                           long yp, int m, int n, int k) {
+    gemm_nt_f32_lds_kernel(const uint16_t* x, const void* w_raw, float* y, int64_t xp, int64_t wp,
+                           int64_t yp, int m, int n, int k) {
     if (CH::on) gen_chain_wait();
     (void)n;
     constexpr int BR = 16, BC = 16, BK = 128;
@@ -126,8 +126,8 @@ __global__ __launch_bounds__(256) void
 #pragma unroll
         for (int c = 0; c < 4; ++c) sum[q][c] = 0.0f;
     for (int kt = 0; kt < k; kt += BK) {
-        const uint4 xr = *reinterpret_cast<const uint4*>(x + (long)xrow * xp + kt + soff);
-        const uint4 wr = *reinterpret_cast<const uint4*>(w + (long)(n0 + srow) * wp + kt + soff);
+        const uint4 xr = *reinterpret_cast<const uint4*>(x + (int64_t)xrow * xp + kt + soff);
+        const uint4 wr = *reinterpret_cast<const uint4*>(w + (int64_t)(n0 + srow) * wp + kt + soff);
         sx[srow][soff + 0] = bf16_to_f32((uint16_t)(xr.x & 0xffffu));
         sx[srow][soff + 1] = bf16_to_f32((uint16_t)(xr.x >> 16));
         sx[srow][soff + 2] = bf16_to_f32((uint16_t)(xr.y & 0xffffu));
@@ -170,14 +170,14 @@ __global__ __launch_bounds__(256) void
         for (int q = 0; q < 8; ++q)
             if (rr0 + q < m)
 #pragma unroll
-                for (int c = 0; c < 4; ++c) y[(long)(rr0 + q) * yp + c0 + c] = sum[q][c];
+                for (int c = 0; c < 4; ++c) y[(int64_t)(rr0 + q) * yp + c0 + c] = sum[q][c];
     if (CH::on) gen_chain_done();
 }
 
 template <int R, int C, int U = 1, bool WBF16 = false>
 int gemm_f32_tile(RadStream stream, const RadTensor& x, const RadTensor& w, const RadTensor& y,
-                  long n, long k, bool chain) {
-    const long m = x.shape[0];
+                  int64_t n, int64_t k, bool chain) {
+    const int64_t m = x.shape[0];
     return GEN_EMIT(stream,
                     (chain ? gemm_nt_f32_tile_kernel<R, C, U, r4dchain, WBF16>
                            : gemm_nt_f32_tile_kernel<R, C, U, GenUnchained, WBF16>),
@@ -254,7 +254,7 @@ int router_pair(RadStream stream, const RadTensor& x, const RadTensor& w, const 
 int gemm_f32_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3) return RAD_E_INVAL;
     const auto &x = a->t[0], &w = a->t[1], &y = a->t[2];
-    const long n = gen_geti_or(a, "N", 0), k = gen_geti_or(a, "K", 0);
+    const int64_t n = gen_geti_or(a, "N", 0), k = gen_geti_or(a, "K", 0);
     const char* wd = gen_gets(a, "w_dtype");
     bool w_bf16 = false;
     if (wd && std::strcmp(wd, "f32") != 0) {
@@ -270,7 +270,7 @@ int gemm_f32_body(const RadArgs* a, RadStream stream) {
         w.stride[1] != 1 || y.stride[1] != 1 || x.stride[0] < k || w.stride[0] < k ||
         y.stride[0] < n)
         return RAD_E_SHAPE;
-    const long rows = x.shape[0];
+    const int64_t rows = x.shape[0];
     const bool chain = gen_geti_or(a, "chain", 0) != 0;
     if (w_bf16 && rows == 6 && n == 384 && k == 5120 && x.stride[0] <= 65536 && y.stride[0] <= 65536 &&
         w.stride[0] <= 65536 && !(x.stride[0] % 4) && !(w.stride[0] % 4) && !(uintptr_t(x.data) & 7) &&
@@ -302,29 +302,29 @@ int gemm_f32_body(const RadArgs* a, RadStream stream) {
     return gemm_f32_tile<8, 4>(stream, x, w, y, n, k, chain);
 }
 
-constexpr long kSwiRowsGrid = 65535;
+constexpr int64_t kSwiRowsGrid = 65535;
 __device__ __forceinline__ float swiglu_clamped_elem(float g_in, float u_in, float limit) {
     const float g = fminf(g_in, limit);
     const float u = fminf(fmaxf(u_in, -limit), limit);
     return (g / (1.0f + expf(-g))) * u;
 }
 
-__device__ __forceinline__ void swiglu_clamped_rows(const uint16_t* gu, uint16_t* y, long gp, long yp,
-                                                    int n, float limit, long rows) {
+__device__ __forceinline__ void swiglu_clamped_rows(const uint16_t* gu, uint16_t* y, int64_t gp, int64_t yp,
+                                                    int n, float limit, int64_t rows) {
     const int i = blockIdx.y * 256 + threadIdx.x;
     if (i >= n) return;
-    for (long r = blockIdx.x; r < rows; r += gridDim.x) {
+    for (int64_t r = blockIdx.x; r < rows; r += gridDim.x) {
         y[r * yp + i] = f32_to_bf16(
             swiglu_clamped_elem(bf16_to_f32(gu[r * gp + i]), bf16_to_f32(gu[r * gp + n + i]), limit));
     }
 }
 
 __device__ __forceinline__ void swiglu_clamped_vec8_rows(const uint16_t* __restrict__ gu,
-                                                         uint16_t* __restrict__ y, long gp, long yp,
-                                                         int n8, float limit, long rows) {
+                                                         uint16_t* __restrict__ y, int64_t gp, int64_t yp,
+                                                         int n8, float limit, int64_t rows) {
     const int i = blockIdx.y * 256 + threadIdx.x;
     if (i >= n8) return;
-    for (long r = blockIdx.x; r < rows; r += gridDim.x) {
+    for (int64_t r = blockIdx.x; r < rows; r += gridDim.x) {
         const uint4* __restrict__ g_row = (const uint4*)(gu + (size_t)r * (size_t)gp);
         const uint4* __restrict__ u_row = g_row + n8;
         uint4* __restrict__ y_row = (uint4*)(y + (size_t)r * (size_t)yp);
@@ -346,8 +346,8 @@ __device__ __forceinline__ void swiglu_clamped_vec8_rows(const uint16_t* __restr
 /* Chained form (gen_chain.h): per-lane reads allow the vector acquire; the body is a device helper
  * so every block reaches gen_chain_done(). */
 template <class CH = GenUnchained>
-__global__ void swiglu_clamped_kernel(const uint16_t* gu, uint16_t* y, long gp, long yp, int n,
-                                      float limit, long rows) {
+__global__ void swiglu_clamped_kernel(const uint16_t* gu, uint16_t* y, int64_t gp, int64_t yp, int n,
+                                      float limit, int64_t rows) {
     if constexpr (CH::on) gen_chain_wait_vec();
     swiglu_clamped_rows(gu, y, gp, yp, n, limit, rows);
     if constexpr (CH::on) gen_chain_done();
@@ -355,18 +355,18 @@ __global__ void swiglu_clamped_kernel(const uint16_t* gu, uint16_t* y, long gp, 
 
 template <class CH = GenUnchained>
 __global__ void swiglu_clamped_vec8_kernel(const uint16_t* __restrict__ gu,
-                                           uint16_t* __restrict__ y, long gp, long yp, int n8,
-                                           float limit, long rows) {
+                                           uint16_t* __restrict__ y, int64_t gp, int64_t yp, int n8,
+                                           float limit, int64_t rows) {
     if constexpr (CH::on) gen_chain_wait_vec();
     swiglu_clamped_vec8_rows(gu, y, gp, yp, n8, limit, rows);
     if constexpr (CH::on) gen_chain_done();
 }
 
-__global__ void swiglu_step_kernel(const uint16_t* gu, uint16_t* y, long gp, long yp, int n,
-                                   float limit, long rows) {
+__global__ void swiglu_step_kernel(const uint16_t* gu, uint16_t* y, int64_t gp, int64_t yp, int n,
+                                   float limit, int64_t rows) {
     const int i = blockIdx.y * 256 + threadIdx.x;
     if (i >= n) return;
-    for (long r = blockIdx.x; r < rows; r += gridDim.x) {
+    for (int64_t r = blockIdx.x; r < rows; r += gridDim.x) {
         const float x = bf16_to_f32(gu[r * gp + i]);
         const float g = fminf(x / (1.0f + expf(-x)), limit);
         const float u = fminf(fmaxf(bf16_to_f32(gu[r * gp + n + i]), -limit), limit);
@@ -377,7 +377,7 @@ __global__ void swiglu_step_kernel(const uint16_t* gu, uint16_t* y, long gp, lon
 int clamped_body(const RadArgs* a, RadStream stream, bool step = false) {
     if (!a || a->n_t < 2) return RAD_E_INVAL;
     const auto &gu = a->t[0], &y = a->t[1];
-    const long n = gen_geti_or(a, "n", 0);
+    const int64_t n = gen_geti_or(a, "n", 0);
     const float limit = (float)gen_getf(a, "limit", 0);
     if (gu.dtype != RAD_BF16 || y.dtype != RAD_BF16) return RAD_E_DTYPE;
     if (n < 1 || n > INT_MAX / 2 || !std::isfinite(limit) || limit <= 0 || !gu.data || !y.data ||
@@ -385,7 +385,7 @@ int clamped_body(const RadArgs* a, RadStream stream, bool step = false) {
         gu.shape[0] != y.shape[0] || gu.shape[1] != 2 * n || y.shape[1] != n || gu.stride[1] != 1 ||
         y.stride[1] != 1 || gu.stride[0] < 2 * n || y.stride[0] < n || (n + 255) / 256 > 65535)
         return RAD_E_SHAPE;
-    const long rows = y.shape[0];
+    const int64_t rows = y.shape[0];
     if (step) {
         const dim3 grid((unsigned)(rows < kSwiRowsGrid ? rows : kSwiRowsGrid),
                         (unsigned)((n + 255) / 256));
@@ -420,11 +420,11 @@ int clamped_body(const RadArgs* a, RadStream stream, bool step = false) {
 
 template <class CH = GenUnchained>
 __global__ void __launch_bounds__(256)
-    swiglu_clamped_quant_kernel(const uint16_t* gu, uint16_t* y, uint8_t* q, float* s, long gp,
-                                long yp, long qp, long sp, int n, int nkb, float limit, long rows) {
+    swiglu_clamped_quant_kernel(const uint16_t* gu, uint16_t* y, uint8_t* q, float* s, int64_t gp,
+                                int64_t yp, int64_t qp, int64_t sp, int n, int nkb, float limit, int64_t rows) {
     if constexpr (CH::on) gen_chain_wait_vec();
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
-    for (long r = blockIdx.x; r < rows; r += gridDim.x) {
+    for (int64_t r = blockIdx.x; r < rows; r += gridDim.x) {
         for (int kb = wave; kb < nkb; kb += (int)(blockDim.x >> 5)) {
             const int c0 = kb * 128 + lane * 4;
             float v[4], m = 0.0f;
@@ -457,7 +457,7 @@ int clamped_quant_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3) return RAD_E_INVAL;
     const auto &gu = a->t[0], &q = a->t[1], &sc = a->t[2];
     const RadTensor* y = a->n_t > 3 ? gen_opt(a, 3) : nullptr;
-    const long n = gen_geti_or(a, "n", 0), nkb = (n + 127) / 128;
+    const int64_t n = gen_geti_or(a, "n", 0), nkb = (n + 127) / 128;
     const float limit = (float)gen_getf(a, "limit", 0);
     if (gu.dtype != RAD_BF16 || q.dtype != RAD_F8E4M3 || sc.dtype != RAD_F32 ||
         (y && y->dtype != RAD_BF16))
@@ -471,25 +471,25 @@ int clamped_quant_body(const RadArgs* a, RadStream stream) {
         (y && (y->rank != 2 || y->shape[0] != gu.shape[0] || y->shape[1] != n ||
                y->stride[1] != 1 || y->stride[0] < n)))
         return RAD_E_SHAPE;
-    const long rows = gu.shape[0];
+    const int64_t rows = gu.shape[0];
     const unsigned thr = (unsigned)(nkb < 8 ? nkb : 8) * 32u;
     const dim3 grid((unsigned)(rows < kSwiRowsGrid ? rows : kSwiRowsGrid));
     if (gen_geti_or(a, "chain", 0) != 0 && gen_chain_rows_ok(rows))
         return GEN_EMIT(stream, swiglu_clamped_quant_kernel<r4dchain>, grid, dim3(thr), 0,
                         (const uint16_t*)gu.data, y ? (uint16_t*)y->data : (uint16_t*)nullptr,
-                        (uint8_t*)q.data, (float*)sc.data, gu.stride[0], y ? (long)y->stride[0] : 0L,
+                        (uint8_t*)q.data, (float*)sc.data, gu.stride[0], y ? (int64_t)y->stride[0] : 0LL,
                         q.stride[0], sc.stride[0], (int)n, (int)nkb, limit, rows);
     return GEN_EMIT(stream, swiglu_clamped_quant_kernel<GenUnchained>, grid, dim3(thr), 0,
                     (const uint16_t*)gu.data, y ? (uint16_t*)y->data : (uint16_t*)nullptr,
-                    (uint8_t*)q.data, (float*)sc.data, gu.stride[0], y ? (long)y->stride[0] : 0L,
+                    (uint8_t*)q.data, (float*)sc.data, gu.stride[0], y ? (int64_t)y->stride[0] : 0LL,
                     q.stride[0], sc.stride[0], (int)n, (int)nkb, limit, rows);
 }
 
-__global__ void swiglu_oss_kernel(const uint16_t* gu, uint16_t* y, long gp, long yp, int n,
-                                  float alpha, float limit, long rows) {
+__global__ void swiglu_oss_kernel(const uint16_t* gu, uint16_t* y, int64_t gp, int64_t yp, int n,
+                                  float alpha, float limit, int64_t rows) {
     const int i = blockIdx.y * 256 + threadIdx.x;
     if (i >= n) return;
-    for (long r = blockIdx.x; r < rows; r += gridDim.x) {
+    for (int64_t r = blockIdx.x; r < rows; r += gridDim.x) {
         const float g = fminf(bf16_to_f32(gu[r * gp + i]), limit);
         const float u = fminf(fmaxf(bf16_to_f32(gu[r * gp + n + i]), -limit), limit);
         y[r * yp + i] = f32_to_bf16((g / (1.0f + expf(-alpha * g))) * (u + 1.0f));
@@ -501,11 +501,11 @@ __device__ __forceinline__ float bias_f32(uint16_t v) { return bf16_to_f32(v); }
 
 template <typename BiasT>
 __global__ void moe_bias_add_kernel(uint16_t* y, const BiasT* bias, const int32_t* off,
-                                    long yp, long bp, int N, int ne, long rows) {
+                                    int64_t yp, int64_t bp, int N, int ne, int64_t rows) {
     const int j = (int)blockIdx.y * 256 + (int)threadIdx.x;
     if (j >= N) return;
     const int off0 = off[0], offN = off[ne];
-    for (long r = blockIdx.x; r < rows; r += gridDim.x) {
+    for (int64_t r = blockIdx.x; r < rows; r += gridDim.x) {
         if (r < off0 || r >= offN) continue;
         int lo = 0, hi = ne;
         while (lo + 1 < hi) {
@@ -513,14 +513,14 @@ __global__ void moe_bias_add_kernel(uint16_t* y, const BiasT* bias, const int32_
             if (off[mid] <= r) lo = mid;
             else hi = mid;
         }
-        y[r * yp + j] = f32_to_bf16(bf16_to_f32(y[r * yp + j]) + bias_f32(bias[(long)lo * bp + j]));
+        y[r * yp + j] = f32_to_bf16(bf16_to_f32(y[r * yp + j]) + bias_f32(bias[(int64_t)lo * bp + j]));
     }
 }
 
 int swiglu_oss_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 2) return RAD_E_INVAL;
     const auto &gu = a->t[0], &y = a->t[1];
-    const long n = gen_geti_or(a, "n", 0);
+    const int64_t n = gen_geti_or(a, "n", 0);
     const float alpha = (float)gen_getf(a, "alpha", 0);
     const float limit = (float)gen_getf(a, "limit", 0);
     if (gu.dtype != RAD_BF16 || y.dtype != RAD_BF16) return RAD_E_DTYPE;
@@ -530,7 +530,7 @@ int swiglu_oss_body(const RadArgs* a, RadStream stream) {
         y.shape[1] != n || gu.stride[1] != 1 || y.stride[1] != 1 || gu.stride[0] < 2 * n ||
         y.stride[0] < n || (n + 255) / 256 > 65535)
         return RAD_E_SHAPE;
-    const long rows = y.shape[0];
+    const int64_t rows = y.shape[0];
     const dim3 grid((unsigned)(rows < kSwiRowsGrid ? rows : kSwiRowsGrid), (unsigned)((n + 255) / 256));
     return GEN_EMIT(stream, swiglu_oss_kernel, grid, dim3(256), 0, (const uint16_t*)gu.data,
                     (uint16_t*)y.data, gu.stride[0], y.stride[0], (int)n, alpha, limit, rows);
@@ -539,7 +539,7 @@ int swiglu_oss_body(const RadArgs* a, RadStream stream) {
 int moe_bias_add_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3) return RAD_E_INVAL;
     const auto &y = a->t[0], &bias = a->t[1], &off = a->t[2];
-    const long N = gen_geti_or(a, "N", 0), ne = gen_geti_or(a, "n_expert", 0);
+    const int64_t N = gen_geti_or(a, "N", 0), ne = gen_geti_or(a, "n_expert", 0);
     if (y.dtype != RAD_BF16 || (bias.dtype != RAD_F32 && bias.dtype != RAD_BF16) ||
         off.dtype != RAD_I32)
         return RAD_E_DTYPE;
@@ -549,7 +549,7 @@ int moe_bias_add_body(const RadArgs* a, RadStream stream) {
         bias.stride[1] != 1 || y.stride[0] < N || bias.stride[0] < N || off.rank != 1 ||
         off.shape[0] < ne + 1 || (N + 255) / 256 > 65535)
         return RAD_E_SHAPE;
-    const long rows = y.shape[0];
+    const int64_t rows = y.shape[0];
     const dim3 grid((unsigned)(rows < kSwiRowsGrid ? rows : kSwiRowsGrid), (unsigned)((N + 255) / 256));
     if (bias.dtype == RAD_F32)
         return GEN_EMIT(stream, moe_bias_add_kernel<float>, grid, dim3(256), 0, (uint16_t*)y.data,

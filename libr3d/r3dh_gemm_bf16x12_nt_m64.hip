@@ -55,8 +55,8 @@
 // The tiled row's fall-through helpers live in libhalo now (halo_gemm_bf16_nt_tiled.hip, declared
 // C-linkage in halo.h), compiled into libr3d directly; the extern "C" spellings match.
 extern "C" int halo_gemm_bf16_nt_tiled_arm(int M, int N);
-extern "C" int halo_gemm_bf16_nt_tiled(long a, long w, long c, int M, int K, int N, int SK, int tile,
-                                       long stream);
+extern "C" int halo_gemm_bf16_nt_tiled(int64_t a, int64_t w, int64_t c, int M, int K, int N, int SK, int tile,
+                                       int64_t stream);
 
 // Global-address-space pointers, as r3dh_gemm_bf16_nt_m64.hip holds them (a generic pointer makes
 // the loads flat_load, which on RDNA also increments dscnt). The 16-byte element is a clang vector,
@@ -284,8 +284,8 @@ __global__ __launch_bounds__(1024) void r3dh_r4dchain_gemm_bf16x12_nt_m64(
 // grid = ceil(ceil(N/16)/WV) x ceil(ceil(M/16)/MB) blocks; block = WV*SK waves, as in
 // r3dh_gemm_bf16_nt_m64. `pre` picks the PRE form, which exists at MB <= 2. `chain` the chained
 // form: the grid covers every row in one launch, so a chained op publishes one completion.
-static void x12_launch(long a, long sm, long d, long e, long esc, long c, int M, int K, int N,
-                       int WV, int SK, int MB, bool pre, bool chain, long stream) {
+static void x12_launch(int64_t a, int64_t sm, int64_t d, int64_t e, int64_t esc, int64_t c, int M, int K, int N,
+                       int WV, int SK, int MB, bool pre, bool chain, int64_t stream) {
   if (M < 1 || M > R3DH_X12_MAX_M)
     throw std::runtime_error("r4d gemm_bf16x12_nt_m64: M out of range");
   if (SK < 1 || K % (SK * 32))
@@ -351,7 +351,7 @@ __global__ __launch_bounds__(256) void r3dh_bf16x12_unpack_kernel(
 }
 
 // grid = ceil(nblk / 256) blocks of 256 threads. The launch's HIP error.
-static int x12_unpack(long sm, long d, long e, long esc, long w, long long nblk, long stream) {
+static int x12_unpack(int64_t sm, int64_t d, int64_t e, int64_t esc, int64_t w, long long nblk, int64_t stream) {
   hipLaunchKernelGGL(r3dh_bf16x12_unpack_kernel, dim3((unsigned)((nblk + 255) / 256)), dim3(256), 0,
                      (hipStream_t)stream, (const unsigned char*)sm, (const unsigned char*)d,
                      (const unsigned char*)e, (const unsigned char*)esc, (r3dh_x12_u4*)w,
@@ -394,11 +394,11 @@ extern "C" int r3dh_rad_gemm_bf16x12_m64(const RadArgs* a, RadStream s) {
   // runs as the plain one there.
   const bool chain = r3dh_geti_or(a, "chain", 0) != 0 && g.M <= 64;
   const R3dhX12Regions rg = r3dh_x12_regions(g.N, g.K, 0);
-  const long w = r3dh_addr(g.b);
+  const int64_t w = r3dh_addr(g.b);
   R3DH_TRY("gemm_bf16x12_nt_m64",
       x12_launch(r3dh_addr(g.a), w + rg.sm, w + rg.d, w + rg.e, w + rg.esc, r3dh_addr(g.y),
                  (int)g.M, (int)g.K, (int)g.N, c.wv, c.sk, c.mb, pre, chain,
-                 (long)(uintptr_t)s));
+                 (int64_t)(uintptr_t)s));
   return RAD_OK;
 }
 
@@ -430,7 +430,7 @@ extern "C" int r3dh_rad_gemm_bf16x12_tiled(const RadArgs* a, RadStream s) {
   if (tile == 0) tile = halo_gemm_bf16_nt_tiled_arm((int)g.M, (int)g.N);
   if (tile != 1 && tile != 2) return R3DH_NO(RAD_E_SHAPE);
   const R3dhX12Regions rg = r3dh_x12_regions(g.N, g.K, 0);
-  const long w = r3dh_addr(g.b), wb = (long)(uintptr_t)a->scratch, st = (long)(uintptr_t)s;
+  const int64_t w = r3dh_addr(g.b), wb = (int64_t)(uintptr_t)a->scratch, st = (int64_t)(uintptr_t)s;
   if (x12_unpack(w + rg.sm, w + rg.d, w + rg.e, w + rg.esc, wb, g.N * (g.K / R3DH_X12_BLOCK), st))
     return R3DH_NO(RAD_E_DEVICE);
   const int e = halo_gemm_bf16_nt_tiled(r3dh_addr(g.a), wb, r3dh_addr(g.y), (int)g.M, (int)g.K,

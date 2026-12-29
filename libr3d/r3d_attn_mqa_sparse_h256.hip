@@ -88,7 +88,7 @@ struct Meta {
     const int32_t*  len;
     uint16_t*       out;
     float*          part;
-    long q_r, q_h, o_r, o_h, kv_p, kv_t, sl_r, sl_c, ln_s;
+    int64_t q_r, q_h, o_r, o_h, kv_p, kv_t, sl_r, sl_c, ln_s;
     int  rows, heads, bs, max_sel, max_slots, splits, chunk;
     float sscale;                            /* scale * log2(e) */
 };
@@ -125,9 +125,9 @@ __device__ __forceinline__ r3dh_u32x4 fp8x8_bf16(uint2 w) {
  * or its slot is negative or out of range. */
 __device__ __forceinline__ const uint8_t* key_row(const Meta& M, int r, int k, int end) {
     if (k >= end) return nullptr;
-    const int sl = M.slots[(long)r * M.sl_r + (long)k * M.sl_c];
+    const int sl = M.slots[(int64_t)r * M.sl_r + (int64_t)k * M.sl_c];
     if (sl < 0 || sl >= M.max_slots) return nullptr;
-    return M.kv + (long)(sl / M.bs) * M.kv_p + (long)(sl % M.bs) * M.kv_t;
+    return M.kv + (int64_t)(sl / M.bs) * M.kv_p + (int64_t)(sl % M.bs) * M.kv_t;
 }
 
 template <bool FP8>
@@ -144,7 +144,7 @@ __global__ __launch_bounds__(kThreads) void mqa_sparse_h256_kernel(Meta M) {
     const int head = hg * 16 + n;
     const bool hv = head < M.heads;
 
-    const int live = min(max(M.len[(long)r * M.ln_s], 0), M.max_sel);
+    const int live = min(max(M.len[(int64_t)r * M.ln_s], 0), M.max_sel);
     const int k0 = sp * M.chunk;
     const int k1 = min(live, k0 + M.chunk);
     const int total = max(0, k1 - k0);
@@ -153,7 +153,7 @@ __global__ __launch_bounds__(kThreads) void mqa_sparse_h256_kernel(Meta M) {
     /* Q^T fragment (B): head n, dims 64 sl + 16 c .. + 15, the whole run in every lane */
     v16s_t qf[kDW / 16];
     {
-        const uint16_t* qp = M.q + (long)r * M.q_r + (long)head * M.q_h + sl * kDW;
+        const uint16_t* qp = M.q + (int64_t)r * M.q_r + (int64_t)head * M.q_h + sl * kDW;
 #pragma unroll
         for (int c = 0; c < kDW / 16; ++c)
 #pragma unroll
@@ -306,7 +306,7 @@ __global__ __launch_bounds__(kThreads) void mqa_sparse_h256_kernel(Meta M) {
     const float lt = l + xor16(l);
     if (!hv) return;
     if (M.part) {
-        float* pp = M.part + (((long)r * M.heads + head) * M.splits + sp) * kPart;
+        float* pp = M.part + (((int64_t)r * M.heads + head) * M.splits + sp) * kPart;
 #pragma unroll
         for (int c = 0; c < kDW / 16; ++c)
 #pragma unroll
@@ -318,7 +318,7 @@ __global__ __launch_bounds__(kThreads) void mqa_sparse_h256_kernel(Meta M) {
         return;
     }
     const float inv = lt > 0.0f ? 1.0f / lt : 0.0f;
-    uint16_t* op = M.out + (long)r * M.o_r + (long)head * M.o_h + sl * kDW + hh;
+    uint16_t* op = M.out + (int64_t)r * M.o_r + (int64_t)head * M.o_h + sl * kDW + hh;
 #pragma unroll
     for (int c = 0; c < kDW / 16; ++c)
 #pragma unroll
@@ -328,37 +328,37 @@ __global__ __launch_bounds__(kThreads) void mqa_sparse_h256_kernel(Meta M) {
 /* The split partials of a (row, head) merged in chunk order: one thread a dim. */
 __global__ __launch_bounds__(kD) void mqa_sparse_h256_merge(Meta M) {
     const int r = (int)blockIdx.x, head = (int)blockIdx.y, d = (int)threadIdx.x;
-    const float* pp = M.part + ((long)r * M.heads + head) * M.splits * kPart;
+    const float* pp = M.part + ((int64_t)r * M.heads + head) * M.splits * kPart;
     float mx = -__builtin_inff();
-    for (int s = 0; s < M.splits; ++s) mx = fmaxf(mx, pp[(long)s * kPart + kD]);
+    for (int s = 0; s < M.splits; ++s) mx = fmaxf(mx, pp[(int64_t)s * kPart + kD]);
     float acc = 0.0f, den = 0.0f;
     if (mx != -__builtin_inff()) {
         for (int s = 0; s < M.splits; ++s) {
-            const float ms = pp[(long)s * kPart + kD];
+            const float ms = pp[(int64_t)s * kPart + kD];
             if (ms == -__builtin_inff()) continue;
             const float w = ex2(ms - mx);
-            den += pp[(long)s * kPart + kD + 1] * w;
-            acc += pp[(long)s * kPart + d] * w;
+            den += pp[(int64_t)s * kPart + kD + 1] * w;
+            acc += pp[(int64_t)s * kPart + d] * w;
         }
     }
     const float inv = den > 0.0f ? 1.0f / den : 0.0f;
-    M.out[(long)r * M.o_r + (long)head * M.o_h + d] = f32_to_bf16(acc * inv);
+    M.out[(int64_t)r * M.o_r + (int64_t)head * M.o_h + d] = f32_to_bf16(acc * inv);
 }
 
 /* [M, heads, D] or packed [M, heads * D] bf16, unit innermost stride (libref parse_head_mat) */
-bool head_mat(const RadTensor* t, long rows, long heads, long* rs, long* hs) {
+bool head_mat(const RadTensor* t, int64_t rows, int64_t heads, int64_t* rs, int64_t* hs) {
     if (!t || t->dtype != RAD_BF16 || t->shape[0] < rows) return false;
     if (t->rank == 3) {
         if (t->shape[1] != heads || t->shape[2] != kD || t->stride[2] != 1 ||
             t->stride[1] < kD || t->stride[0] < heads * t->stride[1])
             return false;
-        *rs = (long)t->stride[0];
-        *hs = (long)t->stride[1];
+        *rs = (int64_t)t->stride[0];
+        *hs = (int64_t)t->stride[1];
         return true;
     }
     if (t->rank == 2) {
         if (t->shape[1] != heads * kD || t->stride[1] != 1 || t->stride[0] < heads * kD) return false;
-        *rs = (long)t->stride[0];
+        *rs = (int64_t)t->stride[0];
         *hs = kD;
         return true;
     }
@@ -367,21 +367,21 @@ bool head_mat(const RadTensor* t, long rows, long heads, long* rs, long* hs) {
 
 /* The chunk a split launch cuts a slot list of `max_sel` into: at most kMaxSplits chunks of a
  * multiple of 16 slots, at least kMinChunk. A function of the list's width alone. */
-int split_chunk(long max_sel) {
-    long c = (max_sel + kMaxSplits - 1) / kMaxSplits;
+int split_chunk(int64_t max_sel) {
+    int64_t c = (max_sel + kMaxSplits - 1) / kMaxSplits;
     c = (c + 15) / 16 * 16;
-    return (int)std::max<long>(c, kMinChunk);
+    return (int)std::max<int64_t>(c, kMinChunk);
 }
 
 } /* namespace */
 
 extern "C" int64_t r3d_rad_mqa_attn_sparse_h256_scratch(const RadArgs* a) {
-    const long heads = (long)r3dh_geti_or(a, "heads", 0);
-    long rows = (long)r3dh_geti_or(a, "M", 0);
-    if (rows <= 0 && r3dh_opt(a, 0)) rows = (long)r3dh_opt(a, 0)->shape[0];
+    const int64_t heads = (int64_t)r3dh_geti_or(a, "heads", 0);
+    int64_t rows = (int64_t)r3dh_geti_or(a, "M", 0);
+    if (rows <= 0 && r3dh_opt(a, 0)) rows = (int64_t)r3dh_opt(a, 0)->shape[0];
     if (heads < 1 || heads > 64 || rows < 1) return 0;
-    const long parts = std::max<long>(std::min<long>(rows, kSplitRows) * kMaxSplits,
-                                      std::min<long>(rows, kSplitRowsWide) * (kMaxSplits / kWideFactor));
+    const int64_t parts = std::max<int64_t>(std::min<int64_t>(rows, kSplitRows) * kMaxSplits,
+                                      std::min<int64_t>(rows, kSplitRowsWide) * (kMaxSplits / kWideFactor));
     return (int64_t)parts * heads * kPart * 4;
 }
 
@@ -397,11 +397,11 @@ extern "C" int r3d_rad_mqa_attn_sparse_h256(const RadArgs* a, RadStream s) {
     const RadTensor* os    = a->n_t > 6 ? r3dh_opt(a, 6) : nullptr;
     if (!q || !kv || !slots || !len || !out || !oq != !os) return R3DH_NO(RAD_E_INVAL);
 
-    const long M_t   = q->rank >= 2 ? (long)q->shape[0] : 0;
-    const long M     = std::min<long>(M_t, (long)r3dh_geti_or(a, "M", M_t));
-    const long heads = (long)r3dh_geti_or(a, "heads", 0);
-    const long D     = (long)r3dh_geti_or(a, "head_dim", 0);
-    const long bs    = (long)r3dh_geti_or(a, "block_size", 0);
+    const int64_t M_t   = q->rank >= 2 ? (int64_t)q->shape[0] : 0;
+    const int64_t M     = std::min<int64_t>(M_t, (int64_t)r3dh_geti_or(a, "M", M_t));
+    const int64_t heads = (int64_t)r3dh_geti_or(a, "heads", 0);
+    const int64_t D     = (int64_t)r3dh_geti_or(a, "head_dim", 0);
+    const int64_t bs    = (int64_t)r3dh_geti_or(a, "block_size", 0);
     const float scale = (float)r3dh_getf(a, "scale", 0.0);
     const char* kvd  = r3dh_gets(a, "kv_dtype");
     const char* dt   = r3dh_gets(a, "dtype");
@@ -418,26 +418,26 @@ extern "C" int r3d_rad_mqa_attn_sparse_h256(const RadArgs* a, RadStream s) {
     if (M < 1 || M > 65535 || heads < 1 || heads > 64 || D != kD || bs < 1) return R3DH_NO(RAD_E_SHAPE);
     if (!std::isfinite(scale) || scale <= 0.0f) return R3DH_NO(RAD_E_INVAL);
 
-    long q_r = 0, q_h = 0, o_r = 0, o_h = 0;
+    int64_t q_r = 0, q_h = 0, o_r = 0, o_h = 0;
     if (!head_mat(q, M, heads, &q_r, &q_h) || !head_mat(out, M, heads, &o_r, &o_h))
         return R3DH_NO(RAD_E_SHAPE);
-    long qgroup = 0;
+    int64_t qgroup = 0;
     if (oq) {
         if (oq->dtype != RAD_I8 || os->dtype != RAD_F32) return R3DH_NO(RAD_E_DTYPE);
-        const long n = heads * kD;
+        const int64_t n = heads * kD;
         if (o_h != kD || o_r != n || !r3dh_contig(oq) || !r3dh_contig(os))
             return R3DH_NO(RAD_E_STRIDE);
         if (oq->rank < 2 || oq->shape[0] < M || r3dh_numel(oq) != oq->shape[0] * n || os->rank < 2 ||
             os->shape[0] < M)
             return R3DH_NO(RAD_E_SHAPE);
-        const long ns = (long)(r3dh_numel(os) / os->shape[0]);
+        const int64_t ns = (int64_t)(r3dh_numel(os) / os->shape[0]);
         qgroup = ns == n / 128 ? 128 : ns == n / 256 ? 256 : 0;
         if (!qgroup) return R3DH_NO(RAD_E_SHAPE);
     }
-    const long row = fp8 ? 2 * kD + 4 * (2 * kD / 128) : 2 * kD;
+    const int64_t row = fp8 ? 2 * kD + 4 * (2 * kD / 128) : 2 * kD;
     if (kv->rank != 4 || kv->shape[0] < 1 || kv->shape[1] != 1 || kv->shape[2] != bs ||
         kv->shape[3] < row || kv->stride[3] != 1 || kv->stride[2] < row ||
-        kv->stride[0] < bs * kv->stride[2] || (long)kv->shape[0] * bs > INT_MAX)
+        kv->stride[0] < bs * kv->stride[2] || (int64_t)kv->shape[0] * bs > INT_MAX)
         return R3DH_NO(RAD_E_SHAPE);
     if (slots->rank != 2 || slots->shape[0] < M || slots->shape[1] < 1 ||
         slots->shape[1] > INT_MAX || slots->stride[1] < 1 ||
@@ -445,7 +445,7 @@ extern "C" int r3d_rad_mqa_attn_sparse_h256(const RadArgs* a, RadStream s) {
         return R3DH_NO(RAD_E_SHAPE);
     if (len->rank != 1 || len->shape[0] < M || len->stride[0] < 1) return R3DH_NO(RAD_E_SHAPE);
     /* Key rows are read 16 bytes (bf16) or 8 bytes and a scale dword (fp8) at a time. */
-    const long eb = fp8 ? 1 : 2, al = fp8 ? 8 : 16;
+    const int64_t eb = fp8 ? 1 : 2, al = fp8 ? 8 : 16;
     if (((uintptr_t)kv->data % al) || (kv->stride[0] * eb) % al || (kv->stride[2] * eb) % al)
         return R3DH_NO(RAD_E_UNSUPPORTED);
 
@@ -456,15 +456,15 @@ extern "C" int r3d_rad_mqa_attn_sparse_h256(const RadArgs* a, RadStream s) {
     m.len = (const int32_t*)len->data;
     m.out = (uint16_t*)out->data;
     m.q_r = q_r; m.q_h = q_h; m.o_r = o_r; m.o_h = o_h;
-    m.kv_p = (long)kv->stride[0] * eb;           /* bytes */
-    m.kv_t = (long)kv->stride[2] * eb;
-    m.sl_r = (long)slots->stride[0]; m.sl_c = (long)slots->stride[1];
-    m.ln_s = (long)len->stride[0];
+    m.kv_p = (int64_t)kv->stride[0] * eb;           /* bytes */
+    m.kv_t = (int64_t)kv->stride[2] * eb;
+    m.sl_r = (int64_t)slots->stride[0]; m.sl_c = (int64_t)slots->stride[1];
+    m.ln_s = (int64_t)len->stride[0];
     m.rows = (int)M;
     m.heads = (int)heads;
     m.bs = (int)bs;
     m.max_sel = (int)slots->shape[1];
-    m.max_slots = (int)((long)kv->shape[0] * bs);
+    m.max_slots = (int)((int64_t)kv->shape[0] * bs);
     m.sscale = scale * 1.4426950408889634f;
     m.chunk = m.max_sel;
     m.splits = 1;
@@ -488,8 +488,8 @@ extern "C" int r3d_rad_mqa_attn_sparse_h256(const RadArgs* a, RadStream s) {
     }
     if (!oq) return RAD_OK;
     RadTensor t[3] = {};
-    const long n = heads * kD, ng = n / qgroup;
-    auto mat = [&](RadTensor* d, const RadTensor* src, long cols) {
+    const int64_t n = heads * kD, ng = n / qgroup;
+    auto mat = [&](RadTensor* d, const RadTensor* src, int64_t cols) {
         d->data = src->data; d->dtype = src->dtype; d->rank = 2;
         d->shape[0] = M; d->shape[1] = cols; d->stride[0] = cols; d->stride[1] = 1;
     };

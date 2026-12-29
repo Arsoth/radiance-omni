@@ -282,8 +282,8 @@ __global__ __launch_bounds__(WM * WN * 32) void halo_gemm_wpa8i8_tiled_kernel(
 }
 
 template <int BITS>
-static void wpa8i8_launch(long a, long ascale, long wq, long ws, long c, int M, int K, int N,
-                          int lda, int as_rs, int n0, int n1, long stream) {
+static void wpa8i8_launch(int64_t a, int64_t ascale, int64_t wq, int64_t ws, int64_t c, int M, int K, int N,
+                          int lda, int as_rs, int n0, int n1, int64_t stream) {
   constexpr int BM = 128, BN = 128;
   const unsigned* Whi = BITS == 5 ? (const unsigned*)wq + (size_t)N * K / 8 : nullptr;
   dim3 grid((n1 - n0 + BN - 1) / BN, (M + BM - 1) / BM), block(512);
@@ -311,11 +311,11 @@ static int rad_wpa8i8_tiled(const RadArgs* a, RadStream s, const char* dtype) {
     const int PG = (int)(PK / 128);                          // scale groups a row, all parts
     for (int p = 0; p < mp.n; ++p) {
         HALO_TRY("gemm_wpa8i8_tiled",
-            wpa8i8_launch<BITS>(halo_addr(g.a) + (long)p * g.K,
-                                halo_addr(g.ascale) + (long)p * (g.K / 128) * (long)sizeof(float),
+            wpa8i8_launch<BITS>(halo_addr(g.a) + (int64_t)p * g.K,
+                                halo_addr(g.ascale) + (int64_t)p * (g.K / 128) * (int64_t)sizeof(float),
                                 halo_addr(g.b), halo_addr(g.bscale), halo_addr(g.y),
                                 (int)g.M, (int)g.K, (int)g.N, (int)PK, PG,
-                                (int)mp.n0[p], (int)mp.n1[p], (long)(uintptr_t)s));
+                                (int)mp.n0[p], (int)mp.n1[p], (int64_t)(uintptr_t)s));
     }
     return RAD_OK;
 }

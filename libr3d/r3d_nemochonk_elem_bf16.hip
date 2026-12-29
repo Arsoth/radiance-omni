@@ -54,8 +54,8 @@ __device__ __forceinline__ float rnd(float f) { return bf(rne(f)); }
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
 
 /* A coefficient operand (logit) as f32: f32 or bf16 storage, element k at stride `st`. */
-__device__ __forceinline__ float coef(const void* p, int bf16, long st, int k) {
-    return bf16 ? bf(((const uint16_t*)p)[(long)k * st]) : ((const float*)p)[(long)k * st];
+__device__ __forceinline__ float coef(const void* p, int bf16, int64_t st, int k) {
+    return bf16 ? bf(((const uint16_t*)p)[(int64_t)k * st]) : ((const float*)p)[(int64_t)k * st];
 }
 
 /* ================================================================== relu2_clamped */
@@ -70,12 +70,12 @@ __device__ __forceinline__ float relu2c(float v, float limit, float inv, int rou
 
 template <int V>
 __global__ __launch_bounds__(kThreads) void relu2_clamped_kernel(
-    const uint16_t* x, uint16_t* y, long rows, long n, long xld,
-    long yld, float limit, float inv, int round) {
-    const long groups = n / V, total = rows * groups;
-    for (long i = (long)blockIdx.x * kThreads + threadIdx.x; i < total;
-         i += (long)gridDim.x * kThreads) {
-        const long r = i / groups, c = (i - r * groups) * V;
+    const uint16_t* x, uint16_t* y, int64_t rows, int64_t n, int64_t xld,
+    int64_t yld, float limit, float inv, int round) {
+    const int64_t groups = n / V, total = rows * groups;
+    for (int64_t i = (int64_t)blockIdx.x * kThreads + threadIdx.x; i < total;
+         i += (int64_t)gridDim.x * kThreads) {
+        const int64_t r = i / groups, c = (i - r * groups) * V;
         if constexpr (V == 8) {
             const uint4 in = *(const uint4*)(x + r * xld + c);
             const uint32_t w[4] = { in.x, in.y, in.z, in.w };
@@ -115,22 +115,22 @@ __device__ __forceinline__ void had_i8g_wave(float (&v)[4], int lane, uint8_t* q
 /* ================================================================== relu2_clamped_had_quant_i8g */
 __global__ __launch_bounds__(kThreads) void relu2_clamped_had_quant_i8g_kernel(
     const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s,
-    uint16_t* __restrict__ y, uint32_t total, uint32_t ng, long xld, long qld, long sld, long yld,
+    uint16_t* __restrict__ y, uint32_t total, uint32_t ng, int64_t xld, int64_t qld, int64_t sld, int64_t yld,
     float limit, float inv, int round) {
     const int lane = threadIdx.x & 31;
     for (uint32_t g = blockIdx.x * (kThreads / 32) + threadIdx.x / 32; g < total;
          g += gridDim.x * (kThreads / 32)) {
         const uint32_t r = g / ng, kb = g - r * ng;
-        const long c0 = (long)kb * 128;
+        const int64_t c0 = (int64_t)kb * 128;
         float v[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const long c = c0 + lane * 4 + j;
-            const uint16_t h = rne(relu2c(bf(x[(long)r * xld + c]), limit, inv, round));
-            if (y) y[(long)r * yld + c] = h;
+            const int64_t c = c0 + lane * 4 + j;
+            const uint16_t h = rne(relu2c(bf(x[(int64_t)r * xld + c]), limit, inv, round));
+            if (y) y[(int64_t)r * yld + c] = h;
             v[j] = bf(h);
         }
-        had_i8g_wave(v, lane, q + (long)r * qld + c0, s + (long)r * sld + kb);
+        had_i8g_wave(v, lane, q + (int64_t)r * qld + c0, s + (int64_t)r * sld + kb);
     }
 }
 
@@ -140,11 +140,11 @@ constexpr int kWresHadMaxN = 8192;
  * mean square, so the streams are read once. */
 __global__ __launch_bounds__(kThreads) void wres_read_had_quant_i8g_kernel(
     const uint16_t* __restrict__ st, const void* __restrict__ logit, const void* __restrict__ gain,
-    uint8_t* __restrict__ q, float* __restrict__ s, uint16_t* __restrict__ y, int n, int ns, long sld,
-    long qld, long scld, long yld, int lbf16, long lst, int wbf16, float eps, float wadd) {
+    uint8_t* __restrict__ q, float* __restrict__ s, uint16_t* __restrict__ y, int n, int ns, int64_t sld,
+    int64_t qld, int64_t scld, int64_t yld, int lbf16, int64_t lst, int wbf16, float eps, float wadd) {
     __shared__ uint16_t rd[kWresHadMaxN];
     __shared__ float part[kThreads / 32];
-    const long row = blockIdx.x;
+    const int64_t row = blockIdx.x;
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     float f[kMaxStreams];
 #pragma unroll
@@ -155,7 +155,7 @@ __global__ __launch_bounds__(kThreads) void wres_read_had_quant_i8g_kernel(
         float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
         for (int k = 0; k < ns; ++k)
 #pragma unroll
-            for (int j = 0; j < 4; ++j) acc[j] = acc[j] + f[k] * bf(sr[(long)k * n + c0 + j]);
+            for (int j = 0; j < 4; ++j) acc[j] = acc[j] + f[k] * bf(sr[(int64_t)k * n + c0 + j]);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const uint16_t h = rne(acc[j]);
@@ -180,7 +180,7 @@ __global__ __launch_bounds__(kThreads) void wres_read_had_quant_i8g_kernel(
             if (y) y[row * yld + c] = h;
             v[j] = bf(h);
         }
-        had_i8g_wave(v, lane, q + row * qld + (long)kb * 128, s + row * scld + kb);
+        had_i8g_wave(v, lane, q + row * qld + (int64_t)kb * 128, s + row * scld + kb);
     }
 }
 
@@ -192,7 +192,7 @@ template <bool UE8M0>
 __global__ __launch_bounds__(kThreads) void relu2_clamped_quant_fp8_g32_kernel(
     const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s,
     uint16_t* __restrict__ y, const int32_t* __restrict__ active, uint32_t rows, uint32_t ng,
-    long xld, long qld, long sld, long yld, float limit, float inv, int round) {
+    int64_t xld, int64_t qld, int64_t sld, int64_t yld, float limit, float inv, int round) {
     constexpr float kTop = 448.0f;                     /* E4M3's largest finite value */
     const uint32_t lane = threadIdx.x & 31, sl = lane & 7;
     const int act = active ? *active : (int)rows;
@@ -201,13 +201,13 @@ __global__ __launch_bounds__(kThreads) void relu2_clamped_quant_fp8_g32_kernel(
     for (uint32_t g = blockIdx.x * (kThreads / 8) + threadIdx.x / 8; g < total;
          g += gridDim.x * (kThreads / 8)) {
         const uint32_t r = g / ng, kb = g - r * ng;
-        const long c0 = (long)kb * 32 + sl * 4;
-        const uint16_t* xr = x + (long)r * xld + c0;
+        const int64_t c0 = (int64_t)kb * 32 + sl * 4;
+        const uint16_t* xr = x + (int64_t)r * xld + c0;
         float v[4], m = 0.0f;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const uint16_t h = rne(relu2c(bf(xr[j]), limit, inv, round));
-            if (y) y[(long)r * yld + c0 + j] = h;
+            if (y) y[(int64_t)r * yld + c0 + j] = h;
             v[j] = bf(h);
             m = fmaxf(m, fabsf(v[j]));
         }
@@ -222,7 +222,7 @@ __global__ __launch_bounds__(kThreads) void relu2_clamped_quant_fp8_g32_kernel(
                 sc = __uint_as_float(e > 0x7f000000u ? 0x7f000000u : e);
             }
         }
-        if (sl == 0) s[(long)r * sld + kb] = sc;
+        if (sl == 0) s[(int64_t)r * sld + kb] = sc;
         const float isc = 1.0f / sc;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {                  /* not fminf: a NaN stays a NaN */
@@ -230,7 +230,7 @@ __global__ __launch_bounds__(kThreads) void relu2_clamped_quant_fp8_g32_kernel(
             if (v[j] > kTop) v[j] = kTop;
             if (v[j] < -kTop) v[j] = -kTop;
         }
-        *(uint32_t*)(q + (long)r * qld + c0) = e4m3x2_pack(v[0], v[1]) | (e4m3x2_pack(v[2], v[3]) << 16);
+        *(uint32_t*)(q + (int64_t)r * qld + c0) = e4m3x2_pack(v[0], v[1]) | (e4m3x2_pack(v[2], v[3]) << 16);
     }
 }
 
@@ -238,20 +238,20 @@ __global__ __launch_bounds__(kThreads) void relu2_clamped_quant_fp8_g32_kernel(
 template <int V>
 __global__ __launch_bounds__(kThreads) void wres_read_kernel(
     const uint16_t* __restrict__ s, const void* __restrict__ logit, uint16_t* __restrict__ y,
-    long rows, long n, int ns, long sld, long yld, int lbf16, long lst) {
+    int64_t rows, int64_t n, int ns, int64_t sld, int64_t yld, int lbf16, int64_t lst) {
     float f[kMaxStreams];
 #pragma unroll
     for (int k = 0; k < kMaxStreams; ++k) f[k] = k < ns ? rnd(sigm(coef(logit, lbf16, lst, k))) : 0.0f;
-    const long groups = n / V, total = rows * groups;
-    for (long i = (long)blockIdx.x * kThreads + threadIdx.x; i < total;
-         i += (long)gridDim.x * kThreads) {
-        const long r = i / groups, c = (i - r * groups) * V;
+    const int64_t groups = n / V, total = rows * groups;
+    for (int64_t i = (int64_t)blockIdx.x * kThreads + threadIdx.x; i < total;
+         i += (int64_t)gridDim.x * kThreads) {
+        const int64_t r = i / groups, c = (i - r * groups) * V;
         const uint16_t* srow = s + r * sld + c;
         float acc[V];
 #pragma unroll
         for (int e = 0; e < V; ++e) acc[e] = 0.0f;
         for (int k = 0; k < ns; ++k) {
-            const uint16_t* sk = srow + (long)k * n;
+            const uint16_t* sk = srow + (int64_t)k * n;
             if constexpr (V == 8) {
                 const uint4 in = *(const uint4*)sk;
                 const uint32_t w[4] = { in.x, in.y, in.z, in.w };
@@ -283,8 +283,8 @@ __global__ __launch_bounds__(kThreads) void wres_read_kernel(
 template <int V>
 __global__ __launch_bounds__(kThreads) void wres_write_kernel(
     const uint16_t* __restrict__ u, const uint16_t* __restrict__ u2, const void* __restrict__ wl,
-    const void* __restrict__ rl, uint16_t* __restrict__ s, long rows, long n, int ns, long uld,
-    long u2ld, long sld, int wbf16, long wst, int rbf16, long rst, float mf) {
+    const void* __restrict__ rl, uint16_t* __restrict__ s, int64_t rows, int64_t n, int ns, int64_t uld,
+    int64_t u2ld, int64_t sld, int wbf16, int64_t wst, int rbf16, int64_t rst, float mf) {
     float beta[kMaxStreams], gamma[kMaxStreams];
 #pragma unroll
     for (int k = 0; k < kMaxStreams; ++k) {
@@ -296,10 +296,10 @@ __global__ __launch_bounds__(kThreads) void wres_write_kernel(
             beta[k] = gamma[k] = 0.0f;
         }
     }
-    const long groups = n / V, total = rows * groups;
-    for (long i = (long)blockIdx.x * kThreads + threadIdx.x; i < total;
-         i += (long)gridDim.x * kThreads) {
-        const long r = i / groups, c = (i - r * groups) * V;
+    const int64_t groups = n / V, total = rows * groups;
+    for (int64_t i = (int64_t)blockIdx.x * kThreads + threadIdx.x; i < total;
+         i += (int64_t)gridDim.x * kThreads) {
+        const int64_t r = i / groups, c = (i - r * groups) * V;
         float uv[V];
         if constexpr (V == 8) {
             const uint4 a = *(const uint4*)(u + r * uld + c);
@@ -324,7 +324,7 @@ __global__ __launch_bounds__(kThreads) void wres_write_kernel(
         }
         uint16_t* srow = s + r * sld + c;
         for (int k = 0; k < ns; ++k) {
-            uint16_t* sk = srow + (long)k * n;
+            uint16_t* sk = srow + (int64_t)k * n;
             const float g = gamma[k], b = beta[k];
             if constexpr (V == 8) {
                 const uint4 in = *(const uint4*)sk;
@@ -349,8 +349,8 @@ __global__ __launch_bounds__(kThreads) void wres_write_kernel(
 
 /* A flat grid over `total` work items: enough blocks to fill the card several times over, the
  * grid-stride loop covering the rest. */
-unsigned grid_for(long total) {
-    const long blocks = (total + kThreads - 1) / kThreads;
+unsigned grid_for(int64_t total) {
+    const int64_t blocks = (total + kThreads - 1) / kThreads;
     return (unsigned)(blocks < 1 ? 1 : blocks > 8192 ? 8192 : blocks);
 }
 
@@ -358,7 +358,7 @@ bool al16(const void* p) { return ((uintptr_t)p & 15u) == 0; }
 
 /* A one-element-per-stream coefficient operand: f32 or bf16, at least `ns` elements, its last
  * axis' stride. */
-int coef_operand(const RadTensor* t, int ns, int* is_bf16, long* st) {
+int coef_operand(const RadTensor* t, int ns, int* is_bf16, int64_t* st) {
     if (!t || !t->data) return RAD_E_INVAL;
     if (t->dtype != RAD_F32 && t->dtype != RAD_BF16) return RAD_E_DTYPE;
     if (r3d_numel(t) < ns) return RAD_E_SHAPE;
@@ -388,7 +388,7 @@ extern "C" int r3d_rad_relu2_clamped(const RadArgs* a, RadStream stream) {
     if (yld < 0 || xld < 0) return R3D_NO(RAD_E_STRIDE);
     if (rows <= 0 || xrows < rows) return R3D_NO(RAD_E_SHAPE);
     const bool v8 = n % 8 == 0 && xld % 8 == 0 && yld % 8 == 0 && al16(x->data) && al16(y->data);
-    const long total = rows * (v8 ? n / 8 : n);
+    const int64_t total = rows * (v8 ? n / 8 : n);
     /* The reciprocal only where it is exact: a power of two whose inverse is a normal float. */
     const float lf = (float)limit;
     int ex = 0;
@@ -397,11 +397,11 @@ extern "C" int r3d_rad_relu2_clamped(const RadArgs* a, RadStream stream) {
     if (v8)
         hipLaunchKernelGGL(relu2_clamped_kernel<8>, dim3(grid_for(total)), dim3(kThreads), 0,
                            (hipStream_t)stream, (const uint16_t*)x->data, (uint16_t*)y->data,
-                           (long)rows, (long)n, (long)xld, (long)yld, lf, inv, round);
+                           (int64_t)rows, (int64_t)n, (int64_t)xld, (int64_t)yld, lf, inv, round);
     else
         hipLaunchKernelGGL(relu2_clamped_kernel<1>, dim3(grid_for(total)), dim3(kThreads), 0,
                            (hipStream_t)stream, (const uint16_t*)x->data, (uint16_t*)y->data,
-                           (long)rows, (long)n, (long)xld, (long)yld, lf, inv, round);
+                           (int64_t)rows, (int64_t)n, (int64_t)xld, (int64_t)yld, lf, inv, round);
     return done();
 }
 
@@ -441,7 +441,7 @@ extern "C" int r3d_rad_relu2_clamped_quant_fp8(const RadArgs* a, RadStream strea
                        (hipStream_t)stream, (const uint16_t*)x->data, (uint8_t*)q->data,           \
                        (float*)s->data, y ? (uint16_t*)y->data : nullptr,                          \
                        ar ? (const int32_t*)ar->data : nullptr, (uint32_t)rows, (uint32_t)(n / 32),\
-                       (long)xld, (long)qld, (long)sld, (long)yld, lf, inv, round)
+                       (int64_t)xld, (int64_t)qld, (int64_t)sld, (int64_t)yld, lf, inv, round)
     if (r3d_geti_or(a, "ue8m0", 0)) R3D_RCQ(true);
     else R3D_RCQ(false);
 #undef R3D_RCQ
@@ -476,7 +476,7 @@ extern "C" int r3d_rad_relu2_clamped_had_quant_i8g(const RadArgs* a, RadStream s
     hipLaunchKernelGGL(relu2_clamped_had_quant_i8g_kernel, dim3(grid_for(rows * (n / 4))), dim3(kThreads), 0,
                        (hipStream_t)stream, (const uint16_t*)x->data, (uint8_t*)q->data, (float*)s->data,
                        y ? (uint16_t*)y->data : nullptr, (uint32_t)(rows * (n / 128)), (uint32_t)(n / 128),
-                       (long)xld, (long)qld, (long)sld, (long)yld, lf, inv,
+                       (int64_t)xld, (int64_t)qld, (int64_t)sld, (int64_t)yld, lf, inv,
                        r3d_geti_or(a, "round", 0) != 0 ? 1 : 0);
     return done();
 }
@@ -498,7 +498,7 @@ extern "C" int r3d_rad_wres_read_had_quant_i8g(const RadArgs* a, RadStream strea
         return R3D_NO(RAD_E_SHAPE);
     if (w->rank < 1 || w->stride[w->rank - 1] != 1) return R3D_NO(RAD_E_STRIDE);
     int rb = 0;
-    long rst = 1;
+    int64_t rst = 1;
     const int rc = coef_operand(r, (int)ns, &rb, &rst);
     if (rc != RAD_OK) return R3D_NO(rc);
     long long rows = 0, srows = 0, crows = 0, yrows = 0;
@@ -510,8 +510,8 @@ extern "C" int r3d_rad_wres_read_had_quant_i8g(const RadArgs* a, RadStream strea
         return R3D_NO(RAD_E_SHAPE);
     hipLaunchKernelGGL(wres_read_had_quant_i8g_kernel, dim3((unsigned)rows), dim3(kThreads), 0,
                        (hipStream_t)stream, (const uint16_t*)st->data, r->data, w->data, (uint8_t*)q->data,
-                       (float*)sc->data, y ? (uint16_t*)y->data : nullptr, (int)n, (int)ns, (long)sld,
-                       (long)qld, (long)cld, (long)yld, rb, rst, w->dtype == RAD_BF16 ? 1 : 0,
+                       (float*)sc->data, y ? (uint16_t*)y->data : nullptr, (int)n, (int)ns, (int64_t)sld,
+                       (int64_t)qld, (int64_t)cld, (int64_t)yld, rb, rst, w->dtype == RAD_BF16 ? 1 : 0,
                        (float)r3d_getf(a, "eps", 1e-6), (float)r3d_getf(a, "wadd", 0.0));
     return done();
 }
@@ -524,7 +524,7 @@ extern "C" int r3d_rad_wres_read(const RadArgs* a, RadStream stream) {
     const long long n = r3d_geti_or(a, "n", 0), ns = r3d_geti_or(a, "streams", 0);
     if (n <= 0 || ns < 1 || ns > kMaxStreams) return R3D_NO(RAD_E_SHAPE);
     int rb = 0;
-    long rst = 1;
+    int64_t rst = 1;
     const int rc = coef_operand(r, (int)ns, &rb, &rst);
     if (rc != RAD_OK) return R3D_NO(rc);
     long long rows = 0, srows = 0;
@@ -533,11 +533,11 @@ extern "C" int r3d_rad_wres_read(const RadArgs* a, RadStream stream) {
     if (yld < 0 || sld < 0) return R3D_NO(RAD_E_STRIDE);
     if (rows <= 0 || srows < rows) return R3D_NO(RAD_E_SHAPE);
     const bool v8 = n % 8 == 0 && sld % 8 == 0 && yld % 8 == 0 && al16(s->data) && al16(y->data);
-    const long total = rows * (v8 ? n / 8 : n);
+    const int64_t total = rows * (v8 ? n / 8 : n);
 #define R3D_WR(V)                                                                                  \
     hipLaunchKernelGGL(wres_read_kernel<V>, dim3(grid_for(total)), dim3(kThreads), 0,              \
                        (hipStream_t)stream, (const uint16_t*)s->data, r->data, (uint16_t*)y->data, \
-                       (long)rows, (long)n, (int)ns, (long)sld, (long)yld, rb, rst)
+                       (int64_t)rows, (int64_t)n, (int)ns, (int64_t)sld, (int64_t)yld, rb, rst)
     if (v8) R3D_WR(8);
     else    R3D_WR(1);
 #undef R3D_WR
@@ -562,7 +562,7 @@ extern "C" int r3d_rad_wres_write(const RadArgs* a, RadStream stream) {
     const double mf = r3d_getf(a, "max_forget", -1.0);
     if (!(mf >= 0.0 && mf <= 1.0)) return R3D_NO(RAD_E_INVAL);
     int wb = 0, rb = 0;
-    long wst = 1, rst = 1;
+    int64_t wst = 1, rst = 1;
     int rc = coef_operand(wl, (int)ns, &wb, &wst);
     if (rc == RAD_OK) rc = coef_operand(rl, (int)ns, &rb, &rst);
     if (rc != RAD_OK) return R3D_NO(rc);
@@ -574,13 +574,13 @@ extern "C" int r3d_rad_wres_write(const RadArgs* a, RadStream stream) {
     if (rows <= 0 || urows < rows || (u2 && u2rows < rows)) return R3D_NO(RAD_E_SHAPE);
     const bool v8 = n % 8 == 0 && sld % 8 == 0 && uld % 8 == 0 && u2ld % 8 == 0 &&
                     al16(s->data) && al16(u->data) && (!u2 || al16(u2->data));
-    const long total = rows * (v8 ? n / 8 : n);
+    const int64_t total = rows * (v8 ? n / 8 : n);
 #define R3D_WW(V)                                                                                  \
     hipLaunchKernelGGL(wres_write_kernel<V>, dim3(grid_for(total)), dim3(kThreads), 0,             \
                        (hipStream_t)stream, (const uint16_t*)u->data,                              \
                        u2 ? (const uint16_t*)u2->data : nullptr, wl->data, rl->data,               \
-                       (uint16_t*)s->data, (long)rows, (long)n, (int)ns, (long)uld, (long)u2ld,    \
-                       (long)sld, wb, wst, rb, rst, (float)mf)
+                       (uint16_t*)s->data, (int64_t)rows, (int64_t)n, (int)ns, (int64_t)uld, (int64_t)u2ld,    \
+                       (int64_t)sld, wb, wst, rb, rst, (float)mf)
     if (v8) R3D_WW(8);
     else    R3D_WW(1);
 #undef R3D_WW

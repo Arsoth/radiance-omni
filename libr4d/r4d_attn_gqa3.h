@@ -8,7 +8,7 @@
 #include <hip/hip_runtime.h>
 #include "r4d.h"
 #include "r4d_attn_args.h"
-extern "C" long r4d_attn_decode_h128_gqa3_scratch_bytes(const R4DArgs* a);
+extern "C" int64_t r4d_attn_decode_h128_gqa3_scratch_bytes(const R4DArgs* a);
 extern "C" int  r4d_attn_decode_h128_gqa3_i8kv(const R4DArgs* a, hipStream_t s);
 extern "C" int  r4d_attn_decode_h128_gqa3_bf16kv(const R4DArgs* a, hipStream_t s);
 #endif

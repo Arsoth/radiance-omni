@@ -191,7 +191,7 @@ __device__ __forceinline__ void rsg_bitonic_sort_pair_32_asc(uint32_t& key, uint
 
 template <uint32_t NW, bool OPT_BIAS = true>
 __device__ __forceinline__ void rsg_stage_bias(float* __restrict__ s_bias, const float* bias,
-                                               long bp, int ne, uint32_t tid) {
+                                               int64_t bp, int ne, uint32_t tid) {
     constexpr uint32_t kStride = NW * 32u;
     if constexpr (OPT_BIAS) {
         if (!bias) {
@@ -204,7 +204,7 @@ __device__ __forceinline__ void rsg_stage_bias(float* __restrict__ s_bias, const
             s_bias[e] = (e < (uint32_t)ne) ? bias[e] : 0.0f;
     } else {
         for (uint32_t e = tid; e < kMaxExpert; e += kStride)
-            s_bias[e] = (e < (uint32_t)ne) ? bias[(long)e * bp] : 0.0f;
+            s_bias[e] = (e < (uint32_t)ne) ? bias[(int64_t)e * bp] : 0.0f;
     }
 }
 
@@ -483,7 +483,7 @@ __device__ __forceinline__ int rsg_router_topk_from_rk(uint32_t (&rk)[OWN],
 template <int OWN, bool STRIDE32 = false>
 __device__ __forceinline__ int rsg_router_select_tree_store(
     uint32_t (&rk)[OWN], const float (&p)[OWN], int* __restrict__ ids, float* __restrict__ weights,
-    long ip, long wp, int r, int k, int norm, float factor, int lane) {
+    int64_t ip, int64_t wp, int r, int k, int norm, float factor, int lane) {
     RouterRankTree<OWN, STRIDE32> tree;
     tree.init(rk);
 
@@ -515,8 +515,8 @@ __device__ __forceinline__ int rsg_router_select_tree_store(
     const float total = rsg_chosen_sum(chosen, k);
     const float mult  = norm ? factor / (total + 1e-20f) : factor;
     if (lane < k) {
-        ids[(long)r * ip + lane] = mine_e;
-        weights[(long)r * wp + lane] = chosen * mult;
+        ids[(int64_t)r * ip + lane] = mine_e;
+        weights[(int64_t)r * wp + lane] = chosen * mult;
     }
     return mine_e;
 }
@@ -524,9 +524,9 @@ __device__ __forceinline__ int rsg_router_select_tree_store(
 template <int OWN>
 __device__ __forceinline__ int rsg_router_sigmoid_row_lds(
     const float* logits, const float* __restrict__ s_bias, int* __restrict__ ids,
-    float* __restrict__ weights, long lp, long ip, long wp, int r, int ne, int k, int norm,
+    float* __restrict__ weights, int64_t lp, int64_t ip, int64_t wp, int r, int ne, int k, int norm,
     float factor, int lane, int logit_bias = 0) {
-    const float* row_lg = logits + (long)r * lp;
+    const float* row_lg = logits + (int64_t)r * lp;
     float p[OWN];
     uint32_t rk[OWN];
     if constexpr (OWN == 16) {
@@ -592,9 +592,9 @@ __device__ __forceinline__ int rsg_router_sigmoid_row_lds(
 template <int OWN>
 __device__ __forceinline__ int rsg_router_sigmoid_row_bitonic(
     const float* logits, const float* __restrict__ s_bias, uint32_t* __restrict__ cand_rk,
-    uint32_t* __restrict__ cand_e, int* __restrict__ ids, float* __restrict__ weights, long lp,
-    long ip, long wp, int r, int ne, int k, int norm, float factor, int lane, int logit_bias = 0) {
-    const float* row_lg = logits + (long)r * lp;
+    uint32_t* __restrict__ cand_e, int* __restrict__ ids, float* __restrict__ weights, int64_t lp,
+    int64_t ip, int64_t wp, int r, int ne, int k, int norm, float factor, int lane, int logit_bias = 0) {
+    const float* row_lg = logits + (int64_t)r * lp;
     uint32_t rk[OWN];
     if constexpr (OWN == 16) {
         const bool aligned4 = ((((uintptr_t)logits & 15u) == 0u) && ((lp & 3) == 0) &&
@@ -650,8 +650,8 @@ __device__ __forceinline__ int rsg_router_sigmoid_row_bitonic(
     const float total  = rsg_chosen_sum(chosen, k);
     const float mult   = norm ? factor / (total + 1e-20f) : factor;
     if (lane < k) {
-        ids[(long)r * ip + lane] = mine_e;
-        weights[(long)r * wp + lane] = chosen * mult;
+        ids[(int64_t)r * ip + lane] = mine_e;
+        weights[(int64_t)r * wp + lane] = chosen * mult;
     }
     return mine_e;
 }
@@ -694,7 +694,7 @@ template <uint32_t NW, bool INV, bool MULTI>
 __device__ __forceinline__ void rsg_scatter_m1(
     RouterScatterLds<NW, MULTI>& sl, const float* logits, const float* bias, int* __restrict__ ids,
     float* __restrict__ weights, int32_t* __restrict__ sorted, int32_t* __restrict__ off,
-    int32_t* __restrict__ cnt, int32_t* __restrict__ inv, long bp, int ne, int n_local, int k,
+    int32_t* __restrict__ cnt, int32_t* __restrict__ inv, int64_t bp, int ne, int n_local, int k,
     int norm, float factor, int base, Protect prot, uint32_t tid, uint32_t lane, uint32_t wave,
     int logit_bias = 0) {
     constexpr uint32_t kStride = NW * 32u;
@@ -708,8 +708,8 @@ __device__ __forceinline__ void rsg_scatter_m1(
                 if (e0 < (uint32_t)ne) bv0 = bias[e0];
                 if (e1 < (uint32_t)ne) bv1 = bias[e1];
             } else {
-                if (e0 < (uint32_t)ne) bv0 = bias[(long)e0 * bp];
-                if (e1 < (uint32_t)ne) bv1 = bias[(long)e1 * bp];
+                if (e0 < (uint32_t)ne) bv0 = bias[(int64_t)e0 * bp];
+                if (e1 < (uint32_t)ne) bv1 = bias[(int64_t)e1 * bp];
             }
         }
         const float pv0 = (e0 < (uint32_t)ne) ? halo_fast_sigmoid(lv0) : 0.0f;
@@ -724,7 +724,7 @@ __device__ __forceinline__ void rsg_scatter_m1(
             if (e < (uint32_t)ne) {
                 const float lv = logits[e];
                 float bv = 0.0f;
-                if (bias) bv = (bp == 1) ? bias[e] : bias[(long)e * bp];
+                if (bias) bv = (bp == 1) ? bias[e] : bias[(int64_t)e * bp];
                 const float pv = halo_fast_sigmoid(lv);
                 sl.work.m1.p[e]  = pv;
                 sl.work.m1.rk[e] = router_rank_u32((logit_bias ? lv : pv) + bv);
@@ -799,7 +799,7 @@ template <int OWN, uint32_t NW, bool INV, bool MULTI, bool ONLY_MULTI, bool USE_
 __device__ __forceinline__ void rsg_scatter_body(
     RouterScatterLds<NW, MULTI>& sl, const float* logits, int* __restrict__ ids,
     float* __restrict__ weights, int32_t* __restrict__ sorted, int32_t* __restrict__ off,
-    int32_t* __restrict__ cnt, int32_t* __restrict__ inv, long lp, long ip, long wp, int m, int ne,
+    int32_t* __restrict__ cnt, int32_t* __restrict__ inv, int64_t lp, int64_t ip, int64_t wp, int m, int ne,
     int n_local, int k, int norm, float factor, int base, Protect prot, uint32_t tid, uint32_t lane,
     uint32_t wave, int logit_bias = 0) {
     static_assert(!USE_BITONIC || !MULTI, "bitonic scatter uses per-wave candidate scratch (!MULTI)");
@@ -1062,7 +1062,7 @@ __device__ __forceinline__ void rsg_item(const uint16_t* __restrict__ A,
 
 template <int M0T, int NMT, int MB, uint32_t NW>
 __device__ __forceinline__ void rsg_reduce_phase(
-    float* __restrict__ red, const v8f (&acc)[MB], float* lg, long lp, int M, int N, int n0,
+    float* __restrict__ red, const v8f (&acc)[MB], float* lg, int64_t lp, int M, int N, int n0,
     int SK, uint32_t tid, uint32_t wave, uint32_t lane) {
     if (wave < (uint32_t)SK) {
 #pragma unroll
@@ -1097,7 +1097,7 @@ __device__ __forceinline__ void rsg_arrive_and_scatter(
     unsigned char* __restrict__ rsg_smem, const float* __restrict__ bias, float* lg,
     int* __restrict__ ids, float* __restrict__ weights, int32_t* __restrict__ sorted,
     int32_t* __restrict__ off, int32_t* __restrict__ cnt, int32_t* __restrict__ inv,
-    unsigned int* __restrict__ ctr, long lp, long bp, long ip, long wp, RsgGeom g, Protect prot,
+    unsigned int* __restrict__ ctr, int64_t lp, int64_t bp, int64_t ip, int64_t wp, RsgGeom g, Protect prot,
     uint32_t tid, uint32_t wave, uint32_t lane) {
     using Rsl = RouterScatterLds<NW, MULTI>;
     static_assert(offsetof(Rsl, cnt) >= sizeof(unsigned int),
@@ -1151,7 +1151,7 @@ __global__ __launch_bounds__(8 * 32) HALO_WAVES(8) void router_sigmoid_gemv_scat
     const float* __restrict__ bias, float* lg, int* __restrict__ ids,
     float* __restrict__ weights, int32_t* __restrict__ sorted, int32_t* __restrict__ off,
     int32_t* __restrict__ cnt, int32_t* __restrict__ inv, unsigned int* __restrict__ ctr,
-    long lp, long bp, long ip, long wp, RsgGeom g, Protect prot) {
+    int64_t lp, int64_t bp, int64_t ip, int64_t wp, RsgGeom g, Protect prot) {
     static_assert(BM == 1 || BM == 4 || BM == 8, "supported GEMV row tiles");
     constexpr uint32_t kNW = 8u;
     if (CH::on) halo_chain_wait();
@@ -1498,7 +1498,7 @@ __global__ __launch_bounds__(NW * 32) HALO_WAVES(8) void router_sigmoid_gemm_sca
     const float* __restrict__ bias, float* lg, int* __restrict__ ids,
     float* __restrict__ weights, int32_t* __restrict__ sorted, int32_t* __restrict__ off,
     int32_t* __restrict__ cnt, int32_t* __restrict__ inv, unsigned int* __restrict__ ctr,
-    long lp, long bp, long ip, long wp, RsgGeom g, Protect prot) {
+    int64_t lp, int64_t bp, int64_t ip, int64_t wp, RsgGeom g, Protect prot) {
     if (CH::on) halo_chain_wait();
     extern __shared__ __align__(16) unsigned char rsg_smem[];
     float* const red = (float*)rsg_smem;
@@ -1617,8 +1617,8 @@ extern "C" int halo_rad_router_sigmoid_gemm_topk_scatter(const RadArgs* a, RadSt
     const RadTensor* inv    = a->n_t > 9 ? halo_opt(a, 9) : nullptr;
     if (!x || !w || !lg || !ids || !ew || !sorted || !off || !cnt) return HALO_NO(RAD_E_INVAL);
 
-    const long ne = halo_geti_or(a, "n_expert", 0), k = halo_geti_or(a, "top_k", 0);
-    const long nl = halo_geti_or(a, "n_local", ne), base = halo_geti_or(a, "expert_base", 0);
+    const int64_t ne = halo_geti_or(a, "n_expert", 0), k = halo_geti_or(a, "top_k", 0);
+    const int64_t nl = halo_geti_or(a, "n_local", ne), base = halo_geti_or(a, "expert_base", 0);
     const float factor = (float)halo_getf(a, "route_scale", 0);
     if (x->dtype != RAD_BF16 || w->dtype != RAD_BF16 || (bias && bias->dtype != RAD_F32) ||
         lg->dtype != RAD_F32 || ids->dtype != RAD_I32 || ew->dtype != RAD_F32 ||
@@ -1661,7 +1661,7 @@ extern "C" int halo_rad_router_sigmoid_gemm_topk_scatter(const RadArgs* a, RadSt
 
     const int norm = (int)(halo_geti_or(a, "norm", 0) != 0);
     const bool chain = halo_geti_or(a, "chain", 0) != 0;
-    const long bp = bias ? bias->stride[0] : 0;
+    const int64_t bp = bias ? bias->stride[0] : 0;
 
     RsgGeom g{};
     g.M = (uint32_t)M;

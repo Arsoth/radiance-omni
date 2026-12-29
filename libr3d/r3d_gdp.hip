@@ -65,13 +65,13 @@ namespace {
 
 struct GdpArgs {
   const unsigned short *q, *k, *v, *a, *b;
-  long qp, kp, vp, ap, bp, op;       // row pitches, in elements
+  int64_t qp, kp, vp, ap, bp, op;       // row pitches, in elements
   const float *alog, *dtb;
   float* state;
-  long ss0, ss1;                     // slot and head strides of the state, in floats
-  long slots;
+  int64_t ss0, ss1;                     // slot and head strides of the state, in floats
+  int64_t slots;
   const int* sidx;
-  long is0, is1, iw;                 // state_idx strides and width
+  int64_t is0, is1, iw;                 // state_idx strides and width
   const int *cu, *acc, *init;
   unsigned short* o;
   int H, V, n, verify;
@@ -139,12 +139,12 @@ __global__ __launch_bounds__(UTHR) void r3d_gdp_update_kernel(GdpArgs g) {
    * column 3's block (r3d_gdp_replay_kernel reads the previous step's). */
   const int rcol = g.verify && !g.anchor ? na - 1 : 0;
   if (rcol < 0 || rcol >= g.iw) return;
-  const long read = g.sidx[(long)s * g.is0 + (long)rcol * g.is1];
-  const long fac = g.anchor ? g.sidx[(long)s * g.is0 + 3L * g.is1] : -1;
-  unsigned short* orow = g.o + (long)h * g.V + e;
+  const int64_t read = g.sidx[(int64_t)s * g.is0 + (int64_t)rcol * g.is1];
+  const int64_t fac = g.anchor ? g.sidx[(int64_t)s * g.is0 + 3LL * g.is1] : -1;
+  unsigned short* orow = g.o + (int64_t)h * g.V + e;
   if (read < 0 || (g.anchor && fac < 0) || (g.cidx && g.cidx[s] < 0)) {
     if (part == 0)
-      for (int t = b0; t < e0; ++t) orow[(long)t * g.op] = 0;
+      for (int t = b0; t < e0; ++t) orow[(int64_t)t * g.op] = 0;
     return;
   }
   if (read >= g.slots || fac >= g.slots) return;
@@ -159,10 +159,10 @@ __global__ __launch_bounds__(UTHR) void r3d_gdp_update_kernel(GdpArgs g) {
     float vv[GMAXN], bl[GMAXN];
 #pragma unroll
     for (int j = 0; j < GMAXN; ++j) {
-      vv[j] = j < n ? bfv(g.v[(long)t * g.vp + (long)(h * n + j) * g.V + e]) : 0.f;
-      bl[j] = j < n ? bfv(g.b[(long)t * g.bp + h * n + j]) : 0.f;
+      vv[j] = j < n ? bfv(g.v[(int64_t)t * g.vp + (int64_t)(h * n + j) * g.V + e]) : 0.f;
+      bl[j] = j < n ? bfv(g.b[(int64_t)t * g.bp + h * n + j]) : 0.f;
     }
-    const float ax = bfv(g.a[(long)t * g.ap + h]);
+    const float ax = bfv(g.a[(int64_t)t * g.ap + h]);
     // The wave's (at most two) key or query vectors, issued before the state's first load: at a
     // decode step the state's address waits on the slot lookup, and these need only cu.
     uint2 kq[2];
@@ -171,13 +171,13 @@ __global__ __launch_bounds__(UTHR) void r3d_gdp_update_kernel(GdpArgs g) {
       const int z = w + zz * (UTHR / 32);
       kq[zz] = make_uint2(0u, 0u);
       if (z <= n) {
-        const unsigned short* src = z < n ? g.k + (long)t * g.kp + (long)(h * n + z) * GKD
-                                          : g.q + (long)t * g.qp + (long)h * GKD;
+        const unsigned short* src = z < n ? g.k + (int64_t)t * g.kp + (int64_t)(h * n + z) * GKD
+                                          : g.q + (int64_t)t * g.qp + (int64_t)h * GKD;
         kq[zz] = *(const uint2*)(src + lane * 4);
       }
     }
     if (t == b0) {
-      const float* sp = g.state + read * g.ss0 + (long)h * g.ss1 + (long)e * GKD;
+      const float* sp = g.state + read * g.ss0 + (int64_t)h * g.ss1 + (int64_t)e * GKD;
 #pragma unroll
       for (int m = 0; m < 8; ++m) {
         const float4 x = warm ? *(const float4*)(sp + 4 * (part + 4 * m)) : make_float4(0.f, 0.f, 0.f, 0.f);
@@ -249,13 +249,13 @@ __global__ __launch_bounds__(UTHR) void r3d_gdp_update_kernel(GdpArgs g) {
       float o = p0 + p1;
       o += __shfl_xor(o, 1, 32);
       o += __shfl_xor(o, 2, 32);
-      if (part == 0) orow[(long)t * g.op] = bf_rne(o);
+      if (part == 0) orow[(int64_t)t * g.op] = bf_rne(o);
     }
     // ---- anchor: this token's record, the replay's input on the next step (block-disjoint: the
     // shared fields from slice 0, each row's v from its own slice)
     if (g.anchor) {
-      if ((long)(t - b0 + 1) * R <= (long)g.V * GKD) {
-        float* rb = g.state + fac * g.ss0 + (long)h * g.ss1 + (long)(t - b0) * R;
+      if ((int64_t)(t - b0 + 1) * R <= (int64_t)g.V * GKD) {
+        float* rb = g.state + fac * g.ss0 + (int64_t)h * g.ss1 + (int64_t)(t - b0) * R;
         if (sl == 0 && tid == 0) rb[0] = gdec;
         for (int j = 0; j < n; ++j) {
           float* kb = rb + 1 + j * (GKD + g.V + 1);
@@ -269,9 +269,9 @@ __global__ __launch_bounds__(UTHR) void r3d_gdp_update_kernel(GdpArgs g) {
     // ---- verify: every candidate's state to its own column; prefill: the last token's to col 0
     const int wcol = g.verify ? t - b0 : 0;
     if (!g.anchor && (g.verify || t + 1 == e0) && wcol < g.iw) {
-      const long wr = g.sidx[(long)s * g.is0 + (long)wcol * g.is1];
+      const int64_t wr = g.sidx[(int64_t)s * g.is0 + (int64_t)wcol * g.is1];
       if (wr >= 0 && wr < g.slots) {
-        float* sp = g.state + wr * g.ss0 + (long)h * g.ss1 + (long)e * GKD;
+        float* sp = g.state + wr * g.ss0 + (int64_t)h * g.ss1 + (int64_t)e * GKD;
 #pragma unroll
         for (int m = 0; m < 8; ++m)
           *(float4*)(sp + 4 * (part + 4 * m)) =
@@ -298,13 +298,13 @@ __global__ __launch_bounds__(UTHR) void r3d_gdp_replay_kernel(GdpArgs g) {
   const int part = tid & (UROWL - 1), e = sl * GVS + (tid >> 2);
   const int b0 = g.cu[s], e0 = g.cu[s + 1];
   if (e0 <= b0) return;
-  const long anc = g.sidx[(long)s * g.is0], fac = g.sidx[(long)s * g.is0 + 3L * g.is1];
+  const int64_t anc = g.sidx[(int64_t)s * g.is0], fac = g.sidx[(int64_t)s * g.is0 + 3LL * g.is1];
   if (anc < 0 || anc >= g.slots || fac < 0 || fac >= g.slots) return;
   if (g.cidx && g.cidx[s] < 0) return;
   const bool warm = !g.init || g.init[s] != 0;
   const int n = g.n, R = 1 + n * (GKD + g.V + 1);
   const int na = g.acc ? g.acc[s] : 1;
-  float* arow = g.state + anc * g.ss0 + (long)h * g.ss1 + (long)e * GKD;
+  float* arow = g.state + anc * g.ss0 + (int64_t)h * g.ss1 + (int64_t)e * GKD;
   float S[32];
 #pragma unroll
   for (int m = 0; m < 8; ++m) {
@@ -312,9 +312,9 @@ __global__ __launch_bounds__(UTHR) void r3d_gdp_replay_kernel(GdpArgs g) {
     S[4 * m] = x.x; S[4 * m + 1] = x.y; S[4 * m + 2] = x.z; S[4 * m + 3] = x.w;
   }
   if (warm) {
-    const float* fb = g.state + fac * g.ss0 + (long)h * g.ss1;
+    const float* fb = g.state + fac * g.ss0 + (int64_t)h * g.ss1;
     for (int i = 0; i < na; ++i) {
-      const float* rb = fb + (long)i * R;
+      const float* rb = fb + (int64_t)i * R;
       const float alpha = expf(rb[0]);
 #pragma unroll
       for (int d = 0; d < 32; ++d) S[d] *= alpha;
@@ -416,16 +416,16 @@ __global__ __launch_bounds__(256) void r3d_gdp_chunk_kernel(GdpArgs g) {
   const int b0 = g.cu[s], e0 = g.cu[s + 1];
   if (e0 <= b0 || g.iw < 1) return;
   const int n = g.n;
-  const long slot = g.sidx[(long)s * g.is0];
+  const int64_t slot = g.sidx[(int64_t)s * g.is0];
   if (slot < 0) {
     // No state: zero output for this slice's columns of every row, nothing written.
     for (int idx = tid; idx < (e0 - b0) * GVS; idx += 256)
-      g.o[(long)(b0 + idx / GVS) * g.op + (long)h * g.V + sl * GVS + idx % GVS] = 0;
+      g.o[(int64_t)(b0 + idx / GVS) * g.op + (int64_t)h * g.V + sl * GVS + idx % GVS] = 0;
     return;
   }
   if (slot >= g.slots) return;
   const bool warm = !g.init || g.init[s] != 0;
-  const long sbase = slot * g.ss0 + (long)h * g.ss1;
+  const int64_t sbase = slot * g.ss0 + (int64_t)h * g.ss1;
 
   // State tiles: wave w owns key dims [16w, 16w+16), both 16-row value tiles. Lane holds
   // C[m = 16w + 2r + hi][n = 16et + lo], r = 0..7: rows e = sl*32 + 16et + lo, dims 16w+2r+hi.
@@ -434,7 +434,7 @@ __global__ __launch_bounds__(256) void r3d_gdp_chunk_kernel(GdpArgs g) {
   for (int et = 0; et < 2; ++et) {
     const int e = sl * GVS + et * 16 + lo, d0 = w * 16 + hi;
     if (warm) {
-      const float* sp = g.state + sbase + (long)e * GKD + d0;
+      const float* sp = g.state + sbase + (int64_t)e * GKD + d0;
 #pragma unroll
       for (int r = 0; r < 8; ++r) St[et][r] = sp[2 * r];
     } else {
@@ -464,8 +464,8 @@ __global__ __launch_bounds__(256) void r3d_gdp_chunk_kernel(GdpArgs g) {
     for (int c = 0; c < 4; ++c) pk[c] = make_uint4(0u, 0u, 0u, 0u);
     if (krow < Lc) {
       const int st = c0 + krow, tq = divn(st, n);
-      const unsigned short* kp = g.k + (long)(b0 + tq) * g.kp +
-                                 (long)(h * n + (st - tq * n)) * GKD + kpart * 32;
+      const unsigned short* kp = g.k + (int64_t)(b0 + tq) * g.kp +
+                                 (int64_t)(h * n + (st - tq * n)) * GKD + kpart * 32;
 #pragma unroll
       for (int c = 0; c < 4; ++c) pk[c] = *(const uint4*)(kp + 8 * c);
     }
@@ -473,7 +473,7 @@ __global__ __launch_bounds__(256) void r3d_gdp_chunk_kernel(GdpArgs g) {
     {
       const int i = n - 1 - (c0 - divn(c0, n) * n) + qrow * n;
       if (i < Lc) {
-        const unsigned short* qp = g.q + (long)(b0 + divn(c0 + i, n)) * g.qp + (long)h * GKD + qpart * 16;
+        const unsigned short* qp = g.q + (int64_t)(b0 + divn(c0 + i, n)) * g.qp + (int64_t)h * GKD + qpart * 16;
         pq[0] = *(const uint4*)qp;
         pq[1] = *(const uint4*)(qp + 8);
       }
@@ -483,10 +483,10 @@ __global__ __launch_bounds__(256) void r3d_gdp_chunk_kernel(GdpArgs g) {
       // gfx11: the lane's eight steps are 2 r + hi apart by two; n >= 2, so one wrap a step.
       const int i0 = (w >> 1) * 16 + hi, st0 = c0 + i0;
       int tq = divn(st0, n), j = st0 - tq * n;
-      const unsigned short* vb = g.v + (long)h * n * g.V + sl * GVS + (w & 1) * 16 + lo;
+      const unsigned short* vb = g.v + (int64_t)h * n * g.V + sl * GVS + (w & 1) * 16 + lo;
 #pragma unroll
       for (int r = 0; r < 8; ++r) {
-        pv[r] = i0 + 2 * r < Lc ? __builtin_nontemporal_load(&vb[(long)(b0 + tq) * g.vp + j * g.V]) : 0u;
+        pv[r] = i0 + 2 * r < Lc ? __builtin_nontemporal_load(&vb[(int64_t)(b0 + tq) * g.vp + j * g.V]) : 0u;
         j += 2;
         if (j >= n) { j -= n; ++tq; }
       }
@@ -499,8 +499,8 @@ __global__ __launch_bounds__(256) void r3d_gdp_chunk_kernel(GdpArgs g) {
         if (i < Lc) {
           const int st = c0 + i, tq = divn(st, n);
           const int t = b0 + tq, j = st - tq * n;
-          if (w == 1) pl[z] = g.b[(long)t * g.bp + h * n + j];
-          else if (j == 0) pl[z] = g.a[(long)t * g.ap + h];
+          if (w == 1) pl[z] = g.b[(int64_t)t * g.bp + h * n + j];
+          else if (j == 0) pl[z] = g.a[(int64_t)t * g.ap + h];
         }
       }
     }
@@ -781,7 +781,7 @@ __global__ __launch_bounds__(256) void r3d_gdp_chunk_kernel(GdpArgs g) {
         const int qi = 4 * w + c, sq = sm.qstep[qi];
         if (sq >= 0) {
           const int t = sm.qtok[qi];
-          g.o[(long)t * g.op + (long)h * g.V + sl * GVS + lane] = bf_rne(oa[c]);
+          g.o[(int64_t)t * g.op + (int64_t)h * g.V + sl * GVS + lane] = bf_rne(oa[c]);
         }
       }
     }
@@ -821,7 +821,7 @@ __global__ __launch_bounds__(256) void r3d_gdp_chunk_kernel(GdpArgs g) {
 #pragma unroll
   for (int et = 0; et < 2; ++et) {
     const int e = sl * GVS + et * 16 + lo, d0 = w * 16 + hi;
-    float* sp = g.state + sbase + (long)e * GKD + d0;
+    float* sp = g.state + sbase + (int64_t)e * GKD + d0;
 #pragma unroll
     for (int r = 0; r < 8; ++r) sp[2 * r] = St[et][r];
   }
@@ -854,7 +854,7 @@ struct GdpScr {
   unsigned short* pt;                // [H][T][128]  Pt rows, by the query's token
   float2* fac;                       // [H][S]       { e^{G_i} r_i, e^{G_last} of i's block }
   float* eq;                         // [H][T]       e^{G_q} r_q
-  long S, T;                         // steps (T * householder) and tokens
+  int64_t S, T;                         // steps (T * householder) and tokens
 };
 
 // A float row as a bf16 pair, eight at a time: hi to `h`, lo to `l` (16-byte stores).
@@ -961,12 +961,12 @@ __global__ __launch_bounds__(256) void r3d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
   for (int c = 0; c < 4; ++c) pk[c] = make_uint4(0u, 0u, 0u, 0u);
   if (krow < Lc) {
     const int st = c0 + krow, tq = divn(st, n);
-    const unsigned short* kp = g.k + (long)(b0 + tq) * g.kp + (long)(h * n + (st - tq * n)) * GKD + kpart * 32;
+    const unsigned short* kp = g.k + (int64_t)(b0 + tq) * g.kp + (int64_t)(h * n + (st - tq * n)) * GKD + kpart * 32;
 #pragma unroll
     for (int c = 0; c < 4; ++c) pk[c] = *(const uint4*)(kp + 8 * c);
   }
   if (qi_ < Lc) {
-    const unsigned short* qp = g.q + (long)(b0 + divn(c0 + qi_, n)) * g.qp + (long)h * GKD + qpart * 16;
+    const unsigned short* qp = g.q + (int64_t)(b0 + divn(c0 + qi_, n)) * g.qp + (int64_t)h * GKD + qpart * 16;
     pq[0] = *(const uint4*)qp;
     pq[1] = *(const uint4*)(qp + 8);
   }
@@ -976,8 +976,8 @@ __global__ __launch_bounds__(256) void r3d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
       const int i = 2 * lane + z;
       if (i < Lc) {
         const int st = c0 + i, tq = divn(st, n), j = st - tq * n;
-        if (w == 1) pl[z] = g.b[(long)(b0 + tq) * g.bp + h * n + j];
-        else if (j == 0) pl[z] = g.a[(long)(b0 + tq) * g.ap + h];
+        if (w == 1) pl[z] = g.b[(int64_t)(b0 + tq) * g.bp + h * n + j];
+        else if (j == 0) pl[z] = g.a[(int64_t)(b0 + tq) * g.ap + h];
       }
     }
   }
@@ -1192,7 +1192,7 @@ __global__ __launch_bounds__(256) void r3d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
   // ---- out. Tw rows from T (thread: row tid >> 2, columns 16 (tid & 3) ..), keeping those
   // values; then T and Pm as bf16 pairs over T's own bytes, and Pt = Pm T on WMMA (three
   // products a k step), times beta_j.
-  const long srow = (long)h * sc.S + (long)b0 * n + c0;       // this block's first step row
+  const int64_t srow = (int64_t)h * sc.S + (int64_t)b0 * n + c0;       // this block's first step row
   {
     const int i = tid >> 2, j0 = (tid & 3) * 16;
     float tv[16];
@@ -1248,7 +1248,7 @@ __global__ __launch_bounds__(256) void r3d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
     for (int r = 0; r < 8; ++r) {
       const int qi = mq * 16 + 2 * r + hi;
       if (sm.qstep[qi] >= 0) {
-        unsigned short* dst = sc.pt + ((long)h * sc.T + sm.qtok[qi]) * 128;
+        unsigned short* dst = sc.pt + ((int64_t)h * sc.T + sm.qtok[qi]) * 128;
         const float v = acc[r] * bj;
         const unsigned short vh = bf_rne_fast(v);
         dst[j] = vh;
@@ -1260,7 +1260,7 @@ __global__ __launch_bounds__(256) void r3d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
     if (tid < Lc) sc.fac[srow + tid] = make_float2(sm.eg[tid] * sm.r[tid], sm.eg[GCL - 1]);
   } else if (tid < GCL + GQR) {
     const int qi = tid - GCL, sq = sm.qstep[qi];
-    if (sq >= 0) sc.eq[(long)h * sc.T + sm.qtok[qi]] = expf(sm.gh[sq] + sm.gl[sq]) * sm.rq[qi];
+    if (sq >= 0) sc.eq[(int64_t)h * sc.T + sm.qtok[qi]] = expf(sm.gh[sq] + sm.gl[sq]) * sm.rq[qi];
   }
 }
 
@@ -1288,22 +1288,22 @@ __global__ __launch_bounds__(256) void r3d_gdp_scan_kernel(GdpArgs g, GdpScr sc)
   const int b0 = g.cu[s], e0 = g.cu[s + 1];
   if (e0 <= b0 || g.iw < 1) return;
   const int n = g.n;
-  const long slot = g.sidx[(long)s * g.is0];
+  const int64_t slot = g.sidx[(int64_t)s * g.is0];
   if (slot < 0) {
     for (int idx = tid; idx < (e0 - b0) * GVS; idx += 256)
-      g.o[(long)(b0 + idx / GVS) * g.op + (long)h * g.V + sl * GVS + idx % GVS] = 0;
+      g.o[(int64_t)(b0 + idx / GVS) * g.op + (int64_t)h * g.V + sl * GVS + idx % GVS] = 0;
     return;
   }
   if (slot >= g.slots) return;
   const bool warm = !g.init || g.init[s] != 0;
-  const long sbase = slot * g.ss0 + (long)h * g.ss1;
+  const int64_t sbase = slot * g.ss0 + (int64_t)h * g.ss1;
 
   v8f St[2];
 #pragma unroll
   for (int et = 0; et < 2; ++et) {
     const int e = sl * GVS + et * 16 + lo, d0 = w * 16 + hi;
     if (warm) {
-      const float* sp = g.state + sbase + (long)e * GKD + d0;
+      const float* sp = g.state + sbase + (int64_t)e * GKD + d0;
 #pragma unroll
       for (int r = 0; r < 8; ++r) St[et][r] = sp[2 * r];
     } else {
@@ -1313,7 +1313,7 @@ __global__ __launch_bounds__(256) void r3d_gdp_scan_kernel(GdpArgs g, GdpScr sc)
   }
 
   const int steps = (e0 - b0) * n;
-  const long srow0 = (long)h * sc.S + (long)b0 * n;           // the sequence's first step row
+  const int64_t srow0 = (int64_t)h * sc.S + (int64_t)b0 * n;           // the sequence's first step row
   // ---- the one-block-ahead reads: keys pk, queries pq, the R tile's values pv, the step and
   // query factors pe (fetch); Tw and Pt rows pm (fetch_mx, issued after their LDS is written).
   uint4 pk[4], pq[2], pm[6];
@@ -1326,7 +1326,7 @@ __global__ __launch_bounds__(256) void r3d_gdp_scan_kernel(GdpArgs g, GdpScr sc)
     for (int c = 0; c < 4; ++c) pk[c] = make_uint4(0u, 0u, 0u, 0u);
     if (krow < Lc) {
       const int st = c0 + krow, tq = divn(st, n);
-      const unsigned short* kp = g.k + (long)(b0 + tq) * g.kp + (long)(h * n + (st - tq * n)) * GKD + kpart * 32;
+      const unsigned short* kp = g.k + (int64_t)(b0 + tq) * g.kp + (int64_t)(h * n + (st - tq * n)) * GKD + kpart * 32;
 #pragma unroll
       for (int c = 0; c < 4; ++c) pk[c] = *(const uint4*)(kp + 8 * c);
     }
@@ -1335,7 +1335,7 @@ __global__ __launch_bounds__(256) void r3d_gdp_scan_kernel(GdpArgs g, GdpScr sc)
     {
       const int i = qbase + qrow * n;
       if (i < Lc) {
-        const unsigned short* qp = g.q + (long)(b0 + divn(c0 + i, n)) * g.qp + (long)h * GKD + qpart * 16;
+        const unsigned short* qp = g.q + (int64_t)(b0 + divn(c0 + i, n)) * g.qp + (int64_t)h * GKD + qpart * 16;
         pq[0] = *(const uint4*)qp;
         pq[1] = *(const uint4*)(qp + 8);
       }
@@ -1344,10 +1344,10 @@ __global__ __launch_bounds__(256) void r3d_gdp_scan_kernel(GdpArgs g, GdpScr sc)
       // gfx11: the lane's eight steps are 2 r + hi apart by two; n >= 2, so one wrap a step.
       const int i0 = (w >> 1) * 16 + hi, st0 = c0 + i0;
       int tq = divn(st0, n), j = st0 - tq * n;
-      const unsigned short* vb = g.v + (long)h * n * g.V + sl * GVS + (w & 1) * 16 + lo;
+      const unsigned short* vb = g.v + (int64_t)h * n * g.V + sl * GVS + (w & 1) * 16 + lo;
 #pragma unroll
       for (int r = 0; r < 8; ++r) {
-        pv[r] = i0 + 2 * r < Lc ? __builtin_nontemporal_load(&vb[(long)(b0 + tq) * g.vp + j * g.V]) : 0u;
+        pv[r] = i0 + 2 * r < Lc ? __builtin_nontemporal_load(&vb[(int64_t)(b0 + tq) * g.vp + j * g.V]) : 0u;
         j += 2;
         if (j >= n) { j -= n; ++tq; }
       }
@@ -1357,7 +1357,7 @@ __global__ __launch_bounds__(256) void r3d_gdp_scan_kernel(GdpArgs g, GdpScr sc)
       if (tid < Lc) pe = sc.fac[srow0 + c0 + tid].x;
     } else if (tid < GCL + GQR) {
       const int i = qbase + (tid - GCL) * n;
-      if (i < Lc) pe = sc.eq[(long)h * sc.T + b0 + divn(c0 + i, n)];
+      if (i < Lc) pe = sc.eq[(int64_t)h * sc.T + b0 + divn(c0 + i, n)];
     } else if (tid == GCL + GQR) {
       pe = sc.fac[srow0 + c0].y;
     }
@@ -1375,7 +1375,7 @@ __global__ __launch_bounds__(256) void r3d_gdp_scan_kernel(GdpArgs g, GdpScr sc)
       } else {
         const int i = qbase + (row - GCL) * n;
         if (i < Lc)
-          pm[c] = *(const uint4*)(sc.pt + ((long)h * sc.T + b0 + divn(c0 + i, n)) * 128 + part * 8);
+          pm[c] = *(const uint4*)(sc.pt + ((int64_t)h * sc.T + b0 + divn(c0 + i, n)) * 128 + part * 8);
       }
     }
   };
@@ -1472,7 +1472,7 @@ __global__ __launch_bounds__(256) void r3d_gdp_scan_kernel(GdpArgs g, GdpScr sc)
       for (int r = 0; r < 8; ++r) {
         const int i = qbase + (mq * 16 + 2 * r + hi) * n;
         if (i < Lc)
-          g.o[(long)(b0 + divn(c0 + i, n)) * g.op + (long)h * g.V + sl * GVS + e] = bf_rne(oa[r]);
+          g.o[(int64_t)(b0 + divn(c0 + i, n)) * g.op + (int64_t)h * g.V + sl * GVS + e] = bf_rne(oa[r]);
       }
     } else {
       // Tw is lower triangular: tile row mi needs k steps 0..mi. Waves 4, 5 take tile rows 3 and
@@ -1517,7 +1517,7 @@ __global__ __launch_bounds__(256) void r3d_gdp_scan_kernel(GdpArgs g, GdpScr sc)
 #pragma unroll
   for (int et = 0; et < 2; ++et) {
     const int e = sl * GVS + et * 16 + lo, d0 = w * 16 + hi;
-    float* sp = g.state + sbase + (long)e * GKD + d0;
+    float* sp = g.state + sbase + (int64_t)e * GKD + d0;
 #pragma unroll
     for (int r = 0; r < 8; ++r) sp[2 * r] = St[et][r];
   }
@@ -1536,45 +1536,45 @@ __global__ __launch_bounds__(256) void r3d_gdp_scan_kernel(GdpArgs g, GdpScr sc)
  * every raw token after them (no num_accepted: the last three taps), as libref's conv_range. */
 struct GdpConv {
   const unsigned short* src[3];      // the q, k and v column slices
-  long sp[3];                        // their row pitches
+  int64_t sp[3];                        // their row pitches
   int end[3];                        // the channel each ends at
-  const unsigned short* w; long wr, wc;
-  unsigned short* st; long ss, sc, stt; long slots; int slen;
+  const unsigned short* w; int64_t wr, wc;
+  unsigned short* st; int64_t ss, sc, stt; int64_t slots; int slen;
   const int *cidx, *cu, *acc, *init;
-  const int* sidx; long is0, is1; int iw; bool verify, anchor;   // the recurrence's slots
-  unsigned short* out; long op;
+  const int* sidx; int64_t is0, is1; int iw; bool verify, anchor;   // the recurrence's slots
+  unsigned short* out; int64_t op;
 };
 __global__ __launch_bounds__(256) void r3d_gdp_conv_kernel(GdpConv g) {
   const int ch = (int)blockIdx.x * 256 + (int)threadIdx.x, s = blockIdx.y;
   if (ch >= g.end[2]) return;
   const int b0 = g.cu[s], e0 = g.cu[s + 1];
   if (e0 <= b0) return;
-  const long slot = g.cidx ? g.cidx[s] : s;
+  const int64_t slot = g.cidx ? g.cidx[s] : s;
   /* Dead by either slot: the update writes zeros for it, and neither state moves. */
   const int na = g.acc ? g.acc[s] : 1, rcol = g.verify && !g.anchor ? na - 1 : 0;
   if (slot < 0 || slot >= g.slots || rcol < 0 || rcol >= g.iw) return;
-  if (g.sidx[(long)s * g.is0 + (long)rcol * g.is1] < 0 ||
-      (g.anchor && g.sidx[(long)s * g.is0 + 3L * g.is1] < 0))
+  if (g.sidx[(int64_t)s * g.is0 + (int64_t)rcol * g.is1] < 0 ||
+      (g.anchor && g.sidx[(int64_t)s * g.is0 + 3LL * g.is1] < 0))
     return;
   const int part = ch < g.end[0] ? 0 : ch < g.end[1] ? 1 : 2;
   const unsigned short* x = g.src[part] + (ch - (part ? g.end[part - 1] : 0));
-  const long xp = g.sp[part];
-  unsigned short* st = g.st + slot * g.ss + (long)ch * g.sc;
+  const int64_t xp = g.sp[part];
+  unsigned short* st = g.st + slot * g.ss + (int64_t)ch * g.sc;
   const bool warm = !g.init || g.init[s] != 0;
   const int off = na - 1;
   if (off < 0 || off + 2 >= g.slen) return;
   unsigned short r0 = 0, r1 = 0, r2 = 0;                // raw bf16 taps: the commit moves bits
   if (warm) {
-    r0 = st[(long)off * g.stt]; r1 = st[(long)(off + 1) * g.stt]; r2 = st[(long)(off + 2) * g.stt];
+    r0 = st[(int64_t)off * g.stt]; r1 = st[(int64_t)(off + 1) * g.stt]; r2 = st[(int64_t)(off + 2) * g.stt];
   }
   const unsigned short k1 = r1, k2 = r2;
-  const unsigned short* wp = g.w + (long)ch * g.wr;
+  const unsigned short* wp = g.w + (int64_t)ch * g.wr;
   const float w0 = bfv(wp[0]), w1 = bfv(wp[g.wc]), w2 = bfv(wp[2 * g.wc]), w3 = bfv(wp[3 * g.wc]);
   for (int t = b0; t < e0; ++t) {
-    const unsigned short r3 = x[(long)t * xp];
+    const unsigned short r3 = x[(int64_t)t * xp];
     const float a = bfv(r0) * w0 + bfv(r1) * w1 + bfv(r2) * w2 + bfv(r3) * w3;
-    g.out[(long)t * g.op + ch] = bf_rne(a * sigmoidf_(a));
-    if (g.acc && 2 + (t - b0) < g.slen) st[(long)(2 + t - b0) * g.stt] = r3;
+    g.out[(int64_t)t * g.op + ch] = bf_rne(a * sigmoidf_(a));
+    if (g.acc && 2 + (t - b0) < g.slen) st[(int64_t)(2 + t - b0) * g.stt] = r3;
     r0 = r1; r1 = r2; r2 = r3;
   }
   if (g.acc) { st[0] = k1; st[g.stt] = k2; }
@@ -1584,15 +1584,15 @@ __global__ __launch_bounds__(256) void r3d_gdp_conv_kernel(GdpConv g) {
 /* The [a | b] projection: a wave a (token, output row), four columns a lane a step. */
 struct GdpAb {
   const unsigned short *x, *w;
-  long xp, wp;
+  int64_t xp, wp;
   int K, n;                          // input width; heads * (1 + householder) outputs
   unsigned short* out;
 };
 __global__ __launch_bounds__(256) void r3d_gdp_ab_kernel(GdpAb g) {
   const int row = (int)blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (row >= g.n) return;
-  const unsigned short* x = g.x + (long)blockIdx.y * g.xp;
-  const unsigned short* w = g.w + (long)row * g.wp;
+  const unsigned short* x = g.x + (int64_t)blockIdx.y * g.xp;
+  const unsigned short* w = g.w + (int64_t)row * g.wp;
   float acc = 0.f;
   for (int c = lane * 4; c < g.K; c += 128) {
     const uint2 xx = *(const uint2*)(x + c), ww = *(const uint2*)(w + c);
@@ -1602,7 +1602,7 @@ __global__ __launch_bounds__(256) void r3d_gdp_ab_kernel(GdpAb g) {
     acc = __builtin_fmaf(bfv((unsigned short)(xx.y >> 16)), bfv((unsigned short)(ww.y >> 16)), acc);
   }
   acc = wave_sum(acc);
-  if (lane == 0) g.out[(long)blockIdx.y * g.n + row] = bf_rne(acc);
+  if (lane == 0) g.out[(int64_t)blockIdx.y * g.n + row] = bf_rne(acc);
 }
 
 /* gdp_gate_norm_had_quant_i8g at head_dim 64: u = silu(z) o, RMS-normed a head, times the gain,
@@ -1615,14 +1615,14 @@ struct GdpGate {
   signed char* q;
   float* s;
   unsigned short* y;
-  long zp, op, qp, sp, yp;
+  int64_t zp, op, qp, sp, yp;
   float eps;
   int ng, gain_bf;
 };
 __global__ __launch_bounds__(128) void r3d_gdp_gate_kernel(GdpGate g) {
   const int grp = (int)blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
   if (grp >= g.ng) return;
-  const long t = blockIdx.y;
+  const int64_t t = blockIdx.y;
   const int c0 = grp * 128 + lane * 4;
   float u[4], ss = 0.f;
 #pragma unroll
@@ -1817,7 +1817,7 @@ int gdp_launch(const RadArgs* a, RadStream s, bool chunk) {
       GdpScr sc{};
       sc.tw = (unsigned short*)(base + L.tw); sc.pt = (unsigned short*)(base + L.pt);
       sc.fac = (float2*)(base + L.fac); sc.eq = (float*)(base + L.eq);
-      sc.S = (long)(T * n); sc.T = (long)T;
+      sc.S = (int64_t)(T * n); sc.T = (int64_t)T;
       const long long nblk = T * n / GCL + N;            /* >= the blocks of every sequence */
       if (nblk >= (1LL << 31)) return R3DH_NO(RAD_E_SHAPE);
       hipLaunchKernelGGL(r3d_gdp_prep_kernel, dim3((unsigned)nblk, (unsigned)H), dim3(256), 0,

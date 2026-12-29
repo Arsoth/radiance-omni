@@ -37,7 +37,7 @@ __device__ __forceinline__ uint32_t bytes4(const uint8_t* p) {
 /* ====================================================================== dsa_token_score */
 
 struct TokenScoreMeta {
-    long qr, qh, qsr, qsc, gr, gc, kp, kt, btr, btc, cur, pos_s, op;
+    int64_t qr, qh, qsr, qsc, gr, gc, kp, kt, btr, btc, cur, pos_s, op;
     int  rows, cols, seqs, pages, bs, window, row0;
     float norm;
     int  h;       /* live heads; HEADS - h padding heads score zero */
@@ -46,9 +46,9 @@ struct TokenScoreMeta {
 
 __global__ __launch_bounds__(64) void dsa_lanes_rebase_cu_kernel(const int32_t* __restrict__ cu,
                                                             int32_t* __restrict__ out,
-                                                            long cs, long os, int n, int row0) {
+                                                            int64_t cs, int64_t os, int n, int row0) {
     for (int i = (int)threadIdx.x; i < n; i += (int)blockDim.x)
-        out[(long)i * os] = cu[(long)i * cs] - row0;
+        out[(int64_t)i * os] = cu[(int64_t)i * cs] - row0;
 }
 
 constexpr int kScoreThreads = 256;   /* a thread a key */
@@ -77,20 +77,20 @@ __global__ __launch_bounds__(kScoreThreads) void dsa_lanes_token_score_kernel(
         int s = -1;
         const int sr = m.row0 + r;
         for (int i = 0; i < m.seqs; ++i) {
-            if (sr >= cu[(long)i * m.cur] && sr < cu[(long)(i + 1) * m.cur]) {
+            if (sr >= cu[(int64_t)i * m.cur] && sr < cu[(int64_t)(i + 1) * m.cur]) {
                 s = i;
                 break;
             }
         }
         sh_seq = s;
-        const int p = (s >= 0) ? pos[(long)sr * m.pos_s] : -1;
+        const int p = (s >= 0) ? pos[(int64_t)sr * m.pos_s] : -1;
         sh_rem = (s >= 0 && p >= 0) ? max(0, p - m.window + 1) : 0;
     }
     __syncthreads();
     const int seq = sh_seq, rem = sh_rem;
     const int tok = t0 + tid;
     if (t0 >= rem) {                       /* the whole tile is past the remote range */
-        if (tok < m.cols) out[(long)r * m.op + tok] = -INFINITY;
+        if (tok < m.cols) out[(int64_t)r * m.op + tok] = -INFINITY;
         return;
     }
 
@@ -99,14 +99,14 @@ __global__ __launch_bounds__(kScoreThreads) void dsa_lanes_token_score_kernel(
         tbl[tid] = __builtin_bit_cast(uint16_t, hv);
     }
     if (tid < HMAX) {
-        qsv[tid] = tid < m.h ? qs[(long)r * m.qsr + (long)tid * m.qsc] : 0.0f;
-        gv[tid]  = tid < m.h ? gate[(long)r * m.gr + (long)tid * m.gc] : 0.0f;
+        qsv[tid] = tid < m.h ? qs[(int64_t)r * m.qsr + (int64_t)tid * m.qsc] : 0.0f;
+        gv[tid]  = tid < m.h ? gate[(int64_t)r * m.gr + (int64_t)tid * m.gc] : 0.0f;
     }
 
     /* The key tile: 256 rows of 128 codes, a dword a lane a step, coalesced along each key. */
     int page = -1;
     if (seq >= 0 && tok < rem && tok < m.cols) {
-        page = bt[(long)seq * m.btr + (long)(tok / m.bs) * m.btc];
+        page = bt[(int64_t)seq * m.btr + (int64_t)(tok / m.bs) * m.btc];
         if (page >= m.pages) page = -1;
     }
     __shared__ int pages[kScoreThreads];
@@ -117,7 +117,7 @@ __global__ __launch_bounds__(kScoreThreads) void dsa_lanes_token_score_kernel(
         if (tid < 64) {
             uint32_t w = 0;
             if (h < m.h) {
-                const uint8_t* qp = q + (long)r * m.qr + (long)h * m.qh + tid * 2;
+                const uint8_t* qp = q + (int64_t)r * m.qr + (int64_t)h * m.qh + tid * 2;
                 w = (uint32_t)tbl[qp[0]] | ((uint32_t)tbl[qp[1]] << 16);
             }
             qh[h * 64 + tid] = w;
@@ -127,13 +127,13 @@ __global__ __launch_bounds__(kScoreThreads) void dsa_lanes_token_score_kernel(
         const int b = j >> 5, d = (j & 31) * 4;
         const int p = pages[b];
         const uint32_t w = (p >= 0)
-            ? bytes4(cache + (long)p * m.kp + (long)((t0 + b) % m.bs) * m.kt + d)
+            ? bytes4(cache + (int64_t)p * m.kp + (int64_t)((t0 + b) % m.bs) * m.kt + d)
             : 0u;
         *(uint32_t*)(kb + b * kScorePitch + d) = w;
     }
     __syncthreads();
     if (tok >= m.cols) return;
-    if (tok >= rem || page < 0) { out[(long)r * m.op + tok] = -INFINITY; return; }
+    if (tok >= rem || page < 0) { out[(int64_t)r * m.op + tok] = -INFINITY; return; }
 
     float acc[HMAX];
 #pragma unroll
@@ -156,8 +156,8 @@ __global__ __launch_bounds__(kScoreThreads) void dsa_lanes_token_score_kernel(
     float sum = 0.0f;
 #pragma unroll
     for (int h = 0; h < HMAX; ++h) sum += fmaxf(acc[h], 0.0f) * qsv[h] * gv[h];
-    const float k_sc = *(const float*)(cache + (long)page * m.kp + (long)(tok % m.bs) * m.kt + 128);
-    out[(long)r * m.op + tok] = sum * k_sc * m.norm;
+    const float k_sc = *(const float*)(cache + (int64_t)page * m.kp + (int64_t)(tok % m.bs) * m.kt + 128);
+    out[(int64_t)r * m.op + tok] = sum * k_sc * m.norm;
 }
 
 }  // namespace
@@ -171,26 +171,26 @@ extern "C" int r3d_rad_dsa_token_score_lanes(const RadArgs* a, RadStream s) {
     for (int i = 0; i < 8; ++i)
         if (!a->t[i].data) return R3DH_NO(RAD_E_INVAL);
 
-    const long n      = (long)r3dh_geti_or(a, "n", 0);
-    const long h      = (long)r3dh_geti_or(a, "heads", 0);
-    const long win    = (long)r3dh_geti_or(a, "window", -1);
-    const long bs     = (long)r3dh_geti_or(a, "block_size", 0);
-    const long seqs_p = (long)r3dh_geti_or(a, "seqs", 0);
-    const long part   = (long)r3dh_geti_or(a, "row_part", -1);
+    const int64_t n      = (int64_t)r3dh_geti_or(a, "n", 0);
+    const int64_t h      = (int64_t)r3dh_geti_or(a, "heads", 0);
+    const int64_t win    = (int64_t)r3dh_geti_or(a, "window", -1);
+    const int64_t bs     = (int64_t)r3dh_geti_or(a, "block_size", 0);
+    const int64_t seqs_p = (int64_t)r3dh_geti_or(a, "seqs", 0);
+    const int64_t part   = (int64_t)r3dh_geti_or(a, "row_part", -1);
     /* A flat plane holds rows packed at the table's live columns: read it as [rows, live]. */
     if (out.rank == 1 && bt.rank == 2 && gate.rank >= 1) {
-        const long live = (long)bt.shape[1] * bs, r = std::min<long>((long)gate.shape[0],
-                                                                     (long)r3dh_geti_or(a, "M", gate.shape[0]));
+        const int64_t live = (int64_t)bt.shape[1] * bs, r = std::min<int64_t>((int64_t)gate.shape[0],
+                                                                     (int64_t)r3dh_geti_or(a, "M", gate.shape[0]));
         if (bs < 1 || live < 1 || live > INT_MAX - 31 || r < 1 || out.stride[0] != 1 ||
-            (long)out.shape[0] < r * live)
+            (int64_t)out.shape[0] < r * live)
             return R3DH_NO(RAD_E_SHAPE);
         out.rank = 2;
         out.shape[0] = r; out.shape[1] = live;
         out.stride[0] = live; out.stride[1] = 1;
     }
-    const long M_t    = out.rank >= 2 ? (long)out.shape[0] : 0;
-    const long M_b    = (long)r3dh_geti_or(a, "M", M_t);
-    const long M_p    = std::min(M_t, M_b);
+    const int64_t M_t    = out.rank >= 2 ? (int64_t)out.shape[0] : 0;
+    const int64_t M_b    = (int64_t)r3dh_geti_or(a, "M", M_t);
+    const int64_t M_p    = std::min(M_t, M_b);
 
     if (h > 0 && q.rank == 2 && qs.rank == 2 && qs.shape[1] == 1 && gate.rank == 2 &&
         q.shape[0] == gate.shape[0] * h && qs.shape[0] == q.shape[0]) {
@@ -216,9 +216,9 @@ extern "C" int r3d_rad_dsa_token_score_lanes(const RadArgs* a, RadStream s) {
     if (cu_part && part < 0) return R3DH_NO(RAD_E_INVAL);
     if (cu_part && !is_i32(cu_part)) return R3DH_NO(RAD_E_DTYPE);
 
-    const long rows = M_p;
+    const int64_t rows = M_p;
     if (part > 0 && part > INT_MAX / rows) return R3DH_NO(RAD_E_SHAPE);
-    const long row0 = part > 0 ? part * rows : 0;
+    const int64_t row0 = part > 0 ? part * rows : 0;
 
     if (out.rank != 2 || out.shape[0] < rows || out.shape[1] < 1 ||
         out.shape[1] > INT_MAX - 31 || out.stride[1] != 1 || out.stride[0] < out.shape[1])
@@ -257,17 +257,17 @@ extern "C" int r3d_rad_dsa_token_score_lanes(const RadArgs* a, RadStream s) {
 
     const float norm = 1.0f / std::sqrt((float)(h * n));
     TokenScoreMeta m{
-        (long)q.stride[0], (long)q.stride[1], (long)qs.stride[0], (long)qs.stride[1],
-        (long)gate.stride[0], (long)gate.stride[1], (long)cache.stride[0], (long)cache.stride[2],
-        (long)bt.stride[0], (long)bt.stride[1], (long)cu.stride[0], (long)pos.stride[0],
-        (long)out.stride[0], (int)rows, (int)out.shape[1], (int)bt.shape[0], (int)cache.shape[0],
+        (int64_t)q.stride[0], (int64_t)q.stride[1], (int64_t)qs.stride[0], (int64_t)qs.stride[1],
+        (int64_t)gate.stride[0], (int64_t)gate.stride[1], (int64_t)cache.stride[0], (int64_t)cache.stride[2],
+        (int64_t)bt.stride[0], (int64_t)bt.stride[1], (int64_t)cu.stride[0], (int64_t)pos.stride[0],
+        (int64_t)out.stride[0], (int)rows, (int)out.shape[1], (int)bt.shape[0], (int)cache.shape[0],
         (int)bs, (int)win, (int)row0, norm, (int)h, 1
     };
 
     if (cu_part) {
         const int rc = R3DH_EMIT(s, dsa_lanes_rebase_cu_kernel, dim3(1), dim3(64), 0,
                                  (const int32_t*)cu.data, (int32_t*)cu_part->data,
-                                 (long)cu.stride[0], (long)cu_part->stride[0],
+                                 (int64_t)cu.stride[0], (int64_t)cu_part->stride[0],
                                  (int)cu.shape[0], (int)row0);
         if (rc != RAD_OK) return rc;
     }

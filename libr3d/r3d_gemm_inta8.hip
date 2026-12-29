@@ -51,9 +51,9 @@
 #include <atomic>
 
 /* The wave-matrix arm's launcher, in r3d_gemm_inta8_wmma.hip: the row's `impl` point 1. */
-extern "C" int r3d_gemm_nt_q_w8a8_m16_wmma(long a, long a_scale, long b, long b_scale, long y,
+extern "C" int r3d_gemm_nt_q_w8a8_m16_wmma(int64_t a, int64_t a_scale, int64_t b, int64_t b_scale, int64_t y,
                                            int M, int N, int K, int a_ld, int y_ld,
-                                           long long b_rb, long long sb_rb, int nt, long stream);
+                                           long long b_rb, long long sb_rb, int nt, int64_t stream);
 
 namespace {
 
@@ -298,19 +298,19 @@ int mt_for(int M)
 }
 
 static std::mutex s_intapart_mu;
-static std::map<std::pair<int, long>, float*> s_intapart;
+static std::map<std::pair<int, int64_t>, float*> s_intapart;
 static std::atomic<int> s_inta8_split_on{1};
 /* Test hook, found by the selftest with dlsym: 0 forces the unsplit launch so the split path can be
  * compared with it bit for bit; 1 (the default) leaves the choice to the shape. */
 extern "C" void r3d_inta8_set_split(int on) { s_inta8_split_on.store(on); }
 
-static float* inta8_part(long stream)
+static float* inta8_part(int64_t stream)
 {
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess) return nullptr;
     /* the default stream names a different queue on each device, so the stream alone is not a key */
     std::lock_guard<std::mutex> lk(s_intapart_mu);
-    const std::pair<int, long> key(dev, stream);
+    const std::pair<int, int64_t> key(dev, stream);
     auto it = s_intapart.find(key);
     if (it != s_intapart.end()) return it->second;
     float* p = nullptr;
@@ -339,9 +339,9 @@ static float* inta8_part(long stream)
                     (const float*)part, (uint16_t*)y, M, N, K / kGroup, y_ld);                                     \
     } while (0)
 
-extern "C" int r3d_gemm_nt_q_w4a8_m16(long a, long a_scale, long b, long b_scale, long y,
+extern "C" int r3d_gemm_nt_q_w4a8_m16(int64_t a, int64_t a_scale, int64_t b, int64_t b_scale, int64_t y,
                                       int M, int N, int K, int a_ld, int y_ld, long long b_rb,
-                                      long long sb_rb, long stream)
+                                      long long sb_rb, int64_t stream)
 {
     if (!a || !a_scale || !b || !b_scale || !y) return -1;
     if (M < 1 || N < 1 || K < 1) return -2;
@@ -370,9 +370,9 @@ extern "C" int r3d_gemm_nt_q_w4a8_m16(long a, long a_scale, long b, long b_scale
     return hipGetLastError() == hipSuccess ? 0 : -4;
 }
 
-extern "C" int r3d_gemm_nt_q_w8a8_m16(long a, long a_scale, long b, long b_scale, long y,
+extern "C" int r3d_gemm_nt_q_w8a8_m16(int64_t a, int64_t a_scale, int64_t b, int64_t b_scale, int64_t y,
                                       int M, int N, int K, int a_ld, int y_ld, long long b_rb,
-                                      long long sb_rb, long stream)
+                                      long long sb_rb, int64_t stream)
 {
     if (!a || !a_scale || !b || !b_scale || !y) return -1;
     if (M < 1 || N < 1 || K < 1) return -2;
@@ -472,7 +472,7 @@ extern "C" int r3d_rad_gemm_nt_q_w4a8_m16(const RadArgs* a, RadStream s)
     const long long bbr = r3d_row_pitch(B) / 2;   /* I4 pitch is in elements, two per byte */
     const int rc = r3d_gemm_nt_q_w4a8_m16(r3d_addr(A), r3d_addr(AS), r3d_addr(B), r3d_addr(BS),
                                           r3d_addr(Y), (int)M, (int)N, (int)K, (int)ap, (int)yp,
-                                          bbr, (long long)r3d_row_pitch(BS), (long)s);
+                                          bbr, (long long)r3d_row_pitch(BS), (int64_t)s);
     if (rc == -1) return R3D_NO(RAD_E_INVAL);
     if (rc == -2) return R3D_NO(RAD_E_SHAPE);
     if (rc == -3) return R3D_NO(RAD_E_STRIDE);
@@ -534,7 +534,7 @@ extern "C" int r3d_rad_gemm_nt_q_w8a8_m16(const RadArgs* a, RadStream s)
                                                    r3d_addr(BS), r3d_addr(Y), (int)M, (int)N,
                                                    (int)K, (int)ap, (int)yp,
                                                    (long long)r3d_row_pitch(B),
-                                                   (long long)r3d_row_pitch(BS), c.nt, (long)s);
+                                                   (long long)r3d_row_pitch(BS), c.nt, (int64_t)s);
         if (rc == -1) return R3D_NO(RAD_E_INVAL);
         if (rc == -2) return R3D_NO(RAD_E_SHAPE);
         if (rc == -3) return R3D_NO(RAD_E_STRIDE);
@@ -546,7 +546,7 @@ extern "C" int r3d_rad_gemm_nt_q_w8a8_m16(const RadArgs* a, RadStream s)
     const int rc = r3d_gemm_nt_q_w8a8_m16(r3d_addr(A), r3d_addr(AS), r3d_addr(B), r3d_addr(BS),
                                           r3d_addr(Y), (int)M, (int)N, (int)K, (int)ap, (int)yp,
                                           (long long)r3d_row_pitch(B), (long long)r3d_row_pitch(BS),
-                                          (long)s);
+                                          (int64_t)s);
     if (rc == -1) return R3D_NO(RAD_E_INVAL);
     if (rc == -2) return R3D_NO(RAD_E_SHAPE);
     if (rc == -3) return R3D_NO(RAD_E_STRIDE);

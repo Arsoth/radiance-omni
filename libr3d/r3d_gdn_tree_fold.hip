@@ -112,20 +112,20 @@ static unsigned int* ru_conv_ctr(RadStream s, const void* /*out*/) {
 // The same over a tree verify (TREE): anchor form and bf16 conv weights only, up to RU_TMAX rows a
 // sequence. `cv.par` is the step's parents; `oq_i8` and `chain` as in ru_conv_recurrent_launch.
 static int ru_conv_recurrent_tree_launch(const RuConv& cv, const void* a, const void* b,
-                                         long ab_stride, const void* A_log, const void* dt_bias,
-                                         void* state, long st_slot, long st_head, void* o,
-                                         void* oq, void* os, long oq_pitch, long os_ld,
-                                         const void* cu, const void* sidx, long sidx_stride, int sidx_width,
-                                         const void* nacc, const void* z, long z_pitch,
+                                         int64_t ab_stride, const void* A_log, const void* dt_bias,
+                                         void* state, int64_t st_slot, int64_t st_head, void* o,
+                                         void* oq, void* os, int64_t oq_pitch, int64_t os_ld,
+                                         const void* cu, const void* sidx, int64_t sidx_stride, int sidx_width,
+                                         const void* nacc, const void* z, int64_t z_pitch,
                                          const void* nw, float neps, int nact, int N, int H,
                                          int Hg, float scale, float thr, int state_fp16,
                                          RadStream stream, int oq_i8, bool chain,
                                          int sr = 0, uint64_t sr_seed = 0, uint32_t sr_hoff = 0) {
   if (sidx_stride < 6 || sidx_width < 6) return RAD_E_SHAPE;
-  if ((long)RU_TMAX * RU_FSTR > st_head) return RAD_E_SHAPE;
+  if ((int64_t)RU_TMAX * RU_FSTR > st_head) return RAD_E_SHAPE;
   const int sdt = state_fp16 ? 1 : 0;
-  const long flood = (long)N * st_slot * (sdt ? 2 : 4);
-  const bool nt = flood <= (long)RU_NT_MB * 1024 * 1024;
+  const int64_t flood = (int64_t)N * st_slot * (sdt ? 2 : 4);
+  const bool nt = flood <= (int64_t)RU_NT_MB * 1024 * 1024;
   const dim3 grid(N, H, 1), blk(RU_V * 2);
 #define RT_LAUNCH_CH(NM, NTC, SDTC, CH_)                                                      \
   hipLaunchKernelGGL((r3d_gdn_recurrent_update_kernel<1, NM, 1, NTC, 1, 0, SDTC, 1, CH_, true>), \
@@ -289,12 +289,12 @@ static int gdn_conv_recurrent_entry(const RadArgs* a, RadStream s, bool had, boo
     if (z_row < 0) return R3DH_NO(RAD_E_STRIDE);
 
     RuConv cv{};
-    cv.x = (const unsigned short*)x->data;  cv.xpitch = (long)xpitch;
+    cv.x = (const unsigned short*)x->data;  cv.xpitch = (int64_t)xpitch;
     cv.w = cw->data; cv.b = cb ? (const unsigned short*)cb->data : nullptr;
     cv.cs = (unsigned short*)cst->data;
-    cv.cs_seq = (long)cst->stride[0]; cv.cs_dim = (long)cst->stride[1];
-    cv.cs_tok = (long)cst->stride[2];
-    cv.cidx = (const int*)cidx->data; cv.ci_stride = (long)cidx->stride[0];
+    cv.cs_seq = (int64_t)cst->stride[0]; cv.cs_dim = (int64_t)cst->stride[1];
+    cv.cs_tok = (int64_t)cst->stride[2];
+    cv.cidx = (const int*)cidx->data; cv.ci_stride = (int64_t)cidx->stride[0];
     cv.ctr = ru_conv_ctr(s, o->data);
     if (!cv.ctr) return R3DH_NO(RAD_E_NOMEM);
 
@@ -302,11 +302,11 @@ static int gdn_conv_recurrent_entry(const RadArgs* a, RadStream s, bool had, boo
         if (anc != 1) return R3DH_NO(RAD_E_UNSUPPORTED);
         cv.par = (const int*)par->data;
         return ru_conv_recurrent_tree_launch(
-            cv, ta->data, tb->data, (long)ab_stride, alog->data, dtb->data, state->data,
-            (long)state->stride[0], (long)state->stride[1], o->data, oq ? oq->data : nullptr,
-            os ? os->data : nullptr, oq ? (long)r3dh_row_pitch(oq) : 0,
-            os ? (long)r3dh_row_pitch(os) : 0, cu->data, sidx->data, (long)sidx->stride[0], sidx_w,
-            nacc ? nacc->data : nullptr, z->data, (long)z_row, nw->data, neps, nact, N, (int)H,
+            cv, ta->data, tb->data, (int64_t)ab_stride, alog->data, dtb->data, state->data,
+            (int64_t)state->stride[0], (int64_t)state->stride[1], o->data, oq ? oq->data : nullptr,
+            os ? os->data : nullptr, oq ? (int64_t)r3dh_row_pitch(oq) : 0,
+            os ? (int64_t)r3dh_row_pitch(os) : 0, cu->data, sidx->data, (int64_t)sidx->stride[0], sidx_w,
+            nacc ? nacc->data : nullptr, z->data, (int64_t)z_row, nw->data, neps, nact, N, (int)H,
             (int)Hg, scale, thr, state->dtype == RAD_F16 ? 1 : 0, s,
             wide ? 3 : had ? 2 : oq && oq->dtype == RAD_I8 ? 1 : 0,
             r3dh_geti_or(a, "chain", 0) != 0,

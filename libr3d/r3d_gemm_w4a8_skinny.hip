@@ -309,16 +309,16 @@ static std::atomic<int> s_force_zs{0};
 extern "C" void r3d_w4a8_skinny_force_split(int zs) { s_force_zs.store(zs); }
 
 static std::mutex s_part_mu;
-static std::map<std::pair<int, long>, std::pair<float*, size_t>> s_part;
+static std::map<std::pair<int, int64_t>, std::pair<float*, size_t>> s_part;
 
-static float* skinny_part(long stream, size_t bytes)
+static float* skinny_part(int64_t stream, size_t bytes)
 {
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess) return nullptr;
     /* the default stream names a different queue on each device, so the stream alone is not a key */
     if (bytes < ((size_t)32 << 20)) bytes = (size_t)32 << 20;  /* one fixed 32 MiB buffer (8 splits x 16 rows x 64K cols) so the pointer never moves under a recorded pass */
     std::lock_guard<std::mutex> lk(s_part_mu);
-    const std::pair<int, long> key(dev, stream);
+    const std::pair<int, int64_t> key(dev, stream);
     auto it = s_part.find(key);
     if (it != s_part.end() && it->second.second >= bytes) return it->second.first;
     if (it != s_part.end()) {
@@ -341,9 +341,9 @@ static float* skinny_part(long stream, size_t bytes)
 }
 
 static constexpr long long kSplitMinWeightBytes = 32ll << 20;  /* below this the weight fits a short stream: split-K measured slower at 13.6 MB (4096x6656, 6656x4096) and faster at 66.5 MB (down) */
-int w4a8_skinny_launch(long a, long a_scale, long b, long b_scale, long y,
+int w4a8_skinny_launch(int64_t a, int64_t a_scale, int64_t b, int64_t b_scale, int64_t y,
                        int M, int N, int K, int a_ld, int y_ld, long long b_rb,
-                       long long sb_rb, long stream)
+                       long long sb_rb, int64_t stream)
 {
     if (!a || !a_scale || !b || !b_scale || !y) return -1;
     if (M < 1 || N < 1 || K < 1) return -2;
@@ -462,7 +462,7 @@ extern "C" int r3d_rad_gemm_nt_q_w4a8_skinny(const RadArgs* a, RadStream s)
     const long long bbr = r3d_row_pitch(B) / 2;   /* I4 pitch is in elements, two per byte */
     const int rc = w4a8_skinny_launch(r3d_addr(A), r3d_addr(AS), r3d_addr(B), r3d_addr(BS),
                                           r3d_addr(Y), (int)M, (int)N, (int)K, (int)ap, (int)yp,
-                                          bbr, (long long)r3d_row_pitch(BS), (long)s);
+                                          bbr, (long long)r3d_row_pitch(BS), (int64_t)s);
     if (rc == -1) return R3D_NO(RAD_E_INVAL);
     if (rc == -2) return R3D_NO(RAD_E_SHAPE);
     if (rc == -3) return R3D_NO(RAD_E_STRIDE);

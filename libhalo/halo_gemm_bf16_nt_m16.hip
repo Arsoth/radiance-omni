@@ -266,7 +266,7 @@ void halo_gemv_bf16_kernel(const uint16_t* __restrict__ A, const uint16_t* __res
  * 17..32 rows choose their own (sk 0): at most 1024 K a split, two splits at most. A block is
  * eight waves where the split divides eight, else one column group of up to 32 waves. -1: a shape
  * it does not take (a slice past eight tiles), which the caller serves as before. */
-static int gemv_bf16_launch(long a, long w, long c, int M, int K, int N, int sk, long stream,
+static int gemv_bf16_launch(int64_t a, int64_t w, int64_t c, int M, int K, int N, int sk, int64_t stream,
                             bool chain, int LDA, int LDC) {
     if (M < 1 || M > 32 || N < 1 || K < VEC || K % VEC || LDA < K || LDC < N ||
         (LDA & (VEC - 1))) return -1;
@@ -313,8 +313,8 @@ static int gemv_bf16_launch(long a, long w, long c, int M, int K, int N, int sk,
     return hipGetLastError() == hipSuccess ? 0 : -5;
 }
 
-static int gemm_bf16_m16_launch(long a, long w, long c, int M, int K, int N, int WV, int SK,
-                                int nt, long stream, bool chain, int LDA, int LDC) {
+static int gemm_bf16_m16_launch(int64_t a, int64_t w, int64_t c, int M, int K, int N, int WV, int SK,
+                                int nt, int64_t stream, bool chain, int LDA, int LDC) {
     if (M < 1 || M > HALO_GEMM16_MAX_M) return -1;
     if (K % SK != 0 || (K / SK) % VEC != 0) return -2;
     if (LDA < K || LDC < N || (LDA & (VEC - 1))) return -6;
@@ -344,8 +344,8 @@ static int gemm_bf16_m16_launch(long a, long w, long c, int M, int K, int N, int
     return hipGetLastError() == hipSuccess ? 0 : -5;
 }
 
-int halo_gemm_bf16_nt_m16(long a, long w, long c, int M, int K, int N, int WV, int SK, int nt,
-                          long stream) {
+int halo_gemm_bf16_nt_m16(int64_t a, int64_t w, int64_t c, int M, int K, int N, int WV, int SK, int nt,
+                          int64_t stream) {
     return gemm_bf16_m16_launch(a, w, c, M, K, N, WV, SK, nt, stream, false, K, N);
 }
 
@@ -376,7 +376,7 @@ extern "C" int halo_rad_gemm_bf16_m16(const RadArgs* a, RadStream s) {
      * band), else the WMMA row, as libr4d's m16 row hands every M on. */
     if (g.M > HALO_GEMM16_MAX_M) {
         if (gemv_bf16_launch(halo_addr(g.a), halo_addr(g.b), halo_addr(g.y), (int)g.M, (int)g.K,
-                             (int)g.N, 0, (long)(uintptr_t)s, chain,
+                             (int)g.N, 0, (int64_t)(uintptr_t)s, chain,
                              (int)g.lda, (int)g.ldc) == 0)
             return RAD_OK;
         if (g.lda != g.K || g.ldc != g.N) return HALO_NO(RAD_E_STRIDE);
@@ -407,12 +407,12 @@ extern "C" int halo_rad_gemm_bf16_m16(const RadArgs* a, RadStream s) {
     /* The streaming form at this split, bit for bit this kernel's (above); the kernel itself for a
      * slice past eight tiles. */
     if (gemv_bf16_launch(halo_addr(g.a), halo_addr(g.b), halo_addr(g.y), (int)g.M, (int)g.K,
-                         (int)g.N, sk, (long)(uintptr_t)s, chain,
+                         (int)g.N, sk, (int64_t)(uintptr_t)s, chain,
                          (int)g.lda, (int)g.ldc) == 0)
         return RAD_OK;
     rc = gemm_bf16_m16_launch(halo_addr(g.a), halo_addr(g.b), halo_addr(g.y),
                               (int)g.M, (int)g.K, (int)g.N, wv, sk, cv.nt,
-                              (long)(uintptr_t)s, chain, (int)g.lda, (int)g.ldc);
+                              (int64_t)(uintptr_t)s, chain, (int)g.lda, (int)g.ldc);
     if (rc != 0) {
         if (g.lda != g.K || g.ldc != g.N) return HALO_NO(RAD_E_STRIDE);
         return halo_rad_gemm_bf16_m64(a, s);

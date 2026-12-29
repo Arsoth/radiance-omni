@@ -74,20 +74,20 @@ inline NmFastDiv nm_make_div(uint32_t d) {
     return NmFastDiv{ d, m, l - 1u };
 }
 
-__device__ __forceinline__ void nm_divmod(long g0, long total_groups, NmFastDiv fd,
-                                          long& r, long& kb) {
+__device__ __forceinline__ void nm_divmod(int64_t g0, int64_t total_groups, NmFastDiv fd,
+                                          int64_t& r, int64_t& kb) {
     if (fd.mul == 0u) {
         r = g0 >> fd.sh;
-        kb = g0 & (long)(fd.d - 1u);
-    } else if (total_groups <= 0xffffffffL) {
+        kb = g0 & (int64_t)(fd.d - 1u);
+    } else if (total_groups <= 0xffffffffLL) {
         const uint32_t x = (uint32_t)g0;
         const uint32_t t = __umulhi(x, fd.mul);
         const uint32_t q = (t + ((x - t) >> 1)) >> fd.sh;
-        r = (long)q;
-        kb = (long)(x - q * fd.d);
+        r = (int64_t)q;
+        kb = (int64_t)(x - q * fd.d);
     } else {
-        r = g0 / (long)fd.d;
-        kb = g0 - r * (long)fd.d;
+        r = g0 / (int64_t)fd.d;
+        kb = g0 - r * (int64_t)fd.d;
     }
 }
 
@@ -143,9 +143,9 @@ __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + expf(-x))
 
 /* A coefficient operand (logit) as f32: f32 or bf16 storage, element k at stride `st`.
  * Uses vector-path loads + readfirstlane so chained kernels stay free of non-karg scalar loads. */
-__device__ __forceinline__ float coef(const void* p, int bf16, long st, int k) {
-    return bf16 ? bf(nm_vldg_u16((const uint16_t*)p + (long)k * st))
-                : nm_vldg_f32((const float*)p + (long)k * st);
+__device__ __forceinline__ float coef(const void* p, int bf16, int64_t st, int k) {
+    return bf16 ? bf(nm_vldg_u16((const uint16_t*)p + (int64_t)k * st))
+                : nm_vldg_f32((const float*)p + (int64_t)k * st);
 }
 
 /* ================================================================== relu2_clamped */
@@ -171,14 +171,14 @@ __device__ __forceinline__ float relu2c_ex(float v, float limit, float inv, bool
 
 template <int V, class CH>
 __global__ __launch_bounds__(kThreads) void relu2_clamped_kernel(
-    const uint16_t* x, uint16_t* y, long rows, long n, long xld,
-    long yld, float limit, float inv, int round) {
+    const uint16_t* x, uint16_t* y, int64_t rows, int64_t n, int64_t xld,
+    int64_t yld, float limit, float inv, int round) {
     if (CH::on) halo_chain_wait();
-    const long groups = n / V, total = rows * groups;
+    const int64_t groups = n / V, total = rows * groups;
     const bool exact_inv = (inv != 0.0f);
-    for (long i = (long)blockIdx.x * kThreads + threadIdx.x; i < total;
-         i += (long)gridDim.x * kThreads) {
-        const long r = i / groups, c = (i - r * groups) * V;
+    for (int64_t i = (int64_t)blockIdx.x * kThreads + threadIdx.x; i < total;
+         i += (int64_t)gridDim.x * kThreads) {
+        const int64_t r = i / groups, c = (i - r * groups) * V;
         if constexpr (V == 8) {
             const halo_u32x4 in = *(nm_gu4)(const void*)(x + r * xld + c);
             halo_u32x4 o;
@@ -204,8 +204,8 @@ __global__ __launch_bounds__(kThreads) void relu2_clamped_kernel(
 template <bool UE8M0, bool V8, class CH>
 __global__ __launch_bounds__(kThreads) void relu2_clamped_quant_fp8_g32_kernel(
     const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s,
-    uint16_t* __restrict__ y, const int32_t* __restrict__ active_rows, long rows, NmFastDiv ng_div,
-    long xld, long qld, long sld, long yld, float limit, float inv, int round,
+    uint16_t* __restrict__ y, const int32_t* __restrict__ active_rows, int64_t rows, NmFastDiv ng_div,
+    int64_t xld, int64_t qld, int64_t sld, int64_t yld, float limit, float inv, int round,
     int xvec, int yvec) {
     if (CH::on) halo_chain_wait();
     const uint32_t lane = threadIdx.x & 31u;
@@ -213,19 +213,19 @@ __global__ __launch_bounds__(kThreads) void relu2_clamped_quant_fp8_g32_kernel(
     const uint32_t slane = V8 ? (lane & 3u) : (lane & 7u);
     constexpr uint32_t kGpw = V8 ? 8u : 4u;
     constexpr uint32_t groups_per_block = (kThreads / 32u) * kGpw;
-    long lim = rows;
+    int64_t lim = rows;
     if (active_rows) {
-        const long ar = (long)(*active_rows);
+        const int64_t ar = (int64_t)(*active_rows);
         lim = ar <= 0 ? 0 : (ar < rows ? ar : rows);
     }
-    const long total_groups = lim * (long)ng_div.d;
+    const int64_t total_groups = lim * (int64_t)ng_div.d;
     const bool exact_inv = (inv != 0.0f);
-    for (long g0 = (long)blockIdx.x * groups_per_block + (long)((threadIdx.x >> 5) * kGpw + sub);
-         g0 < total_groups; g0 += (long)gridDim.x * groups_per_block) {
-        long r, kb;
+    for (int64_t g0 = (int64_t)blockIdx.x * groups_per_block + (int64_t)((threadIdx.x >> 5) * kGpw + sub);
+         g0 < total_groups; g0 += (int64_t)gridDim.x * groups_per_block) {
+        int64_t r, kb;
         nm_divmod(g0, total_groups, ng_div, r, kb);
         if constexpr (V8) {
-            const long c0 = kb * 32 + (long)slane * 8;
+            const int64_t c0 = kb * 32 + (int64_t)slane * 8;
             const halo_u32x4 in = *(nm_gu4)(const void*)(x + r * xld + c0);
             float xf[8];
 #pragma unroll
@@ -287,7 +287,7 @@ __global__ __launch_bounds__(kThreads) void relu2_clamped_quant_fp8_g32_kernel(
             const uint32_t pk1 = q8_pack4<false>(v[4], v[5], v[6], v[7], isc);
             *reinterpret_cast<uint2*>(q + r * qld + c0) = make_uint2(pk0, pk1);
         } else {
-            const long c0 = kb * 32 + (long)slane * 4;
+            const int64_t c0 = kb * 32 + (int64_t)slane * 4;
             const uint16_t* xr = x + r * xld + c0;
             float xf[4];
             if (xvec) {
@@ -342,23 +342,23 @@ __global__ __launch_bounds__(kThreads) void relu2_clamped_quant_fp8_g32_kernel(
 template <bool V8, bool FAST_EXACT_NO_Y, class CH>
 __global__ __launch_bounds__(kThreads) void relu2_clamped_had_quant_i8g_kernel(
     const uint16_t* __restrict__ x, uint8_t* __restrict__ q, float* __restrict__ s,
-    uint16_t* __restrict__ y, long rows, NmFastDiv ng_div, long xld, long qld, long sld,
-    long yld, float limit, float inv, int round, int xvec, int yvec) {
+    uint16_t* __restrict__ y, int64_t rows, NmFastDiv ng_div, int64_t xld, int64_t qld, int64_t sld,
+    int64_t yld, float limit, float inv, int round, int xvec, int yvec) {
     if (CH::on) halo_chain_wait();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5;
     const uint32_t sub = V8 ? (lane >> 4) : 0u;
     const uint32_t slane = V8 ? (lane & 15u) : lane;
-    constexpr long kGpw = V8 ? 2 : 1;
-    constexpr long kGpb = (kThreads / 32) * kGpw;
-    const long total_groups = rows * (long)ng_div.d;
+    constexpr int64_t kGpw = V8 ? 2 : 1;
+    constexpr int64_t kGpb = (kThreads / 32) * kGpw;
+    const int64_t total_groups = rows * (int64_t)ng_div.d;
     const bool exact_inv = (inv != 0.0f);
-    for (long g0 = (long)blockIdx.x * kGpb + (long)(wave * (uint32_t)kGpw + sub);
-         g0 < total_groups; g0 += (long)gridDim.x * kGpb) {
-        long r, kb;
+    for (int64_t g0 = (int64_t)blockIdx.x * kGpb + (int64_t)(wave * (uint32_t)kGpw + sub);
+         g0 < total_groups; g0 += (int64_t)gridDim.x * kGpb) {
+        int64_t r, kb;
         nm_divmod(g0, total_groups, ng_div, r, kb);
         if constexpr (V8) {
-            const long c0 = kb * 128 + (long)slane * 8;
+            const int64_t c0 = kb * 128 + (int64_t)slane * 8;
             const halo_u32x4 in = *(nm_gu4)(const void*)(x + r * xld + c0);
             float xf[8];
 #pragma unroll
@@ -426,7 +426,7 @@ __global__ __launch_bounds__(kThreads) void relu2_clamped_had_quant_i8g_kernel(
                 q8_pack4<true>(v[0], v[1], v[2], v[3], isc),
                 q8_pack4<true>(v[4], v[5], v[6], v[7], isc));
         } else {
-            const long c0 = kb * 128 + (long)lane * 4;
+            const int64_t c0 = kb * 128 + (int64_t)lane * 4;
             const uint16_t* xr = x + r * xld + c0;
             float xf[4];
             if (xvec) {
@@ -491,25 +491,25 @@ __global__ __launch_bounds__(kThreads) void relu2_clamped_had_quant_i8g_kernel(
 template <bool WF32, bool REG_CACHE, class CH>
 __global__ __launch_bounds__(kThreads) void wres_read_had_quant_i8g_kernel(
     const uint16_t* __restrict__ st, const void* __restrict__ logit, const void* __restrict__ w,
-    uint8_t* __restrict__ q, float* __restrict__ s, uint16_t* __restrict__ y, long rows, long n,
-    long ng, int ns, long sld, long qld, long scld, long yld, int lbf16, long lst, float eps,
+    uint8_t* __restrict__ q, float* __restrict__ s, uint16_t* __restrict__ y, int64_t rows, int64_t n,
+    int64_t ng, int ns, int64_t sld, int64_t qld, int64_t scld, int64_t yld, int lbf16, int64_t lst, float eps,
     float wadd, int svec, int yvec) {
     if (CH::on) halo_chain_wait();
     __shared__ float lds[kThreads / 32];
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5;
     constexpr int kNW = kThreads / 32;
-    const long r = (long)blockIdx.x;
+    const int64_t r = (int64_t)blockIdx.x;
     if (r < rows) {
     float f[kMaxStreams];
 #pragma unroll
     for (int k = 0; k < kMaxStreams; ++k) f[k] = k < ns ? rnd(sigm(coef(logit, lbf16, lst, k))) : 0.0f;
 
     const uint16_t* srow = st + r * sld;
-    auto read_collapsed = [&](long c0, uint16_t out_h[4]) {
+    auto read_collapsed = [&](int64_t c0, uint16_t out_h[4]) {
         float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
         for (int k = 0; k < ns; ++k) {
-            const uint16_t* sk = srow + (long)k * n + c0;
+            const uint16_t* sk = srow + (int64_t)k * n + c0;
             uint16_t sb[4];
             if (svec) {
                 const uint2 v2 = *reinterpret_cast<const uint2*>(sk);
@@ -532,9 +532,9 @@ __global__ __launch_bounds__(kThreads) void wres_read_had_quant_i8g_kernel(
     if constexpr (REG_CACHE) {
 #pragma unroll
         for (int t = 0; t < 4; ++t) {
-            const long kb = (long)wave + (long)t * kNW;
+            const int64_t kb = (int64_t)wave + (int64_t)t * kNW;
             if (kb < ng) {
-                read_collapsed(kb * 128 + (long)lane * 4, hx[t]);
+                read_collapsed(kb * 128 + (int64_t)lane * 4, hx[t]);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const float xv = bf(hx[t][j]);
@@ -543,9 +543,9 @@ __global__ __launch_bounds__(kThreads) void wres_read_had_quant_i8g_kernel(
             }
         }
     } else {
-        for (long kb = (long)wave; kb < ng; kb += kNW) {
+        for (int64_t kb = (int64_t)wave; kb < ng; kb += kNW) {
             uint16_t tmp[4];
-            read_collapsed(kb * 128 + (long)lane * 4, tmp);
+            read_collapsed(kb * 128 + (int64_t)lane * 4, tmp);
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const float xv = bf(tmp[j]);
@@ -555,8 +555,8 @@ __global__ __launch_bounds__(kThreads) void wres_read_had_quant_i8g_kernel(
     }
     const float rs = rsqrtf(nm_block_sum<kNW>(ss, lds) / (float)n + eps);
 
-    auto emit_group = [&](long kb, const uint16_t xh[4]) {
-        const long c0 = kb * 128 + (long)lane * 4;
+    auto emit_group = [&](int64_t kb, const uint16_t xh[4]) {
+        const int64_t c0 = kb * 128 + (int64_t)lane * 4;
         typedef float f4a4 __attribute__((ext_vector_type(4), aligned(4)));
         typedef uint16_t h4a2 __attribute__((ext_vector_type(4), aligned(2)));
         float gw[4];
@@ -600,13 +600,13 @@ __global__ __launch_bounds__(kThreads) void wres_read_had_quant_i8g_kernel(
     if constexpr (REG_CACHE) {
 #pragma unroll
         for (int t = 0; t < 4; ++t) {
-            const long kb = (long)wave + (long)t * kNW;
+            const int64_t kb = (int64_t)wave + (int64_t)t * kNW;
             if (kb < ng) emit_group(kb, hx[t]);
         }
     } else {
-        for (long kb = (long)wave; kb < ng; kb += kNW) {
+        for (int64_t kb = (int64_t)wave; kb < ng; kb += kNW) {
             uint16_t tmp[4];
-            read_collapsed(kb * 128 + (long)lane * 4, tmp);
+            read_collapsed(kb * 128 + (int64_t)lane * 4, tmp);
             emit_group(kb, tmp);
         }
     }
@@ -624,16 +624,16 @@ __global__ __launch_bounds__(kThreads) void wres_read_had_quant_i8g_dual_kernel(
     const void* __restrict__ logit1, const void* __restrict__ w1,
     uint8_t* __restrict__ q0, float* __restrict__ s0, uint16_t* __restrict__ y0,
     uint8_t* __restrict__ q1, float* __restrict__ s1, uint16_t* __restrict__ y1,
-    long rows, long n, long ng, int ns, long sld,
-    long q0ld, long s0ld, long y0ld, long q1ld, long s1ld, long y1ld,
-    int l0bf16, long l0st, int l1bf16, long l1st,
+    int64_t rows, int64_t n, int64_t ng, int ns, int64_t sld,
+    int64_t q0ld, int64_t s0ld, int64_t y0ld, int64_t q1ld, int64_t s1ld, int64_t y1ld,
+    int l0bf16, int64_t l0st, int l1bf16, int64_t l1st,
     float eps, float wadd, int svec, int y0vec, int y1vec) {
     if (CH::on) halo_chain_wait();
     constexpr int kNW = kThreads / 32;
     __shared__ float lds[2][kNW];
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5;
-    const long r = (long)blockIdx.x;
+    const int64_t r = (int64_t)blockIdx.x;
     if (r < rows) {
     float f0[kMaxStreams], f1[kMaxStreams];
 #pragma unroll
@@ -643,11 +643,11 @@ __global__ __launch_bounds__(kThreads) void wres_read_had_quant_i8g_dual_kernel(
     }
 
     const uint16_t* srow = st + r * sld;
-    auto read_both = [&](long c0, uint16_t h0[4], uint16_t h1[4]) {
+    auto read_both = [&](int64_t c0, uint16_t h0[4], uint16_t h1[4]) {
         float a0[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
         float a1[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
         for (int k = 0; k < ns; ++k) {
-            const uint16_t* sk = srow + (long)k * n + c0;
+            const uint16_t* sk = srow + (int64_t)k * n + c0;
             uint16_t sb[4];
             if (svec) {
                 const uint2 v2 = *reinterpret_cast<const uint2*>(sk);
@@ -677,9 +677,9 @@ __global__ __launch_bounds__(kThreads) void wres_read_had_quant_i8g_dual_kernel(
     if constexpr (REG_CACHE) {
 #pragma unroll
         for (int t = 0; t < 4; ++t) {
-            const long kb = (long)wave + (long)t * kNW;
+            const int64_t kb = (int64_t)wave + (int64_t)t * kNW;
             if (kb < ng) {
-                read_both(kb * 128 + (long)lane * 4, hx0[t], hx1[t]);
+                read_both(kb * 128 + (int64_t)lane * 4, hx0[t], hx1[t]);
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const float x0 = bf(hx0[t][j]), x1 = bf(hx1[t][j]);
@@ -689,9 +689,9 @@ __global__ __launch_bounds__(kThreads) void wres_read_had_quant_i8g_dual_kernel(
             }
         }
     } else {
-        for (long kb = (long)wave; kb < ng; kb += kNW) {
+        for (int64_t kb = (int64_t)wave; kb < ng; kb += kNW) {
             uint16_t t0[4], t1[4];
-            read_both(kb * 128 + (long)lane * 4, t0, t1);
+            read_both(kb * 128 + (int64_t)lane * 4, t0, t1);
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const float x0 = bf(t0[j]), x1 = bf(t1[j]);
@@ -716,10 +716,10 @@ __global__ __launch_bounds__(kThreads) void wres_read_had_quant_i8g_dual_kernel(
     const float rs0 = rsqrtf(b0 / (float)n + eps);
     const float rs1 = rsqrtf(b1 / (float)n + eps);
 
-    auto emit_port = [&](long kb, const uint16_t xh[4], const void* __restrict__ wp, float rs,
+    auto emit_port = [&](int64_t kb, const uint16_t xh[4], const void* __restrict__ wp, float rs,
                          uint8_t* __restrict__ qp, float* __restrict__ sp, uint16_t* __restrict__ yp,
-                         long qld, long scld, long yld, int yvec) {
-        const long c0 = kb * 128 + (long)lane * 4;
+                         int64_t qld, int64_t scld, int64_t yld, int yvec) {
+        const int64_t c0 = kb * 128 + (int64_t)lane * 4;
         typedef float f4a4 __attribute__((ext_vector_type(4), aligned(4)));
         typedef uint16_t h4a2 __attribute__((ext_vector_type(4), aligned(2)));
         float gw[4];
@@ -763,16 +763,16 @@ __global__ __launch_bounds__(kThreads) void wres_read_had_quant_i8g_dual_kernel(
     if constexpr (REG_CACHE) {
 #pragma unroll
         for (int t = 0; t < 4; ++t) {
-            const long kb = (long)wave + (long)t * kNW;
+            const int64_t kb = (int64_t)wave + (int64_t)t * kNW;
             if (kb < ng) {
                 emit_port(kb, hx0[t], w0, rs0, q0, s0, y0, q0ld, s0ld, y0ld, y0vec);
                 emit_port(kb, hx1[t], w1, rs1, q1, s1, y1, q1ld, s1ld, y1ld, y1vec);
             }
         }
     } else {
-        for (long kb = (long)wave; kb < ng; kb += kNW) {
+        for (int64_t kb = (int64_t)wave; kb < ng; kb += kNW) {
             uint16_t t0[4], t1[4];
-            read_both(kb * 128 + (long)lane * 4, t0, t1);
+            read_both(kb * 128 + (int64_t)lane * 4, t0, t1);
             emit_port(kb, t0, w0, rs0, q0, s0, y0, q0ld, s0ld, y0ld, y0vec);
             emit_port(kb, t1, w1, rs1, q1, s1, y1, q1ld, s1ld, y1ld, y1vec);
         }
@@ -790,23 +790,23 @@ __global__ __launch_bounds__(kThreads) void wres_read_had_quant_i8g_dual_kernel(
 template <bool WF32, bool V8, class CH>
 __global__ __launch_bounds__(kThreads) void gdp_gate_norm_had_quant_i8g_kernel(
     const uint16_t* __restrict__ z, const uint16_t* __restrict__ o, const void* __restrict__ w,
-    uint8_t* __restrict__ q, float* __restrict__ s, uint16_t* __restrict__ y, long rows,
-    NmFastDiv ng_div, long zld, long old, long qld, long scld, long yld, float eps, int zvec,
+    uint8_t* __restrict__ q, float* __restrict__ s, uint16_t* __restrict__ y, int64_t rows,
+    NmFastDiv ng_div, int64_t zld, int64_t old, int64_t qld, int64_t scld, int64_t yld, float eps, int zvec,
     int ovec, int yvec) {
     if (CH::on) halo_chain_wait();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5;
     const uint32_t sub = V8 ? (lane >> 4) : 0u;
     const uint32_t slane = V8 ? (lane & 15u) : lane;
-    constexpr long kGpw = V8 ? 2 : 1;
-    constexpr long kGpb = (kThreads / 32) * kGpw;
-    const long total_groups = rows * (long)ng_div.d;
-    for (long g0 = (long)blockIdx.x * kGpb + (long)(wave * (uint32_t)kGpw + sub);
-         g0 < total_groups; g0 += (long)gridDim.x * kGpb) {
-        long r, kb;
+    constexpr int64_t kGpw = V8 ? 2 : 1;
+    constexpr int64_t kGpb = (kThreads / 32) * kGpw;
+    const int64_t total_groups = rows * (int64_t)ng_div.d;
+    for (int64_t g0 = (int64_t)blockIdx.x * kGpb + (int64_t)(wave * (uint32_t)kGpw + sub);
+         g0 < total_groups; g0 += (int64_t)gridDim.x * kGpb) {
+        int64_t r, kb;
         nm_divmod(g0, total_groups, ng_div, r, kb);
         if constexpr (V8) {
-            const long c0 = kb * 128 + (long)slane * 8;
+            const int64_t c0 = kb * 128 + (int64_t)slane * 8;
             const halo_u32x4 zin = *(nm_gu4)(const void*)(z + r * zld + c0);
             const halo_u32x4 oin = *(nm_gu4)(const void*)(o + r * old + c0);
             float gw[8];
@@ -869,7 +869,7 @@ __global__ __launch_bounds__(kThreads) void gdp_gate_norm_had_quant_i8g_kernel(
                 q8_pack4<true>(v[0], v[1], v[2], v[3], isc),
                 q8_pack4<true>(v[4], v[5], v[6], v[7], isc));
         } else {
-            const long c0 = kb * 128 + (long)lane * 4;
+            const int64_t c0 = kb * 128 + (int64_t)lane * 4;
             const uint16_t* zr = z + r * zld + c0;
             const uint16_t* orow = o + r * old + c0;
             float zf[4], of[4];
@@ -945,21 +945,21 @@ __global__ __launch_bounds__(kThreads) void gdp_gate_norm_had_quant_i8g_kernel(
 template <int V, class CH>
 __global__ __launch_bounds__(kThreads) void wres_read_kernel(
     const uint16_t* __restrict__ s, const void* __restrict__ logit, uint16_t* __restrict__ y,
-    long rows, long n, int ns, long sld, long yld, int lbf16, long lst) {
+    int64_t rows, int64_t n, int ns, int64_t sld, int64_t yld, int lbf16, int64_t lst) {
     if (CH::on) halo_chain_wait();
     float f[kMaxStreams];
 #pragma unroll
     for (int k = 0; k < kMaxStreams; ++k) f[k] = k < ns ? rnd(sigm(coef(logit, lbf16, lst, k))) : 0.0f;
-    const long groups = n / V, total = rows * groups;
-    for (long i = (long)blockIdx.x * kThreads + threadIdx.x; i < total;
-         i += (long)gridDim.x * kThreads) {
-        const long r = i / groups, c = (i - r * groups) * V;
+    const int64_t groups = n / V, total = rows * groups;
+    for (int64_t i = (int64_t)blockIdx.x * kThreads + threadIdx.x; i < total;
+         i += (int64_t)gridDim.x * kThreads) {
+        const int64_t r = i / groups, c = (i - r * groups) * V;
         const uint16_t* srow = s + r * sld + c;
         float acc[V];
 #pragma unroll
         for (int e = 0; e < V; ++e) acc[e] = 0.0f;
         for (int k = 0; k < ns; ++k) {
-            const uint16_t* sk = srow + (long)k * n;
+            const uint16_t* sk = srow + (int64_t)k * n;
             if constexpr (V == 8) {
                 const uint4 in = *(const uint4*)sk;
                 const uint32_t w[4] = { in.x, in.y, in.z, in.w };
@@ -992,8 +992,8 @@ __global__ __launch_bounds__(kThreads) void wres_read_kernel(
 template <int V, class CH>
 __global__ __launch_bounds__(kThreads) void wres_write_kernel(
     const uint16_t* __restrict__ u, const uint16_t* __restrict__ u2, const void* __restrict__ wl,
-    const void* __restrict__ rl, uint16_t* __restrict__ s, long rows, long n, int ns, long uld,
-    long u2ld, long sld, int wbf16, long wst, int rbf16, long rst, float mf) {
+    const void* __restrict__ rl, uint16_t* __restrict__ s, int64_t rows, int64_t n, int ns, int64_t uld,
+    int64_t u2ld, int64_t sld, int wbf16, int64_t wst, int rbf16, int64_t rst, float mf) {
     if (CH::on) halo_chain_wait();
     float beta[kMaxStreams], gamma[kMaxStreams];
 #pragma unroll
@@ -1006,10 +1006,10 @@ __global__ __launch_bounds__(kThreads) void wres_write_kernel(
             beta[k] = gamma[k] = 0.0f;
         }
     }
-    const long groups = n / V, total = rows * groups;
-    for (long i = (long)blockIdx.x * kThreads + threadIdx.x; i < total;
-         i += (long)gridDim.x * kThreads) {
-        const long r = i / groups, c = (i - r * groups) * V;
+    const int64_t groups = n / V, total = rows * groups;
+    for (int64_t i = (int64_t)blockIdx.x * kThreads + threadIdx.x; i < total;
+         i += (int64_t)gridDim.x * kThreads) {
+        const int64_t r = i / groups, c = (i - r * groups) * V;
         float uv[V];
         if constexpr (V == 8) {
             const uint4 a = *(const uint4*)(u + r * uld + c);
@@ -1034,7 +1034,7 @@ __global__ __launch_bounds__(kThreads) void wres_write_kernel(
         }
         uint16_t* srow = s + r * sld + c;
         for (int k = 0; k < ns; ++k) {
-            uint16_t* sk = srow + (long)k * n;
+            uint16_t* sk = srow + (int64_t)k * n;
             const float g = gamma[k], b = beta[k];
             if constexpr (V == 8) {
                 const uint4 in = *(const uint4*)sk;
@@ -1059,18 +1059,18 @@ __global__ __launch_bounds__(kThreads) void wres_write_kernel(
 }
 
 /* A flat grid over `blks` workgroups, stepped past the R9700 2048-wave cliff when unchained. */
-unsigned nm_grid_blks(long blks, bool chain = false, uint32_t waves = kThreads / 32,
-                      long cap = 32768) {
+unsigned nm_grid_blks(int64_t blks, bool chain = false, uint32_t waves = kThreads / 32,
+                      int64_t cap = 32768) {
     const uint32_t g = (uint32_t)(blks < 1 ? 1 : blks > cap ? cap : blks);
     return g;
 }
 
-inline bool nm_chain_ok(const RadArgs* a, long blks, uint32_t waves = kThreads / 32) {
+inline bool nm_chain_ok(const RadArgs* a, int64_t blks, uint32_t waves = kThreads / 32) {
     return halo_geti_or(a, "chain", 0) != 0 && blks > 0 &&
            (uint64_t)blks * (uint64_t)waves <= (uint64_t)kChainMaxWaves;
 }
 
-unsigned grid_for(long total, bool chain = false) {
+unsigned grid_for(int64_t total, bool chain = false) {
     return nm_grid_blks((total + kThreads - 1) / kThreads, chain);
 }
 
@@ -1078,7 +1078,7 @@ bool al16(const void* p) { return ((uintptr_t)p & 15u) == 0; }
 
 /* A one-element-per-stream coefficient operand: f32 or bf16, at least `ns` elements, its last
  * axis' stride. */
-int coef_operand(const RadTensor* t, int ns, int* is_bf16, long* st) {
+int coef_operand(const RadTensor* t, int ns, int* is_bf16, int64_t* st) {
     if (!t || !t->data) return RAD_E_INVAL;
     if (t->dtype != RAD_F32 && t->dtype != RAD_BF16) return RAD_E_DTYPE;
     if (halo_numel(t) < ns) return RAD_E_SHAPE;
@@ -1106,18 +1106,18 @@ extern "C" int halo_rad_relu2_clamped(const RadArgs* a, RadStream stream) {
     if (yld < 0 || xld < 0) return HALO_NO(RAD_E_STRIDE);
     if (rows <= 0 || xrows < rows) return HALO_NO(RAD_E_SHAPE);
     const bool v8 = n % 8 == 0 && xld % 8 == 0 && yld % 8 == 0 && al16(x->data) && al16(y->data);
-    const long total = rows * (v8 ? n / 8 : n);
+    const int64_t total = rows * (v8 ? n / 8 : n);
     /* The reciprocal only where it is exact: a power of two whose inverse is a normal float. */
     const float lf = (float)limit;
     int ex = 0;
     const float inv = std::frexp(lf, &ex) == 0.5f && ex > -125 && ex < 126 ? std::ldexp(1.0f, 1 - ex)
                                                                          : 0.0f;
-    const long blks = (total + kThreads - 1) / kThreads;
+    const int64_t blks = (total + kThreads - 1) / kThreads;
     const bool chain = nm_chain_ok(a, blks);
 #define HALO_RC(V, CH)                                                                              \
     HALO_EMIT(stream, (relu2_clamped_kernel<V, CH>), dim3(grid_for(total, chain)), dim3(kThreads),  \
-             0, (const uint16_t*)x->data, (uint16_t*)y->data, (long)rows, (long)n, (long)xld,      \
-             (long)yld, lf, inv, round)
+             0, (const uint16_t*)x->data, (uint16_t*)y->data, (int64_t)rows, (int64_t)n, (int64_t)xld,      \
+             (int64_t)yld, lf, inv, round)
     if (v8) return chain ? HALO_RC(8, r4dchain) : HALO_RC(8, HaloUnchained);
     return chain ? HALO_RC(1, r4dchain) : HALO_RC(1, HaloUnchained);
 #undef HALO_RC
@@ -1165,16 +1165,16 @@ extern "C" int halo_rad_relu2_clamped_quant_fp8(const RadArgs* a, RadStream stre
     const float inv = std::frexp(lf, &ex) == 0.5f && ex > -125 && ex < 126 ? std::ldexp(1.0f, 1 - ex)
                                                                          : 0.0f;
     const NmFastDiv ng_div = nm_make_div((uint32_t)ng);
-    const long total_groups = (long)rows * (long)ng;
-    const long gpb = (kThreads / 32) * (v8 ? 8 : 4);
-    const long blks = (total_groups + gpb - 1) / gpb;
+    const int64_t total_groups = (int64_t)rows * (int64_t)ng;
+    const int64_t gpb = (kThreads / 32) * (v8 ? 8 : 4);
+    const int64_t blks = (total_groups + gpb - 1) / gpb;
     const bool chain = nm_chain_ok(a, blks);
     const unsigned grid = nm_grid_blks(blks, chain);
 #define HALO_RCQ(U, V, CH)                                                                          \
     HALO_EMIT(stream, (relu2_clamped_quant_fp8_g32_kernel<U, V, CH>), dim3(grid), dim3(kThreads), 0,\
              (const uint16_t*)x->data, (uint8_t*)q->data, (float*)s->data,                         \
              y ? (uint16_t*)y->data : nullptr, ar ? (const int32_t*)ar->data : nullptr,            \
-             (long)rows, ng_div, (long)xld, (long)qld, (long)sld, (long)yld, lf, inv,              \
+             (int64_t)rows, ng_div, (int64_t)xld, (int64_t)qld, (int64_t)sld, (int64_t)yld, lf, inv,              \
              round, xvec, yvec)
     if (v8) {
         if (ue8m0) return chain ? HALO_RCQ(true, true, r4dchain) : HALO_RCQ(true, true, HaloUnchained);
@@ -1193,7 +1193,7 @@ extern "C" int halo_rad_wres_read(const RadArgs* a, RadStream stream) {
     const long long n = halo_geti_or(a, "n", 0), ns = halo_geti_or(a, "streams", 0);
     if (n <= 0 || ns < 1 || ns > kMaxStreams) return HALO_NO(RAD_E_SHAPE);
     int rb = 0;
-    long rst = 1;
+    int64_t rst = 1;
     const int rc = coef_operand(r, (int)ns, &rb, &rst);
     if (rc != RAD_OK) return HALO_NO(rc);
     long long rows = 0, srows = 0;
@@ -1202,13 +1202,13 @@ extern "C" int halo_rad_wres_read(const RadArgs* a, RadStream stream) {
     if (yld < 0 || sld < 0) return HALO_NO(RAD_E_STRIDE);
     if (rows <= 0 || srows < rows) return HALO_NO(RAD_E_SHAPE);
     const bool v8 = n % 8 == 0 && sld % 8 == 0 && yld % 8 == 0 && al16(s->data) && al16(y->data);
-    const long total = rows * (v8 ? n / 8 : n);
-    const long blks = (total + kThreads - 1) / kThreads;
+    const int64_t total = rows * (v8 ? n / 8 : n);
+    const int64_t blks = (total + kThreads - 1) / kThreads;
     const bool chain = nm_chain_ok(a, blks);
 #define HALO_WR(V, CH)                                                                              \
     HALO_EMIT(stream, (wres_read_kernel<V, CH>), dim3(grid_for(total, chain)), dim3(kThreads), 0,   \
-             (const uint16_t*)s->data, r->data, (uint16_t*)y->data, (long)rows, (long)n, (int)ns,  \
-             (long)sld, (long)yld, rb, rst)
+             (const uint16_t*)s->data, r->data, (uint16_t*)y->data, (int64_t)rows, (int64_t)n, (int)ns,  \
+             (int64_t)sld, (int64_t)yld, rb, rst)
     if (v8) return chain ? HALO_WR(8, r4dchain) : HALO_WR(8, HaloUnchained);
     return chain ? HALO_WR(1, r4dchain) : HALO_WR(1, HaloUnchained);
 #undef HALO_WR
@@ -1232,7 +1232,7 @@ extern "C" int halo_rad_wres_write(const RadArgs* a, RadStream stream) {
     const double mf = halo_getf(a, "max_forget", -1.0);
     if (!(mf >= 0.0 && mf <= 1.0)) return HALO_NO(RAD_E_INVAL);
     int wb = 0, rb = 0;
-    long wst = 1, rst = 1;
+    int64_t wst = 1, rst = 1;
     int rc = coef_operand(wl, (int)ns, &wb, &wst);
     if (rc == RAD_OK) rc = coef_operand(rl, (int)ns, &rb, &rst);
     if (rc != RAD_OK) return HALO_NO(rc);
@@ -1244,14 +1244,14 @@ extern "C" int halo_rad_wres_write(const RadArgs* a, RadStream stream) {
     if (rows <= 0 || urows < rows || (u2 && u2rows < rows)) return HALO_NO(RAD_E_SHAPE);
     const bool v8 = n % 8 == 0 && sld % 8 == 0 && uld % 8 == 0 && u2ld % 8 == 0 &&
                     al16(s->data) && al16(u->data) && (!u2 || al16(u2->data));
-    const long total = rows * (v8 ? n / 8 : n);
-    const long blks = (total + kThreads - 1) / kThreads;
+    const int64_t total = rows * (v8 ? n / 8 : n);
+    const int64_t blks = (total + kThreads - 1) / kThreads;
     const bool chain = nm_chain_ok(a, blks);
 #define HALO_WW(V, CH)                                                                              \
     HALO_EMIT(stream, (wres_write_kernel<V, CH>), dim3(grid_for(total, chain)), dim3(kThreads), 0,  \
              (const uint16_t*)u->data, u2 ? (const uint16_t*)u2->data : nullptr, wl->data,         \
-             rl->data, (uint16_t*)s->data, (long)rows, (long)n, (int)ns, (long)uld, (long)u2ld,    \
-             (long)sld, wb, wst, rb, rst, (float)mf)
+             rl->data, (uint16_t*)s->data, (int64_t)rows, (int64_t)n, (int)ns, (int64_t)uld, (int64_t)u2ld,    \
+             (int64_t)sld, wb, wst, rb, rst, (float)mf)
     if (v8) return chain ? HALO_WW(8, r4dchain) : HALO_WW(8, HaloUnchained);
     return chain ? HALO_WW(1, r4dchain) : HALO_WW(1, HaloUnchained);
 #undef HALO_WW
@@ -1294,17 +1294,17 @@ extern "C" int halo_rad_relu2_clamped_had_quant_i8g(const RadArgs* a, RadStream 
     const float inv = std::frexp(lf, &ex) == 0.5f && ex > -125 && ex < 126 ? std::ldexp(1.0f, 1 - ex)
                                                                          : 0.0f;
     const NmFastDiv ng_div = nm_make_div((uint32_t)ng);
-    const long total_groups = (long)rows * (long)ng;
-    const long gpb = (kThreads / 32) * (v8 ? 2 : 1);
-    const long blks = (total_groups + gpb - 1) / gpb;
+    const int64_t total_groups = (int64_t)rows * (int64_t)ng;
+    const int64_t gpb = (kThreads / 32) * (v8 ? 2 : 1);
+    const int64_t blks = (total_groups + gpb - 1) / gpb;
     const bool chain = nm_chain_ok(a, blks);
     const unsigned grid = nm_grid_blks(blks, chain);
     const bool fast_exact_no_y = v8 && !y && (inv != 0.0f) && !round;
 #define HALO_RCH(V, FN, CH)                                                                         \
     HALO_EMIT(stream, (relu2_clamped_had_quant_i8g_kernel<V, FN, CH>), dim3(grid), dim3(kThreads),  \
              0, (const uint16_t*)x->data, (uint8_t*)q->data, (float*)s->data,                      \
-             y ? (uint16_t*)y->data : nullptr, (long)rows, ng_div, (long)xld,                      \
-             (long)qld, (long)sld, (long)yld, lf, inv, round, xvec, yvec)
+             y ? (uint16_t*)y->data : nullptr, (int64_t)rows, ng_div, (int64_t)xld,                      \
+             (int64_t)qld, (int64_t)sld, (int64_t)yld, lf, inv, round, xvec, yvec)
     if (fast_exact_no_y) return chain ? HALO_RCH(true, true, r4dchain) : HALO_RCH(true, true, HaloUnchained);
     if (v8) return chain ? HALO_RCH(true, false, r4dchain) : HALO_RCH(true, false, HaloUnchained);
     return chain ? HALO_RCH(false, false, r4dchain) : HALO_RCH(false, false, HaloUnchained);
@@ -1332,7 +1332,7 @@ extern "C" int halo_rad_wres_read_had_quant_i8g(const RadArgs* a, RadStream stre
     if (n <= 0 || ns < 1 || ns > kMaxStreams || group != 128 || (n & 127)) return HALO_NO(RAD_E_SHAPE);
     if (halo_numel(w) < n) return HALO_NO(RAD_E_SHAPE);
     int rb = 0;
-    long rst = 1;
+    int64_t rst = 1;
     const int rc = coef_operand(rl, (int)ns, &rb, &rst);
     if (rc != RAD_OK) return HALO_NO(rc);
     const long long ng = n / 128;
@@ -1355,8 +1355,8 @@ extern "C" int halo_rad_wres_read_had_quant_i8g(const RadArgs* a, RadStream stre
 #define HALO_WRH(WF, REG, CH)                                                                       \
     HALO_EMIT(stream, (wres_read_had_quant_i8g_kernel<WF, REG, CH>), dim3(grid),                    \
              dim3(kThreads), 0, (const uint16_t*)st->data, rl->data, w->data, (uint8_t*)q->data,   \
-             (float*)sc->data, y ? (uint16_t*)y->data : nullptr, (long)rows, (long)n, (long)ng,    \
-             (int)ns, (long)sld, (long)qld, (long)scld, (long)yld, rb, rst, eps, wadd, svec, yvec)
+             (float*)sc->data, y ? (uint16_t*)y->data : nullptr, (int64_t)rows, (int64_t)n, (int64_t)ng,    \
+             (int)ns, (int64_t)sld, (int64_t)qld, (int64_t)scld, (int64_t)yld, rb, rst, eps, wadd, svec, yvec)
     if (wf32) {
         if (reg) return chain ? HALO_WRH(true, true, r4dchain) : HALO_WRH(true, true, HaloUnchained);
         return chain ? HALO_WRH(true, false, r4dchain) : HALO_WRH(true, false, HaloUnchained);
@@ -1396,7 +1396,7 @@ extern "C" int halo_rad_wres_read_had_quant_i8g_dual(const RadArgs* a, RadStream
     if (n <= 0 || ns < 1 || ns > kMaxStreams || group != 128 || (n & 127)) return HALO_NO(RAD_E_SHAPE);
     if (halo_numel(w0) < n || halo_numel(w1) < n) return HALO_NO(RAD_E_SHAPE);
     int r0b = 0, r1b = 0;
-    long r0st = 1, r1st = 1;
+    int64_t r0st = 1, r1st = 1;
     int rc = coef_operand(r0, (int)ns, &r0b, &r0st);
     if (rc == RAD_OK) rc = coef_operand(r1, (int)ns, &r1b, &r1st);
     if (rc != RAD_OK) return HALO_NO(rc);
@@ -1430,8 +1430,8 @@ extern "C" int halo_rad_wres_read_had_quant_i8g_dual(const RadArgs* a, RadStream
              dim3(kThreads), 0, (const uint16_t*)st->data, r0->data, w0->data, r1->data, w1->data, \
              (uint8_t*)q0->data, (float*)s0->data, y0 ? (uint16_t*)y0->data : nullptr,             \
              (uint8_t*)q1->data, (float*)s1->data, y1 ? (uint16_t*)y1->data : nullptr,             \
-             (long)rows, (long)n, (long)ng, (int)ns, (long)sld, (long)q0ld, (long)s0ld,            \
-             (long)y0ld, (long)q1ld, (long)s1ld, (long)y1ld, r0b, r0st, r1b, r1st, eps, wadd,      \
+             (int64_t)rows, (int64_t)n, (int64_t)ng, (int)ns, (int64_t)sld, (int64_t)q0ld, (int64_t)s0ld,            \
+             (int64_t)y0ld, (int64_t)q1ld, (int64_t)s1ld, (int64_t)y1ld, r0b, r0st, r1b, r1st, eps, wadd,      \
              svec, y0vec, y1vec)
     if (wf32) {
         if (reg) return chain ? HALO_WRHD(true, true, r4dchain) : HALO_WRHD(true, true, HaloUnchained);
@@ -1483,17 +1483,17 @@ extern "C" int halo_rad_gdp_gate_norm_had_quant_i8g(const RadArgs* a, RadStream 
                         : (y && (yld & 3) == 0 && ((uintptr_t)y->data & 7u) == 0 ? 1 : 0);
     const float eps = (float)halo_getf(a, "eps", 1e-5);
     const NmFastDiv ng_div = nm_make_div((uint32_t)ng);
-    const long total_groups = (long)rows * (long)ng;
-    const long gpb = (kThreads / 32) * (v8 ? 2 : 1);
-    const long blks = (total_groups + gpb - 1) / gpb;
+    const int64_t total_groups = (int64_t)rows * (int64_t)ng;
+    const int64_t gpb = (kThreads / 32) * (v8 ? 2 : 1);
+    const int64_t blks = (total_groups + gpb - 1) / gpb;
     const bool wf32 = w->dtype == RAD_F32;
     const bool chain = nm_chain_ok(a, blks);
     const unsigned grid = nm_grid_blks(blks, chain);
 #define HALO_GGN(WF, V, CH)                                                                         \
     HALO_EMIT(stream, (gdp_gate_norm_had_quant_i8g_kernel<WF, V, CH>), dim3(grid), dim3(kThreads),  \
              0, (const uint16_t*)z->data, (const uint16_t*)o->data, w->data, (uint8_t*)q->data,    \
-             (float*)sc->data, y ? (uint16_t*)y->data : nullptr, (long)rows, ng_div, (long)zld,    \
-             (long)old, (long)qld, (long)scld, (long)yld, eps, zvec, ovec, yvec)
+             (float*)sc->data, y ? (uint16_t*)y->data : nullptr, (int64_t)rows, ng_div, (int64_t)zld,    \
+             (int64_t)old, (int64_t)qld, (int64_t)scld, (int64_t)yld, eps, zvec, ovec, yvec)
     if (v8) {
         if (wf32) return chain ? HALO_GGN(true, true, r4dchain) : HALO_GGN(true, true, HaloUnchained);
         return chain ? HALO_GGN(false, true, r4dchain) : HALO_GGN(false, true, HaloUnchained);

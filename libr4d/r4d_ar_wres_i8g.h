@@ -19,13 +19,13 @@ struct R4dArWresI8gArgs {
     uint8_t*    q[2];
     float*      sc[2];
     uint16_t*   y[2];
-    long        sld;
-    long        wst;
-    long        rst;
-    long        rst_p[2];
-    long        qld[2];
-    long        scld[2];
-    long        yld[2];
+    int64_t        sld;
+    int64_t        wst;
+    int64_t        rst;
+    int64_t        rst_p[2];
+    int64_t        qld[2];
+    int64_t        scld[2];
+    int64_t        yld[2];
     int         M;
     int         n;
     int         ns;
@@ -42,10 +42,10 @@ struct R4dArWresI8gArgs {
 
 extern "C" int r4d_ar_wres_write_read_had_quant_i8g(
     const R4dArWresI8gArgs* args,
-    long peer_scratch, long my_scratch,
-    long peer_flags, long my_flags,
-    long seq_ctrs, long slot_stride16,
+    int64_t peer_scratch, int64_t my_scratch,
+    int64_t peer_flags, int64_t my_flags,
+    int64_t seq_ctrs, int64_t slot_stride16,
     int nblocks, int drain, int acq,
-    long stage, long gate, long gate_ctr,
+    int64_t stage, int64_t gate, int64_t gate_ctr,
     int ports, int group, int chain, int coded,
-    long stream);
+    int64_t stream);

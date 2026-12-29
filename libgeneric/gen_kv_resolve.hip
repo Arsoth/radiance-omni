@@ -515,8 +515,8 @@ __global__ __launch_bounds__(kThreads) void kv_resolve_kernel(
  *
  * The two planes are addressed by `bbytes` alone, so the shim has already checked that each
  * block's row pitch in bytes is exactly `block_bytes` and that its trailing extents fill it. */
-static int gen_kv_resolve_emit(long sel, long nsel, long res, long slot_block, long slot_state,
-                               long ctl, long host, long cache, long miss_block, long miss_slot,
+static int gen_kv_resolve_emit(int64_t sel, int64_t nsel, int64_t res, int64_t slot_block, int64_t slot_state,
+                               int64_t ctl, int64_t host, int64_t cache, int64_t miss_block, int64_t miss_slot,
                                int M, int blocks, int slots, int pitch, int bbytes, int sst_ld,
                                RadStream stream) {
     if (!sel || !nsel || !res || !slot_block || !slot_state || !ctl || !host || !cache ||
@@ -625,7 +625,7 @@ extern "C" int gen_rad_kv_resolve(const RadArgs* a, RadStream stream) {
 
     return gen_kv_resolve_emit(gen_addr(se), gen_addr(ns), gen_addr(re), gen_addr(sb),
                                gen_addr(st), gen_addr(ct), gen_addr(ho), gen_addr(ca),
-                               (long)(uintptr_t)miss_block, (long)(uintptr_t)miss_slot,
+                               (int64_t)(uintptr_t)miss_block, (int64_t)(uintptr_t)miss_slot,
                                (int)M, (int)blocks, (int)slots, (int)pitch, (int)bbytes,
                                (int)st->stride[0], stream);
 }

@@ -654,14 +654,14 @@ __global__ __launch_bounds__(kDenseThreads) R4D_WAVES(lm_waves(MT, FKB)) void r4
 // to another kernel (e.g. the bf16 projection) would misread the codes.
 // core/build/rad_builder.cpp refuses such a split at declare time.
 template <uint32_t TB = 0>
-static int logits_gemm_8(long a, long wq, long c, int M, int K, int N, int a_ld, int c_ld,
-                         int w_ld, long stream, bool chain = false);
+static int logits_gemm_8(int64_t a, int64_t wq, int64_t c, int M, int K, int N, int a_ld, int c_ld,
+                         int w_ld, int64_t stream, bool chain = false);
 
 /* `chain`: the WMMA pass's chained form (the plugin entry, where the row resolved with `chain`);
  * the matvec below three rows stays plain. */
 template <uint32_t TB>
-static int logits_gemm_8(long a, long wq, long c, int M, int K, int N, int a_ld, int c_ld,
-                         int w_ld, long stream, bool chain) {
+static int logits_gemm_8(int64_t a, int64_t wq, int64_t c, int M, int K, int N, int a_ld, int c_ld,
+                         int w_ld, int64_t stream, bool chain) {
     if (!a || !wq || !c) return -1;
     if (M <= 0 || K <= 0 || N <= 0) return -2;
     if (K % (int)kBlock) return -4;
@@ -789,7 +789,7 @@ extern "C" int r4d_rad_logits_gemm_i8(const RadArgs* a, RadStream s) {
     const bool ch = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
     return logits_gemm_8<>(
                r4d_addr(x), r4d_addr(w), r4d_addr(y), (int)M, (int)n_embd, (int)n_vocab,
-               (int)x_ld, (int)y_ld, (int)stride, (long)(uintptr_t)s, ch) == 0 ? RAD_OK : RAD_E_DEVICE;
+               (int)x_ld, (int)y_ld, (int)stride, (int64_t)(uintptr_t)s, ch) == 0 ? RAD_OK : RAD_E_DEVICE;
 }
 
 /* An IQR head (r4d_iqr.h's lm form): the int8 head's kernels with each sixteen codes read at their
@@ -817,9 +817,9 @@ extern "C" int r4d_rad_logits_gemm_iqr(const RadArgs* a, RadStream s) {
     if (M <= 0 || My < M) return R4D_NO(RAD_E_SHAPE);
     if (!r4d_aligned(x->data, 16) || !r4d_aligned(w->data, 256)) return R4D_NO(RAD_E_ALIGN);
     const bool ch = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
-    int (*go)(long, long, long, int, int, int, int, int, int, long, bool) =
+    int (*go)(int64_t, int64_t, int64_t, int, int, int, int, int, int, int64_t, bool) =
         f.bits == 2u ? logits_gemm_8<2> : f.bits == 3u ? logits_gemm_8<3>
       : f.bits == 4u ? logits_gemm_8<4> : f.bits == 5u ? logits_gemm_8<5> : logits_gemm_8<6>;
     return go(r4d_addr(x), r4d_addr(w), r4d_addr(y), (int)M, (int)n_embd, (int)n_vocab, (int)x_ld,
-              (int)y_ld, (int)stride, (long)(uintptr_t)s, ch) == 0 ? RAD_OK : RAD_E_DEVICE;
+              (int)y_ld, (int)stride, (int64_t)(uintptr_t)s, ch) == 0 ? RAD_OK : RAD_E_DEVICE;
 }

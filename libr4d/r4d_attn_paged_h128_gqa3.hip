@@ -21,7 +21,7 @@ using std::max;
 #define B_TILE 16
 #define B_OPT  20207163
 
-extern "C" long r4d_attn_decode_h128_gqa3_scratch_bytes(const R4DArgs* a) {
+extern "C" int64_t r4d_attn_decode_h128_gqa3_scratch_bytes(const R4DArgs* a) {
     return r4d_decode_scratch(a, r4d_decode_splits_win(a, B_TILE), B_OPT);
 }
 

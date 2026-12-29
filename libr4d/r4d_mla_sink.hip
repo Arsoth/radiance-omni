@@ -86,7 +86,7 @@ constexpr int kShiftWindow = 6, kShiftFull = 7, kMaxSplits = 20;
  * `stable 0` measurement above did not reach: one workgroup a row then walks the row's whole
  * range instead of the 4 chunks a slot. 48 rows is the widest such step today (max_seqs x
  * (max_spec + 1) = 8 x 6), and what it costs in scratch is in the scratch hook's note below. */
-constexpr long kRowsWindow = 16, kRowsFull = 32, kRowsStableWindow = 48, kRowsStableFull = 48;
+constexpr int64_t kRowsWindow = 16, kRowsFull = 32, kRowsStableWindow = 48, kRowsStableFull = 48;
 /* Table entries a split reads through LDS: a selection split of 128 tokens at block size 1. */
 constexpr int kSpanPages = 160;
 /* L11 (G-3h): fuse merge_sink into the last-arriving split block for M <= 6 (at most 6 * 4 = 24
@@ -95,12 +95,12 @@ constexpr int kMaxMlaSinkRows = 6;
 constexpr int kMaxMlaSinkCtr  = 64;
 
 struct SinkMeta {
-    long qr, qh, rr, rh, kp, kt, bp, bc, lp, orr, oh, ss;
+    int64_t qr, qh, rr, rh, kp, kt, bp, bc, lp, orr, oh, ss;
     /* rot: not a stride -- the cache's latent columns are the rotated ones (`kv_rot wht128`), so
      * the out columns leave the epilogue un-rotated (X-07 §3), 0 when they are not. It sits with
      * the longs only so that the struct stays a multiple of 8 bytes (the ints and floats below are
      * 92 bytes together); nothing else reads it as an offset. */
-    long rot;
+    int64_t rot;
     /* pos: the rotary's positions (`rope_pos`, [plane, rows] or [rows]) when the fragment is turned
      * here, null when q_rope arrives rotated. rope: 1 when it is -- the caller passes the raw
      * projection and the sink applies rope's own rotation, which is why no `rope` launch is needed
@@ -140,13 +140,13 @@ __device__ __forceinline__ void sink_range(const int* used, const int* cu, const
     const int cap = m.blocks * m.bs;
     if constexpr (SEL) {
         lo = 0;
-        hi = min(max(len[(long)r * m.lp], 0), cap);
+        hi = min(max(len[(int64_t)r * m.lp], 0), cap);
         trow = r;
     } else {
         const int s = sink_seq(cu, m.seqs, r);
         const int qlen = cu[s + 1] - cu[s], i = r - cu[s];
-        const long p = (long)used[s] - qlen + i + m.row0;
-        const long top = p + 1 < 0 ? 0 : p + 1 < cap ? p + 1 : cap,
+        const int64_t p = (int64_t)used[s] - qlen + i + m.row0;
+        const int64_t top = p + 1 < 0 ? 0 : p + 1 < cap ? p + 1 : cap,
                    bottom = m.window > 0 && p + 1 - m.window > 0 ? p + 1 - m.window : 0;
         hi = (int)top;
         lo = (int)(bottom < top ? bottom : top);
@@ -213,14 +213,14 @@ __device__ __forceinline__ SinkPro sink_pro(const int* bt, const int* used, cons
     if (m.splits > 1) {
         /* Slot `split` is the super-chunk [lo + SC split, lo + SC (split + 1)); the law's last
          * slot takes the rest of the range. */
-        const long sc = (long)p.lo + ((long)split << m.sc_shift),
-                   sc_end = sc + (1L << m.sc_shift);
+        const int64_t sc = (int64_t)p.lo + ((int64_t)split << m.sc_shift),
+                   sc_end = sc + (1LL << m.sc_shift);
         p.begin = sc < p.lo ? p.lo : sc < p.hi ? (int)sc : p.hi;
         if (split + 1 < m.law)
             p.end = sc_end < p.begin ? p.begin : sc_end < p.hi ? (int)sc_end : p.hi;
     }
     p.first = p.begin;
-    p.table = bt + (long)p.trow * m.bp;
+    p.table = bt + (int64_t)p.trow * m.bp;
     p.first_block = p.begin >> m.bs_shift;
     p.span = p.begin < p.end ? ((p.end - 1) >> m.bs_shift) - p.first_block + 1 : 0;
     p.spanned = p.span <= kSpanPages;
@@ -234,7 +234,7 @@ __device__ __forceinline__ void sink_spans(const SinkPro& p, const SinkMeta& m, 
                                            int* span_pages) {
     if (p.begin < p.end && p.spanned)
         for (int i = tid; i < p.span; i += nt)
-            span_pages[i] = p.table[(long)(p.first_block + i) * m.bc];
+            span_pages[i] = p.table[(int64_t)(p.first_block + i) * m.bc];
 }
 
 /* FUSED: the fused form (m.fused), its own instance so its accumulator's registers do not touch
@@ -265,7 +265,7 @@ __device__ __forceinline__ void mla_sink_rows_body(
     __shared__ __align__(16) float row_scale[2][KV8 ? 16 : 1][4];
     __shared__ __align__(32) float partial[HG * 4][32 * 8];
     __shared__ int visible[2][16];
-    __shared__ long rows_at[2][16];
+    __shared__ int64_t rows_at[2][16];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, quarter = wave & 3,
               group = wave >> 2, r = blockIdx.x, split = blockIdx.z;
     const int head = blockIdx.y * 16 * HG + group * 16 + (lane & 15);
@@ -283,7 +283,7 @@ __device__ __forceinline__ void mla_sink_rows_body(
     if (empty_slot) {
         /* An empty slot: the merge skips it by its denominator and reads nothing else. */
         if (mine && !quarter && lane < 16) {
-            float* dst = scratch + (((long)r * m.heads + head) * m.splits + split) * PART;
+            float* dst = scratch + (((int64_t)r * m.heads + head) * m.splits + split) * PART;
             dst[D] = -INFINITY;
             dst[D + 1] = 0;
         }
@@ -298,9 +298,9 @@ __device__ __forceinline__ void mla_sink_rows_body(
     v8bf query[9];
     {
         const uint16_t* qp =
-            q + (long)r * m.qr + (long)(mine ? head : 0) * m.qh + quarter * 128 + 4 * (lane >> 4);
+            q + (int64_t)r * m.qr + (int64_t)(mine ? head : 0) * m.qh + quarter * 128 + 4 * (lane >> 4);
         const uint16_t* rp =
-            qrot + (long)r * m.rr + (long)(mine ? head : 0) * m.rh + quarter * 16 + 4 * (lane >> 4);
+            qrot + (int64_t)r * m.rr + (int64_t)(mine ? head : 0) * m.rh + quarter * 16 + 4 * (lane >> 4);
 #pragma unroll
         for (int s = 0; s < 9; ++s) {
             const uint16_t* src = s < 8 ? qp + s * 16 : rp;
@@ -351,19 +351,19 @@ __device__ __forceinline__ void mla_sink_rows_body(
      * on a table load. */
     const int first_block = pro.first_block;
     const bool spanned = pro.spanned;
-    auto token_at = [&](int token) -> long {
+    auto token_at = [&](int token) -> int64_t {
         if (token < begin || token >= end) return -1;
         const int block = token >> m.bs_shift;
-        const int page = spanned ? span_pages[block - first_block] : table[(long)block * m.bc];
+        const int page = spanned ? span_pages[block - first_block] : table[(int64_t)block * m.bc];
         return page >= 0 && page < m.pages
-                   ? (long)page * m.kp + (long)(token & (m.bs - 1)) * m.kt
+                   ? (int64_t)page * m.kp + (int64_t)(token & (m.bs - 1)) * m.kt
                    : -1;
     };
     uint4 staged[LOADS];
     unsigned staged_ok = 0;
     /* A row's four scales (the one 16-byte piece they are), read with the row's address two chunks
      * ahead. Zeros where the token is not visible: its codes are zero there too. */
-    auto row_load_scale = [&](int slot, int token, long row) {
+    auto row_load_scale = [&](int slot, int token, int64_t row) {
         if constexpr (KV8) {
             float4 s = make_float4(0, 0, 0, 0);
             if (row >= 0)
@@ -377,10 +377,10 @@ __device__ __forceinline__ void mla_sink_rows_body(
             const int flat = tid + j * NT;
             if (LOADS * NT > kChunkPieces && flat >= kChunkPieces) continue;
             const int piece = flat % kRowPieces;
-            const long row = rows_at[slot][flat / kRowPieces];
+            const int64_t row = rows_at[slot][flat / kRowPieces];
             /* The int8 row's scale piece is row_load_scale's; no thread stashes it. */
             const bool ok = row >= 0 && !(KV8 && piece * 16 == D);
-            const long at = ok ? row + piece * (KV8 ? 16 : 8) : 0;
+            const int64_t at = ok ? row + piece * (KV8 ? 16 : 8) : 0;
             if constexpr (WIDE) {
                 staged[j] = KV8 ? *(const uint4*)((const uint8_t*)kv + at)
                                 : *(const uint4*)(kv + at);
@@ -431,7 +431,7 @@ __device__ __forceinline__ void mla_sink_rows_body(
     /* The fused form's accumulator: the row's (head's) maximum and denominator in registers, its
      * 512 values in the scratch, each lane reading back only what it wrote. */
     float acc_m = -INFINITY, acc_d = 0;
-    float* const acc = scratch + ((long)r * m.heads + (mine ? head : 0)) * PART;
+    float* const acc = scratch + ((int64_t)r * m.heads + (mine ? head : 0)) * PART;
     auto fold = [&]() {
         if (run_den > 0 && mine) {
             if (!(acc_d > 0)) {
@@ -481,7 +481,7 @@ __device__ __forceinline__ void mla_sink_rows_body(
     if (begin < end) {
         /* The slice is in LDS: the wrapper's fill synced, or SEL's above did. */
         if (tid < 32) {
-            const long row = token_at(first + tid);
+            const int64_t row = token_at(first + tid);
             rows_at[tid >> 4][tid & 15] = row;
             row_load_scale(tid >> 4, tid & 15, row);
         }
@@ -498,7 +498,7 @@ __device__ __forceinline__ void mla_sink_rows_body(
         }
         const bool more = start + 16 < end;
         if (more) fetch(buf ^ 1);
-        long ahead = -1;
+        int64_t ahead = -1;
         if (tid < 16) {
             if (start + 32 < end) ahead = token_at(start + 32 + tid);
             row_load_scale(buf, tid, ahead);
@@ -584,8 +584,8 @@ __device__ __forceinline__ void mla_sink_rows_body(
     if (FUSED && m.rot) __syncthreads();
     if (mine) {
         if (FUSED) {
-            const float inv = sink_inv(acc_m, acc_d, sinks[(long)head * m.ss]);
-            uint16_t* const o = out + (long)r * m.orr + (long)head * m.oh;
+            const float inv = sink_inv(acc_m, acc_d, sinks[(int64_t)head * m.ss]);
+            uint16_t* const o = out + (int64_t)r * m.orr + (int64_t)head * m.oh;
             if (m.rot) {
                 v8f v[8];
 #pragma unroll
@@ -606,8 +606,8 @@ __device__ __forceinline__ void mla_sink_rows_body(
             }
         } else if (m.splits == 1) {
             /* The sink joins the softmax once (sink_inv). One slot: the law's bytes as well. */
-            const float inv = sink_inv(run_max, run_den, sinks[(long)head * m.ss]);
-            uint16_t* const o = out + (long)r * m.orr + (long)head * m.oh;
+            const float inv = sink_inv(run_max, run_den, sinks[(int64_t)head * m.ss]);
+            uint16_t* const o = out + (int64_t)r * m.orr + (int64_t)head * m.oh;
             if (m.rot) {
                 r4d_fwht_tile<8>(value, lane);
                 sink_out_rot(o, value, quarter, inv * r4d_row_i8::kRotScale, lane, true);
@@ -621,7 +621,7 @@ __device__ __forceinline__ void mla_sink_rows_body(
                     }
             }
         } else {
-            float* dst = scratch + (((long)r * m.heads + head) * m.splits + split) * PART;
+            float* dst = scratch + (((int64_t)r * m.heads + head) * m.splits + split) * PART;
 #pragma unroll
             for (int mt = 0; mt < 8; ++mt)
 #pragma unroll
@@ -656,7 +656,7 @@ __device__ __forceinline__ void mla_sink_rows_body(
             for (int hh = 0; hh < 16; ++hh) {
                 const int h = (int)blockIdx.y * 16 * HG + group * 16 + hh;
                 if (h >= m.heads) break;
-                const float* src = scratch + ((long)r * m.heads + h) * m.splits * PART;
+                const float* src = scratch + ((int64_t)r * m.heads + h) * m.splits * PART;
                 float4 val = make_float4(0, 0, 0, 0);
                 float rm = -INFINITY, rden = 0;
                 constexpr int kBatch = 4;
@@ -692,8 +692,8 @@ __device__ __forceinline__ void mla_sink_rows_body(
                         val.w = fmaf(pv[k].w, f.b, val.w * f.a);
                     }
                 }
-                const float inv = sink_inv(rm, rden, sinks[(long)h * m.ss]);
-                uint16_t* const o = out + (long)r * m.orr + (long)h * m.oh + 4 * t;
+                const float inv = sink_inv(rm, rden, sinks[(int64_t)h * m.ss]);
+                uint16_t* const o = out + (int64_t)r * m.orr + (int64_t)h * m.oh + 4 * t;
                 if (m.rot) {
                     r4d_fwht_wave<128>((float*)&val, t & 31);
                     const float vinv = inv * r4d_row_i8::kRotScale;
@@ -719,7 +719,7 @@ __device__ __forceinline__ void mla_sink_rows_body(
 __device__ __forceinline__ void merge_sink_body(const float* scratch, const float* sinks,
                                                 uint16_t* out, SinkMeta m) {
     const int t = threadIdx.x, head = blockIdx.y, r = blockIdx.x;
-    const float* src = scratch + ((long)r * m.heads + head) * m.splits * PART;
+    const float* src = scratch + ((int64_t)r * m.heads + head) * m.splits * PART;
     float part_max[kMaxSplits], part_den[kMaxSplits];
     float4 part[kMaxSplits];
 #pragma unroll
@@ -749,8 +749,8 @@ __device__ __forceinline__ void merge_sink_body(const float* scratch, const floa
         value.z = fmaf(part[s].z, f.b, value.z * f.a);
         value.w = fmaf(part[s].w, f.b, value.w * f.a);
     }
-    const float inv = sink_inv(acc_m, den, sinks[(long)head * m.ss]);
-    uint16_t* const o = out + (long)r * m.orr + (long)head * m.oh + 4 * t;
+    const float inv = sink_inv(acc_m, den, sinks[(int64_t)head * m.ss]);
+    uint16_t* const o = out + (int64_t)r * m.orr + (int64_t)head * m.oh + 4 * t;
     if (m.rot) {
         /* A block is a wave's here: thread t holds columns 4t..4t+3, so a wave of 32 lanes holds
          * one 128-wide block lane-major and its un-rotation is r4d_fwht_wave<128>. Every thread of
@@ -807,30 +807,30 @@ __global__ __launch_bounds__(128) void merge_sink(const float* scratch, const fl
     if (CH::on) r4d_chain_done();
 }
 
-int sink_shift(bool sel, long window) { return !sel && window > 0 ? kShiftWindow : kShiftFull; }
+int sink_shift(bool sel, int64_t window) { return !sel && window > 0 ? kShiftWindow : kShiftFull; }
 /* The law's slots: a window's range in super-chunks, window / SC rounded up (8 at 512), at most
  * kMaxSplits; kMaxSplits at window 0 and in the selection form. A function of the op and the
  * window alone. */
-int sink_law(bool sel, long window) {
+int sink_law(bool sel, int64_t window) {
     if (sel || window <= 0) return kMaxSplits;
-    const long sc = 1L << kShiftWindow;
-    return (int)std::min<long>(kMaxSplits, (window + sc - 1) / sc);
+    const int64_t sc = 1LL << kShiftWindow;
+    return (int)std::min<int64_t>(kMaxSplits, (window + sc - 1) / sc);
 }
 /* The slots a launch needs: no visible token lies at or past the table's capacity, so a slot past
  * it is empty in every row. Moves no bits (empty slots are skipped). */
-int sink_slots(bool sel, long window, long cap) {
-    const long need = cap < 1 ? 1 : ((cap - 1) >> sink_shift(sel, window)) + 1;
-    return (int)std::min<long>(sink_law(sel, window), need);
+int sink_slots(bool sel, int64_t window, int64_t cap) {
+    const int64_t need = cap < 1 ? 1 : ((cap - 1) >> sink_shift(sel, window)) + 1;
+    return (int)std::min<int64_t>(sink_law(sel, window), need);
 }
 /* The most rows the launch splits: the form's cap, `stable 1` past `stable 0`'s. Moves no bits (both
  * forms run the law). */
-long sink_rows_cap(bool sel, long window, bool stable) {
+int64_t sink_rows_cap(bool sel, int64_t window, bool stable) {
     if (stable) return !sel && window > 0 ? kRowsStableWindow : kRowsStableFull;
     return !sel && window > 0 ? kRowsWindow : kRowsFull;
 }
 
-void heads_view(RadTensor& t, long heads, long width) {
-    long hw = 0;
+void heads_view(RadTensor& t, int64_t heads, int64_t width) {
+    int64_t hw = 0;
     if (heads > 0 && t.rank == 2 && !__builtin_mul_overflow(heads, width, &hw) &&
         t.shape[1] == hw) {
         t.rank = 3;
@@ -841,8 +841,8 @@ void heads_view(RadTensor& t, long heads, long width) {
     }
 }
 
-bool row_tensor_ok(const RadTensor& t, long rows, long heads, long width) {
-    long min_s0 = 0;
+bool row_tensor_ok(const RadTensor& t, int64_t rows, int64_t heads, int64_t width) {
+    int64_t min_s0 = 0;
     return t.rank == 3 && t.shape[0] == rows && t.shape[1] == heads && t.shape[2] == width &&
            t.stride[2] == 1 && t.stride[1] >= width &&
            !__builtin_mul_overflow(heads, t.stride[1], &min_s0) && t.stride[0] >= min_s0;
@@ -862,10 +862,10 @@ int sink_body(const RadArgs* a, RadStream stream) {
     const RadTensor* su = SEL ? nullptr : &a->t[4];
     const RadTensor* cu = SEL ? nullptr : &a->t[5];
     const RadTensor* len = SEL ? &a->t[4] : nullptr;
-    const long heads = r4d_geti_or(a, "heads", 0), bs = r4d_geti_or(a, "block_size", 0),
+    const int64_t heads = r4d_geti_or(a, "heads", 0), bs = r4d_geti_or(a, "block_size", 0),
                window = SEL ? 0 : r4d_geti_or(a, "window", 0);
     const float scale = (float)r4d_getf(a, "scale", 0);
-    const long stable = r4d_geti_or(a, "stable", 0), kb = r4d_geti_or(a, "kb", 2);
+    const int64_t stable = r4d_geti_or(a, "stable", 0), kb = r4d_geti_or(a, "kb", 2);
     heads_view(q, heads, D);
     heads_view(qr, heads, RD);
     heads_view(o, heads, D);
@@ -880,7 +880,7 @@ int sink_body(const RadArgs* a, RadStream stream) {
     const bool kv8 = kdt && !std::strcmp(kdt, "i8");
     if (kdt && !kv8 && std::strcmp(kdt, "bf16")) return RAD_E_UNSUPPORTED;
     const char* const krt = r4d_gets(a, "kv_rot");
-    long rot = 0;
+    int64_t rot = 0;
     if (krt && !std::strcmp(krt, "wht128")) rot = 1;
     else if (krt && std::strcmp(krt, "none")) return RAD_E_UNSUPPORTED;
     if (q.dtype != RAD_BF16 || qr.dtype != RAD_BF16 || kv.dtype != (kv8 ? RAD_I8 : RAD_BF16) ||
@@ -888,15 +888,15 @@ int sink_body(const RadArgs* a, RadStream stream) {
         (su && su->dtype != RAD_I32) || (cu && cu->dtype != RAD_I32) ||
         (len && len->dtype != RAD_I32))
         return RAD_E_DTYPE;
-    const long rows = q.shape[0];
+    const int64_t rows = q.shape[0];
     /* A row's width: W columns of bf16, or the int8 row's 656 bytes (512 codes, 4 scales, the 64
      * rotary columns), which a bf16-shaped tensor of the same strides cannot express, so the int8
      * row is a tensor of that many columns of one byte. */
-    const long kvw = kv8 ? r4d_row_i8::row_elems((D + RD) / 2, RD) : (long)W;
+    const int64_t kvw = kv8 ? r4d_row_i8::row_elems((D + RD) / 2, RD) : (int64_t)W;
     /* An int8 row exists only at a latent multiple of its block (row_elems says 0 otherwise), and
      * the rotation of the out columns is defined on the same block. */
     if (kv8 && kvw <= 0) return RAD_E_SHAPE;
-    long min_kvs0 = 0, min_bts0 = 0;
+    int64_t min_kvs0 = 0, min_bts0 = 0;
     if (r4d_geti_or(a, "latent_dim", 0) != D || r4d_geti_or(a, "rope_dim", 0) != RD ||
         stable < 0 || stable > 1 || (kb != 1 && kb != 2) || heads < 8 || heads > 64 || heads % 8 || bs < 1 || bs > 256 || (bs & (bs - 1)) || window < 0 ||
         window > INT_MAX || !std::isfinite(scale) || scale <= 0 || q.rank != 3 || rows < 1 ||
@@ -939,7 +939,7 @@ int sink_body(const RadArgs* a, RadStream stream) {
             while (*v == ' ' || *v == '\t' || *v == '\n' || *v == '\r' || *v == ',') ++v;
             if (!*v) break;
             char* e = nullptr;
-            const long x = std::strtol(v, &e, 10);
+            const int64_t x = std::strtol(v, &e, 10);
             if (e == v || x <= 0 || n_sec >= 3 || !r4d_i32_ok(x)) return RAD_E_SHAPE;
             sec[n_sec++] = (int)x;
             v = e;
@@ -1036,7 +1036,7 @@ int sink_body(const RadArgs* a, RadStream stream) {
                       kv.stride[2],
                       bt.stride[0],
                       bt.stride[1],
-                      len ? (long)len->stride[0] : 0L,
+                      len ? (int64_t)len->stride[0] : 0LL,
                       o.stride[0],
                       o.stride[1],
                       sk.stride[0],
@@ -1048,7 +1048,7 @@ int sink_body(const RadArgs* a, RadStream stream) {
                       su ? (int)su->shape[0] : 0,
                       (int)bt.shape[1],
                       (int)bs,
-                      __builtin_ctzl((unsigned long)bs),
+                      __builtin_ctzl((uint64_t)bs),
                       (int)kv.shape[0],
                       splits,
                       law,
@@ -1078,7 +1078,7 @@ int sink_body(const RadArgs* a, RadStream stream) {
     const unsigned grid_y = (unsigned)((heads + 16 * hg - 1) / (16 * hg));
     unsigned* ctr = nullptr;
     bool last_reduce = false;
-    if (splits > 1 && !fused && rows <= kMaxMlaSinkRows && rows * (long)grid_y <= kMaxMlaSinkCtr) {
+    if (splits > 1 && !fused && rows <= kMaxMlaSinkRows && rows * (int64_t)grid_y <= kMaxMlaSinkCtr) {
         ctr = r4d::keyed_block(r4d::Keyed::MlaSink, (const void*)stream, (const void*)o.data,
                                (size_t)kMaxMlaSinkCtr * sizeof(unsigned));
         last_reduce = ctr != nullptr;
@@ -1124,7 +1124,7 @@ int sink_body(const RadArgs* a, RadStream stream) {
 /* `stable 1`: every row of the declared M; `stable 0`: up to the split row cap. The selection's
  * `blocks` bounds its slots; a paged table's width is not known here, so the law's count. */
 int64_t sink_scratch(const RadArgs* a, bool sel) {
-    const long heads = r4d_geti_or(a, "heads", 0), rows = r4d_geti_or(a, "M", kRowsFull),
+    const int64_t heads = r4d_geti_or(a, "heads", 0), rows = r4d_geti_or(a, "M", kRowsFull),
                window = sel ? 0 : r4d_geti_or(a, "window", 0), stable = r4d_geti_or(a, "stable", 0),
                blocks = sel ? r4d_geti_or(a, "blocks", 0) : 0, bs = r4d_geti_or(a, "block_size", 0);
     if (heads < 1 || heads > 64 || rows < 1 || rows > 65535 || window < 0 || stable < 0 ||
@@ -1135,7 +1135,7 @@ int64_t sink_scratch(const RadArgs* a, bool sel) {
     const int slots = sel && blocks > 0 && bs > 0 ? sink_slots(true, 0, bbs)
                                                   : sink_law(sel, window);
     if (slots <= 1) return 0;
-    const long cap = std::min(rows, sink_rows_cap(sel, window, stable != 0));
+    const int64_t cap = std::min(rows, sink_rows_cap(sel, window, stable != 0));
     /* stable 1: the split form's partials up to the cap, the fused form's accumulator past it */
     return (stable ? std::max(cap * slots, rows) : cap * slots) * heads * PART * 4;
 }

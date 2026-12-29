@@ -55,7 +55,7 @@ static inline uint32_t npk_bus_splits_for(uint32_t n_rings) {
     return 4u;
 }
 
-static inline bool npk_chain(const RadArgs* a, long rows) {
+static inline bool npk_chain(const RadArgs* a, int64_t rows) {
     return r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(rows);
 }
 
@@ -2382,7 +2382,7 @@ extern "C" int r4d_rad_hc_npack_socket_q(const RadArgs* a, RadStream s) {
 
     const uint32_t gx = (uint32_t)((d_ring + kQRowsPerWG - 1) / kQRowsPerWG);
     const uint32_t gy = npk_grid_y((uint32_t)M);
-    const bool ch = npk_chain(a, (long)M);
+    const bool ch = npk_chain(a, (int64_t)M);
 
     const int rc = r4d_emit(
         s, ch ? r4d_npack_socket_q_gemv_kernel<r4dchain> : r4d_npack_socket_q_gemv_kernel<R4dUnchained>,
@@ -2522,7 +2522,7 @@ extern "C" int r4d_rad_hc_npack_bus_eval(const RadArgs* a, RadStream s) {
         scale_ptr = static_cast<const uint16_t*>(tscale->data);
     }
 
-    const bool ch = npk_chain(a, (long)M);
+    const bool ch = npk_chain(a, (int64_t)M);
 
     /* Fast multi-WG decode/verify path (M <= 16, bus_norm_cap == 0): 16..32 WGs in K2a + 8 WGs in K2b! */
     if (M <= (long long)kBusSplitMaxM && bus_cap == 0.0f && a->scratch != nullptr) {
@@ -2690,7 +2690,7 @@ extern "C" int r4d_rad_hc_npack_socket_inject(const RadArgs* a, RadStream s) {
         r4d_numel(ton) < M * (long long)kRadNpackOnRowWords || r4d_numel(tseq) < max_seqs)
         return R4D_NO(RAD_E_SHAPE);
 
-    const bool ch = npk_chain(a, (long)M);
+    const bool ch = npk_chain(a, (int64_t)M);
     int64_t need_scr = 0;
     {
         int64_t elems = 0, bytes = 0;
@@ -2827,7 +2827,7 @@ extern "C" int r4d_rad_hc_npack_cast_gate(const RadArgs* a, RadStream s) {
         sc_ptr = static_cast<float*>(tscore->data);
     }
 
-    const bool ch = npk_chain(a, (long)M);
+    const bool ch = npk_chain(a, (int64_t)M);
     return npk_rc(r4d_emit(
         s, ch ? r4d_npack_cast_gate_kernel<r4dchain> : r4d_npack_cast_gate_kernel<R4dUnchained>,
         dim3((uint32_t)M), dim3(kThreads), 0u,

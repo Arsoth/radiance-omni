@@ -77,7 +77,7 @@ __device__ __forceinline__ uint16_t norm_key_row(const uint16_t* __restrict__ xr
     const void* __restrict__ key_gain, unsigned* __restrict__ done_ctr,                         \
     int T, int n, int ratio, int ring, int seqs, int slots, int W, int rd, float eps,           \
     double theta, int sec_h, int sec_w, int k_ld, int s_slot, int s_row, int sidx_ld, int bt_ld, \
-    int bstep, int rplane, long cache_pitch, int pages, int gain_bf16, float key_eps,           \
+    int bstep, int rplane, int64_t cache_pitch, int pages, int gain_bf16, float key_eps,           \
     int key_gain_bf16, float norm, int i8
 
 /* One workgroup -- `blockIdx.x` of the pool's grid over the work list -- holds GPW of the work
@@ -377,14 +377,14 @@ static int qsa_front_entry(const RadArgs* a, RadStream stream, bool norm, bool f
     long long sec_h = 0, sec_w = 0;
     if (imrope) {
         const char* s = r4d_gets(a, "sections");
-        long t = 0, h = 0, w = 0;
+        int64_t t = 0, h = 0, w = 0;
         int n_sec = 0;
-        long vals[3] = { 0, 0, 0 };
+        int64_t vals[3] = { 0, 0, 0 };
         for (const char* p = s; p && *p;) {
             while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',') ++p;
             if (!*p) break;
             char* e = nullptr;
-            const long x = std::strtol(p, &e, 10);
+            const int64_t x = std::strtol(p, &e, 10);
             if (e == p || x < 0 || n_sec >= 3) return R4D_NO(RAD_E_SHAPE);
             vals[n_sec++] = x;
             p = e;
@@ -504,7 +504,7 @@ static int qsa_front_entry(const RadArgs* a, RadStream stream, bool norm, bool f
              (int)T, (int)n, (int)ratio, (int)ring, (int)seqs, (int)tl->shape[0], (int)W,        \
              (int)rd, eps_f, (double)theta_f, (int)sec_h, (int)sec_w, (int)kp,                   \
              (int)tl->stride[0], (int)tl->stride[2], (int)sxp, (int)btp, (int)bstep,             \
-             rp ? (int)rp->shape[1] : 0, (long)cache_pitch, (int)pages, gain_bf16, key_eps_f,    \
+             rp ? (int)rp->shape[1] : 0, (int64_t)cache_pitch, (int)pages, gain_bf16, key_eps_f,    \
              key_gain_bf16, norm_scale, i8 ? 1 : 0)
 #define R4D_QFRONT_M(G_, IM_, F8_, NM_, FT_)                                                     \
     (ch ? R4D_QFRONT_K(G_, IM_, F8_, NM_, FT_, r4dchain)                                         \

@@ -596,7 +596,7 @@ static int rowtopk_stage1_wpb(int M, int nch) {
 // The top-R over one rank's slice of a wider plane: `off` is the slice's first global column, and
 // `outp` (optional, 0 for none) is the M*R (int32 id, float value) pair plane an all-gather moves
 // so ranks can agree on a global top-R without gathering the plane.
-static int rowtopk_bf16_sharded_emit(long y, long partial, long outv, long outi, long outp,
+static int rowtopk_bf16_sharded_emit(int64_t y, int64_t partial, int64_t outv, int64_t outi, int64_t outp,
                                      int M, int N, int R, int RC, int NCH, int PT1, int off,
                                      RadStream stream, bool chain = false) {
   int emit_rc = RAD_OK;
@@ -801,7 +801,7 @@ extern "C" int gen_rad_rowtopk(const RadArgs* a, RadStream stream) {
 
     /* The chained forms at decode heights, where the row resolved with `chain`. */
     const bool ch = gen_geti_or(a, "chain", 0) != 0 && M <= 64;
-    return rowtopk_bf16_sharded_emit(gen_addr(x), (long)(uintptr_t)a->scratch, gen_addr(val),
+    return rowtopk_bf16_sharded_emit(gen_addr(x), (int64_t)(uintptr_t)a->scratch, gen_addr(val),
                                      gen_addr(idx), pairs ? gen_addr(pairs) : 0,
                                      (int)M, (int)N, (int)R, RC, NCH, PT1, (int)off, stream, ch);
 }
@@ -1187,7 +1187,7 @@ extern "C" int gen_rad_rowtopk_f32(const RadArgs* a, RadStream stream) {
 #define GEN_LOGIT_RERANK_PARAMS                                                                 \
     const unsigned short* __restrict__ X, const int* __restrict__ IN,                           \
     const unsigned char* __restrict__ W, int* __restrict__ OI, float* __restrict__ OV,          \
-    float* __restrict__ OP, int R, long K, long voff, long nv, long w_ld
+    float* __restrict__ OP, int R, int64_t K, int64_t voff, int64_t nv, int64_t w_ld
 
 template <bool I8, uint32_t TB = 0, bool BF = false>
 __device__ __forceinline__ void gen_logit_rerank_body(GEN_LOGIT_RERANK_PARAMS) {
@@ -1208,7 +1208,7 @@ __device__ __forceinline__ void gen_logit_rerank_body(GEN_LOGIT_RERANK_PARAMS) {
 
   for (int r = wv; r < R; r += wpb) {
     const int  gid = s_in[r];
-    const long loc = (long)gid - voff;
+    const int64_t loc = (int64_t)gid - voff;
     const bool own = gid >= 0 && loc >= 0 && loc < nv;
     float acc = 0.0f;
     if constexpr (BF) {
@@ -1216,7 +1216,7 @@ __device__ __forceinline__ void gen_logit_rerank_body(GEN_LOGIT_RERANK_PARAMS) {
         const unsigned short* const wr = (const unsigned short*)(W + (size_t)loc * w_ld);
         if ((K & 7) == 0 && ((uintptr_t)X & 15u) == 0u && ((uintptr_t)W & 15u) == 0u) {
           float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
-          for (long k = 8L * lane; k < K; k += 256L) {
+          for (int64_t k = 8LL * lane; k < K; k += 256LL) {
             const uint4 wv4 = *(const uint4*)(wr + k);
             const uint4 xv4 = *(const uint4*)(xr + k);
             p0 = fmaf(bf16w_lo(wv4.x), bf16w_lo(xv4.x), p0);
@@ -1230,7 +1230,7 @@ __device__ __forceinline__ void gen_logit_rerank_body(GEN_LOGIT_RERANK_PARAMS) {
           }
           acc = gen_wave_sum32((p0 + p1) + (p2 + p3));
         } else {
-          for (long k = lane; k < K; k += GEN_TOPK_WAVE)
+          for (int64_t k = lane; k < K; k += GEN_TOPK_WAVE)
             acc = fmaf(bf16_to_f32(wr[k]), bf16_to_f32(xr[k]), acc);
           acc = gen_wave_sum32(acc);
         }
@@ -1248,22 +1248,22 @@ __device__ __forceinline__ void gen_logit_rerank_body(GEN_LOGIT_RERANK_PARAMS) {
           // Issue up to GEN_RERANK_U * 512 bytes (3072 B) of cold weight codes and their 24 BF16
           // scales in one DRAM burst; xr is hot in L0/L2 and loaded one step at a time to keep
           // VGPRs low (~48) with zero spills.
-          for (long k_base = 0; k_base < K; k_base += 512L * GEN_RERANK_U) {
-            const long kb_base = k_base >> 7;
-            const long rem_kb  = (K - k_base) >> 7;
+          for (int64_t k_base = 0; k_base < K; k_base += 512LL * GEN_RERANK_U) {
+            const int64_t kb_base = k_base >> 7;
+            const int64_t rem_kb  = (K - k_base) >> 7;
             const uint32_t s_lane = (lane < 4 * GEN_RERANK_U && lane < rem_kb)
                                   ? (uint32_t)sr[kb_base + lane] : 0u;
             uint4 cw_v[GEN_RERANK_U];
 #pragma unroll
             for (int u = 0; u < GEN_RERANK_U; u++) {
-              const long k_step = k_base + 512L * u;
-              if (k_step < K) cw_v[u] = *(const uint4*)(wr + k_step + 16L * lane);
+              const int64_t k_step = k_base + 512LL * u;
+              if (k_step < K) cw_v[u] = *(const uint4*)(wr + k_step + 16LL * lane);
             }
 #pragma unroll
             for (int u = 0; u < GEN_RERANK_U; u++) {
-              const long k_step = k_base + 512L * u;
+              const int64_t k_step = k_base + 512LL * u;
               if (k_step < K) {
-                const long k = k_step + 16L * lane;
+                const int64_t k = k_step + 16LL * lane;
                 const uint4 xv0 = *(const uint4*)(xr + k);
                 const uint4 xv1 = *(const uint4*)(xr + k + 8);
                 const uint32_t cw[4] = { cw_v[u].x, cw_v[u].y, cw_v[u].z, cw_v[u].w };
@@ -1297,16 +1297,16 @@ __device__ __forceinline__ void gen_logit_rerank_body(GEN_LOGIT_RERANK_PARAMS) {
         }
       }
       // Same 4-accumulator FMA tree as the vectorized I8 path so IQR and I8 stay bit-identical.
-      for (long k0 = 16L * lane; ord && !vec && k0 < K; k0 += 512L) {
+      for (int64_t k0 = 16LL * lane; ord && !vec && k0 < K; k0 += 512LL) {
         float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
 #pragma unroll
         for (int d = 0; d < 4; d++) {
           float f[4];
 #pragma unroll
           for (int q = 0; q < 4; q++) {
-            const long k = k0 + 4 * d + q;
+            const int64_t k = k0 + 4 * d + q;
             if constexpr (TB != 0) {
-              const long bit = k * (long)TB;
+              const int64_t bit = k * (int64_t)TB;
               const uint32_t wv_b = (uint32_t)wr[bit >> 3] | (uint32_t)wr[(bit >> 3) + 1] << 8;
               f[q] = (float)tab[(wv_b >> (bit & 7)) & ((1u << TB) - 1u)];
             } else {
@@ -1320,10 +1320,10 @@ __device__ __forceinline__ void gen_logit_rerank_body(GEN_LOGIT_RERANK_PARAMS) {
         }
         acc = fmaf((p0 + p1) + (p2 + p3), gen_bscale(sr[k0 / 128]), acc);
       }
-      for (long k = ord ? K : lane; k < K; k += GEN_TOPK_WAVE) {
+      for (int64_t k = ord ? K : lane; k < K; k += GEN_TOPK_WAVE) {
         float c;
         if constexpr (TB != 0) {
-          const long bit = k * (long)TB;
+          const int64_t bit = k * (int64_t)TB;
           const uint32_t wv_b = (uint32_t)wr[bit >> 3] | (uint32_t)wr[(bit >> 3) + 1] << 8;
           c = (float)tab[(wv_b >> (bit & 7)) & ((1u << TB) - 1u)];
         } else {
@@ -1364,12 +1364,12 @@ void gen_logit_rerank_kernel(GEN_LOGIT_RERANK_PARAMS) {
 }
 #undef GEN_LOGIT_RERANK_PARAMS
 
-static int logit_rerank_emit(long x, long idx_in, long head, long outi, long outv, long outp,
-                             int M, int R, long K, long voff, long nv, RadStream stream,
+static int logit_rerank_emit(int64_t x, int64_t idx_in, int64_t head, int64_t outi, int64_t outv, int64_t outp,
+                             int M, int R, int64_t K, int64_t voff, int64_t nv, RadStream stream,
                              bool i8, uint32_t tb = 0, bool chain = false, bool bf = false) {
   gen_iqr::Form tf;
   tf.bits = tb;
-  const long w_ld = bf ? 2 * K : tb ? (long)gen_iqr::lm_row(tf, K) : gen_lm_row_bytes(K);
+  const int64_t w_ld = bf ? 2 * K : tb ? (int64_t)gen_iqr::lm_row(tf, K) : gen_lm_row_bytes(K);
   if (M < 1 || R < 1 || K < 1 || nv < 1 || R > GEN_TOPK_PT2) return GEN_NO(RAD_E_SHAPE);
   // 8 waves/block covers R <= 8 at 1 wave/candidate; 16 waves/block covers R > 8 while staying
   // inside chain_room (<= 384 waves) when M <= 20.
@@ -1435,7 +1435,7 @@ static int rad_logit_rerank(const RadArgs* a, RadStream stream, bool i8, bool iq
     }
 
     return logit_rerank_emit(gen_addr(x), gen_addr(in), gen_addr(w), gen_addr(idx), gen_addr(val),
-                             pr ? gen_addr(pr) : 0, (int)M, (int)R, (long)K, (long)voff, (long)NV,
+                             pr ? gen_addr(pr) : 0, (int)M, (int)R, (int64_t)K, (int64_t)voff, (int64_t)NV,
                              stream, i8, tb, !bf && gen_geti_or(a, "chain", 0) != 0 && M <= 64, bf);
 }
 

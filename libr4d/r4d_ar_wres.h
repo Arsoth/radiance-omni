@@ -31,14 +31,14 @@ __device__ __forceinline__ float arw_bf(unsigned short h) { return bf16_to_f32(h
 __device__ __forceinline__ float arw_rnd(float f) { return arw_bf(arw_rne(f)); }
 __device__ __forceinline__ float arw_sigm(float x) { return 1.0f / (1.0f + expf(-x)); }
 
-__device__ __forceinline__ float arw_coef_at(const void* p, int is_bf16, long st, int k) {
-  return is_bf16 ? arw_bf(((const unsigned short*)p)[(long)k * st])
-                 : ((const float*)p)[(long)k * st];
+__device__ __forceinline__ float arw_coef_at(const void* p, int is_bf16, int64_t st, int k) {
+  return is_bf16 ? arw_bf(((const unsigned short*)p)[(int64_t)k * st])
+                 : ((const float*)p)[(int64_t)k * st];
 }
 
 __device__ __forceinline__ void r4d_ar_wres_load_coeffs(
-    const void* __restrict__ wl, const void* __restrict__ rl, int ns, int wbf16, long wst,
-    int rbf16, long rst, float mf, R4dArWresCoeff& c) {
+    const void* __restrict__ wl, const void* __restrict__ rl, int ns, int wbf16, int64_t wst,
+    int rbf16, int64_t rst, float mf, R4dArWresCoeff& c) {
 #pragma unroll
   for (int k = 0; k < R4D_ARWRES_MAX; ++k) {
     if (k < ns) {
@@ -72,16 +72,16 @@ __device__ __forceinline__ int4 r4d_ar_wres_u_word(const int4* __restrict__ u4,
 
 // Pre-load all `ns` stream words into registers ahead of the peer handshake.
 __device__ __forceinline__ void r4d_ar_wres_pre_load(
-    const unsigned short* __restrict__ s, int row, int i0, int n, int ns, long sld,
+    const unsigned short* __restrict__ s, int row, int i0, int n, int ns, int64_t sld,
     R4dArWresPre& p) {
-  const unsigned short* srow = s + (long)row * sld + i0;
+  const unsigned short* srow = s + (int64_t)row * sld + i0;
   for (int k = 0; k < ns; ++k)
-    p.h[k] = *reinterpret_cast<const int4*>(srow + (long)k * n);
+    p.h[k] = *reinterpret_cast<const int4*>(srow + (int64_t)k * n);
 }
 
 // Apply the wide-residual write from pre-loaded register words.
 __device__ __forceinline__ void r4d_ar_wres_apply(
-    unsigned short* __restrict__ s, int row, int i0, int n, int ns, long sld,
+    unsigned short* __restrict__ s, int row, int i0, int n, int ns, int64_t sld,
     int4 u_word, const R4dArWresCoeff& c, const R4dArWresPre& p) {
   const uint32_t wu[4] = { (uint32_t)u_word.x, (uint32_t)u_word.y,
                            (uint32_t)u_word.z, (uint32_t)u_word.w };
@@ -91,7 +91,7 @@ __device__ __forceinline__ void r4d_ar_wres_apply(
     uv[2 * q] = arw_bf((unsigned short)wu[q]);
     uv[2 * q + 1] = arw_bf((unsigned short)(wu[q] >> 16));
   }
-  unsigned short* srow = s + (long)row * sld + i0;
+  unsigned short* srow = s + (int64_t)row * sld + i0;
   for (int k = 0; k < ns; ++k) {
     const float g = c.gamma[k], b = c.beta[k];
     const int4 in = p.h[k];
@@ -104,14 +104,14 @@ __device__ __forceinline__ void r4d_ar_wres_apply(
       const float a0 = uv[2 * q] * b, a1 = uv[2 * q + 1] * b;
       o[q] = (uint32_t)arw_rne(k0 + a0) | ((uint32_t)arw_rne(k1 + a1) << 16);
     }
-    *reinterpret_cast<int4*>(srow + (long)k * n) =
+    *reinterpret_cast<int4*>(srow + (int64_t)k * n) =
         make_int4((int)o[0], (int)o[1], (int)o[2], (int)o[3]);
   }
 }
 
 // Direct read-modify-write for multi-word / coded kernels.
 __device__ __forceinline__ void r4d_ar_wres_word(
-    unsigned short* __restrict__ s, int row, int i0, int n, int ns, long sld,
+    unsigned short* __restrict__ s, int row, int i0, int n, int ns, int64_t sld,
     int4 u_word, const R4dArWresCoeff& c) {
   const uint32_t wu[4] = { (uint32_t)u_word.x, (uint32_t)u_word.y,
                            (uint32_t)u_word.z, (uint32_t)u_word.w };
@@ -121,10 +121,10 @@ __device__ __forceinline__ void r4d_ar_wres_word(
     uv[2 * q] = arw_bf((unsigned short)wu[q]);
     uv[2 * q + 1] = arw_bf((unsigned short)(wu[q] >> 16));
   }
-  unsigned short* srow = s + (long)row * sld + i0;
+  unsigned short* srow = s + (int64_t)row * sld + i0;
   for (int k = 0; k < ns; ++k) {
     const float g = c.gamma[k], b = c.beta[k];
-    int4* sp = reinterpret_cast<int4*>(srow + (long)k * n);
+    int4* sp = reinterpret_cast<int4*>(srow + (int64_t)k * n);
     const int4 in = *sp;
     const uint32_t w[4] = { (uint32_t)in.x, (uint32_t)in.y, (uint32_t)in.z, (uint32_t)in.w };
     uint32_t o[4];

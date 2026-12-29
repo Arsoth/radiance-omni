@@ -49,9 +49,9 @@ __device__ __forceinline__ int imrope_comp(int j, int sec_h, int sec_w) {
     const float (&xs)[GPW][kRatio][kN], const int32_t (&ps)[GPW][3], const int32_t (&pw)[GPW],   \
     const float* __restrict__ wv, const float* __restrict__ wg, const float* __restrict__ ape,  \
     const void* __restrict__ gain, uint16_t* __restrict__ cache, uint16_t* __restrict__ out,    \
-    int c, int g0, int W, int out_ld, long cache_pitch, int pages, int rd, float eps,           \
+    int c, int g0, int W, int out_ld, int64_t cache_pitch, int pages, int rd, float eps,           \
     double theta, int sec_h, int sec_w, int gain_bf16, uint8_t* __restrict__ q8,                \
-    float* __restrict__ qs, long q_ld, long qs_ld, float norm, int i8
+    float* __restrict__ qs, int64_t q_ld, int64_t qs_ld, float norm, int i8
 /* FP8 (idx_pool_gated_fp8): nothing is rounded to bf16; the f32 key goes through the 128-wide
  * Hadamard (r4d_fwht_wave, a wave a group, four consecutive channels a lane), times `norm`, and into
  * E4M3 codes at a power-of-two scale: dsa_pool's packed page (`cache` as bytes, the scale at byte

@@ -23,11 +23,11 @@
 
 struct R4dArc2 { unsigned* packed; unsigned* bases; unsigned* spill; };
 
-__host__ __device__ constexpr size_t r4d_arc2_spill_off(long n16) {
+__host__ __device__ constexpr size_t r4d_arc2_spill_off(int64_t n16) {
   return ((size_t)12 * n16 + (size_t)n16 / 8 + 15) & ~(size_t)15;
 }
 // Bytes of a coded message of n16 chunks, n16 a multiple of 32.
-__host__ __device__ constexpr size_t r4d_arc2_bytes(long n16) {
+__host__ __device__ constexpr size_t r4d_arc2_bytes(int64_t n16) {
   return r4d_arc2_spill_off(n16) + (size_t)4 * n16;
 }
 __device__ __forceinline__ R4dArc2 r4d_arc2_at(const void* p, int n16) {

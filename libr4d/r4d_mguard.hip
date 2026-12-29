@@ -47,7 +47,7 @@ static_assert(sizeof(RadSampleParams) % 4u == 0u, "RadSampleParams size must be 
 static_assert(offsetof(RadSampleParams, flags) % 4u == 0u, "flags must be 4-byte aligned");
 static_assert(offsetof(RadSampleParams, top_k) % 4u == 0u, "top_k must be 4-byte aligned");
 
-static inline bool mg_chain(const RadArgs* a, long rows) {
+static inline bool mg_chain(const RadArgs* a, int64_t rows) {
     return r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(rows);
 }
 
@@ -697,7 +697,7 @@ extern "C" int r4d_rad_sample_mguard_gate(const RadArgs* a, RadStream s) {
     if (max_seqs <= 0 || max_rows < M || !mg_u32_ok(max_seqs) || !mg_u32_ok(max_rows))
         return R4D_NO(RAD_E_SHAPE);
 
-    const bool ch = mg_chain(a, (long)M);
+    const bool ch = mg_chain(a, (int64_t)M);
 
     if (comm) {
         if (comm->rank != 2 || comm->shape[1] != 2) return R4D_NO(RAD_E_SHAPE);
@@ -791,7 +791,7 @@ extern "C" int r4d_rad_sample_mguard_apply(const RadArgs* a, RadStream s) {
     const long long tc_cap = r4d_numel(tcls);
     if (tc_cap <= 0 || !mg_u32_ok(tc_cap)) return R4D_NO(RAD_E_SHAPE);
 
-    const bool ch = mg_chain(a, (long)M);
+    const bool ch = mg_chain(a, (int64_t)M);
     return mg_rc(r4d_emit(
         s, ch ? r4d_mguard_apply_kernel<r4dchain> : r4d_mguard_apply_kernel<R4dUnchained>,
         dim3((uint32_t)M), dim3(kApplyThreads), 0u,

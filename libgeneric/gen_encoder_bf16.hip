@@ -703,7 +703,7 @@ static inline dim3 row_grid(int cols, int rows) {
 }
 
 template <int OP, typename TX, typename TY>
-static int launch_unary_row(long x, long y, int M, int n, int x_ld, int y_ld, long stream,
+static int launch_unary_row(int64_t x, int64_t y, int M, int n, int x_ld, int y_ld, int64_t stream,
                             bool chain = false) {
     if (!x || !y) return -1;
     if (M <= 0 || n <= 0) return -2;
@@ -721,8 +721,8 @@ static inline float sin_inc(int n, double max_timescale) {
 }
 
 // act: 0 silu, 1 gelu (erf), 2 gelu_tanh, 3 sigmoid, 4 quick_gelu (sigmoid(bf16(1.702*a))), 5 relu.
-static int act_mul_launch(long a, long b, long y, int M, int n, int act, int a_ld, int b_ld,
-                          int y_ld, long stream, bool chain) {
+static int act_mul_launch(int64_t a, int64_t b, int64_t y, int M, int n, int act, int a_ld, int b_ld,
+                          int y_ld, int64_t stream, bool chain) {
     if (!a || !b || !y) return -1;
     if (M <= 0 || n <= 0 || act < 0 || act > 5) return -2;
     const dim3 grid = row_grid(n, M);
@@ -743,8 +743,8 @@ static int act_mul_launch(long a, long b, long y, int M, int n, int act, int a_l
     return emit_rc != RAD_OK ? -4 : hip_rc();
 }
 
-extern "C" int gen_seg_mean_bf16(long x, long cu, long y, int S, int n, int x_ld, int y_ld,
-                                 long stream) {
+extern "C" int gen_seg_mean_bf16(int64_t x, int64_t cu, int64_t y, int S, int n, int x_ld, int y_ld,
+                                 int64_t stream) {
     if (!x || !cu || !y) return -1;
     if (S <= 0 || n <= 0) return -2;
     hipLaunchKernelGGL(seg_mean_kernel, dim3((uint32_t)((n + 31) / 32), (uint32_t)S),
@@ -771,8 +771,8 @@ __global__ __launch_bounds__(kThreads) void seg_softmax_pool_kernel(
     y[(size_t)s * y_ld + i] = f32_to_bf16(b1 > b0 ? acc : 0.0f);
 }
 
-extern "C" int gen_seg_softmax_pool_bf16(long sc, long v, long cu, long y, int S, int n, int v_ld,
-                                         int y_ld, long stream) {
+extern "C" int gen_seg_softmax_pool_bf16(int64_t sc, int64_t v, int64_t cu, int64_t y, int S, int n, int v_ld,
+                                         int y_ld, int64_t stream) {
     if (!sc || !v || !cu || !y) return -1;
     if (S <= 0 || n <= 0) return -2;
     hipLaunchKernelGGL(seg_softmax_pool_kernel,
@@ -783,10 +783,10 @@ extern "C" int gen_seg_softmax_pool_bf16(long sc, long v, long cu, long y, int S
     return hip_rc();
 }
 
-extern "C" int gen_qk_norm_rope_bf16(long qkv, long pos, long qw, long kw, int M, int head_dim,
+extern "C" int gen_qk_norm_rope_bf16(int64_t qkv, int64_t pos, int64_t qw, int64_t kw, int M, int head_dim,
                                      int n_head, int n_head_kv, int rot, int mode, int v_norm,
                                      float theta, float eps, float rscale, float wadd, int ld,
-                                     const QkBlocks* blk, int pplane, long stream, int w_f32,
+                                     const QkBlocks* blk, int pplane, int64_t stream, int w_f32,
                                      int pos_f32) {
     if (!qkv || (rot > 0 && !pos)) return -1;
     if (M <= 0 || head_dim <= 0 || n_head <= 0 || n_head_kv <= 0 || rot < 0 || rot > head_dim ||
@@ -845,8 +845,8 @@ extern "C" int gen_qk_norm_rope_bf16(long qkv, long pos, long qw, long kw, int M
     return hip_rc();
 }
 
-extern "C" int gen_pool_rows_bf16(long x, long y, int rows, int n, int k, float mult, int x_ld,
-                                  int y_ld, long stream) {
+extern "C" int gen_pool_rows_bf16(int64_t x, int64_t y, int rows, int n, int k, float mult, int x_ld,
+                                  int y_ld, int64_t stream) {
     if (!x || !y) return -1;
     if (rows <= 0 || n <= 0 || k <= 0) return -2;
     hipLaunchKernelGGL(pool_kernel<false>, row_grid(n, rows), dim3(kThreads), 0,
@@ -855,8 +855,8 @@ extern "C" int gen_pool_rows_bf16(long x, long y, int rows, int n, int k, float 
     return hip_rc();
 }
 
-extern "C" int gen_pool_cols_bf16(long x, long y, int rows, int n, int k, float mult, int x_ld,
-                                  int y_ld, long stream) {
+extern "C" int gen_pool_cols_bf16(int64_t x, int64_t y, int rows, int n, int k, float mult, int x_ld,
+                                  int y_ld, int64_t stream) {
     if (!x || !y) return -1;
     if (rows <= 0 || n <= 0 || k <= 0 || n % k) return -2;
     hipLaunchKernelGGL(pool_kernel<true>, row_grid(n / k, rows), dim3(kThreads), 0,
@@ -865,8 +865,8 @@ extern "C" int gen_pool_cols_bf16(long x, long y, int rows, int n, int k, float 
     return hip_rc();
 }
 
-extern "C" int gen_point_fourier_f32(long x, long y, int rows, int n, int freqs, int pi,
-                                     int x_ld, int y_ld, long stream) {
+extern "C" int gen_point_fourier_f32(int64_t x, int64_t y, int rows, int n, int freqs, int pi,
+                                     int x_ld, int y_ld, int64_t stream) {
     if (!x || !y) return -1;
     if (rows <= 0 || n <= 0 || freqs <= 0 || freqs > 30) return -2;
     hipLaunchKernelGGL(point_fourier_kernel, row_grid(n * (2 * freqs + 1), rows), dim3(kThreads),
@@ -876,34 +876,34 @@ extern "C" int gen_point_fourier_f32(long x, long y, int rows, int n, int freqs,
     return hip_rc();
 }
 
-extern "C" int gen_widen_bf16_f32(long x, long y, int M, int n, int x_ld, int y_ld, long stream) {
+extern "C" int gen_widen_bf16_f32(int64_t x, int64_t y, int M, int n, int x_ld, int y_ld, int64_t stream) {
     return launch_unary_row<U_WIDEN, uint16_t, float>(x, y, M, n, x_ld, y_ld, stream);
 }
 
-extern "C" int gen_narrow_bf16_f16(long x, long y, int M, int n, int x_ld, int y_ld,
-                                   long stream) {
+extern "C" int gen_narrow_bf16_f16(int64_t x, int64_t y, int M, int n, int x_ld, int y_ld,
+                                   int64_t stream) {
     return launch_unary_row<U_F16, uint16_t, uint16_t>(x, y, M, n, x_ld, y_ld, stream);
 }
 
-extern "C" int gen_narrow_f32_bf16(long x, long y, int M, int n, int x_ld, int y_ld,
-                                   long stream) {
+extern "C" int gen_narrow_f32_bf16(int64_t x, int64_t y, int M, int n, int x_ld, int y_ld,
+                                   int64_t stream) {
     return launch_unary_row<U_BF16, float, uint16_t>(x, y, M, n, x_ld, y_ld, stream);
 }
 
-extern "C" int gen_relu_bf16(long x, long y, int M, int n, int x_ld, int y_ld, long stream) {
+extern "C" int gen_relu_bf16(int64_t x, int64_t y, int M, int n, int x_ld, int y_ld, int64_t stream) {
     return launch_unary_row<U_RELU, uint16_t, uint16_t>(x, y, M, n, x_ld, y_ld, stream);
 }
 
-extern "C" int gen_gelu_bf16(long x, long y, int M, int n, int x_ld, int y_ld, long stream) {
+extern "C" int gen_gelu_bf16(int64_t x, int64_t y, int M, int n, int x_ld, int y_ld, int64_t stream) {
     return launch_unary_row<U_GELU, uint16_t, uint16_t>(x, y, M, n, x_ld, y_ld, stream);
 }
 
-extern "C" int gen_silu_bf16(long x, long y, int M, int n, int x_ld, int y_ld, long stream) {
+extern "C" int gen_silu_bf16(int64_t x, int64_t y, int M, int n, int x_ld, int y_ld, int64_t stream) {
     return launch_unary_row<U_SILU, uint16_t, uint16_t>(x, y, M, n, x_ld, y_ld, stream);
 }
 
-extern "C" int gen_clamp_bf16(long x, long lo, long hi, int b_f32, long y, int M, int n, int x_ld,
-                              int y_ld, long stream) {
+extern "C" int gen_clamp_bf16(int64_t x, int64_t lo, int64_t hi, int b_f32, int64_t y, int M, int n, int x_ld,
+                              int y_ld, int64_t stream) {
     if (!x || !lo || !hi || !y) return -1;
     if (M <= 0 || n <= 0) return -2;
     hipLaunchKernelGGL(clamp_kernel, row_grid(n, M), dim3(kThreads), 0, (hipStream_t)stream,
@@ -912,8 +912,8 @@ extern "C" int gen_clamp_bf16(long x, long lo, long hi, int b_f32, long y, int M
     return hip_rc();
 }
 
-extern "C" int gen_conv2d_bf16(long x, long w, long cu, long valid, long bias, long y,
-                               int rows_out, const ConvGeom* g, int x_ld, int y_ld, long stream) {
+extern "C" int gen_conv2d_bf16(int64_t x, int64_t w, int64_t cu, int64_t valid, int64_t bias, int64_t y,
+                               int rows_out, const ConvGeom* g, int x_ld, int y_ld, int64_t stream) {
     if (!x || !w || !cu || !y || !g) return -1;
     if (rows_out <= 0 || g->Wo <= 0 || g->S <= 0) return -2;
     const bool lds = g->W * g->cin <= kConvXs && g->kw * g->cin * g->cout <= kConvWs &&
@@ -926,8 +926,8 @@ extern "C" int gen_conv2d_bf16(long x, long w, long cu, long valid, long bias, l
     return rc != RAD_OK ? -4 : hip_rc();
 }
 
-extern "C" int gen_conv2d_unfold_bf16(long x, long cu, long valid, long y, int rows_out,
-                                      const ConvGeom* g, int x_ld, int y_ld, long stream) {
+extern "C" int gen_conv2d_unfold_bf16(int64_t x, int64_t cu, int64_t valid, int64_t y, int rows_out,
+                                      const ConvGeom* g, int x_ld, int y_ld, int64_t stream) {
     if (!x || !cu || !y || !g) return -1;
     if (rows_out <= 0 || g->Wo <= 0 || g->S <= 0) return -2;
     hipLaunchKernelGGL(conv2d_unfold_kernel, dim3((uint32_t)rows_out), dim3(kThreads), 0,
@@ -936,8 +936,8 @@ extern "C" int gen_conv2d_unfold_bf16(long x, long cu, long valid, long y, int r
     return hip_rc();
 }
 
-extern "C" int gen_conv1d_dw_bf16(long x, long w, long cu, long y, int rows, int C, int K,
-                                  int cdiv, int S, int x_ld, int y_ld, long stream, long b = 0,
+extern "C" int gen_conv1d_dw_bf16(int64_t x, int64_t w, int64_t cu, int64_t y, int rows, int C, int K,
+                                  int cdiv, int S, int x_ld, int y_ld, int64_t stream, int64_t b = 0,
                                   int b_f32 = 0) {
     if (!x || !w || !cu || !y) return -1;
     if (rows <= 0 || C <= 0 || K <= 0 || cdiv <= 0 || S <= 0) return -2;
@@ -947,8 +947,8 @@ extern "C" int gen_conv1d_dw_bf16(long x, long w, long cu, long y, int rows, int
     return hip_rc();
 }
 
-extern "C" int gen_rel_sinusoid_bf16(long y, int rows, int n, double max_timescale, int y_ld,
-                                     long stream) {
+extern "C" int gen_rel_sinusoid_bf16(int64_t y, int rows, int n, double max_timescale, int y_ld,
+                                     int64_t stream) {
     if (!y) return -1;
     if (rows <= 0 || n <= 0 || (n & 1)) return -2;
     hipLaunchKernelGGL(rel_sinusoid_kernel, dim3((uint32_t)rows), dim3(kThreads), 0,
@@ -957,8 +957,8 @@ extern "C" int gen_rel_sinusoid_bf16(long y, int rows, int n, double max_timesca
     return hip_rc();
 }
 
-extern "C" int gen_seg_sinusoid_bf16(long cu, int S, long y, int rows, int n, int period, int cdiv,
-                                     double max_timescale, int y_ld, long stream) {
+extern "C" int gen_seg_sinusoid_bf16(int64_t cu, int S, int64_t y, int rows, int n, int period, int cdiv,
+                                     double max_timescale, int y_ld, int64_t stream) {
     if (!cu || !y) return -1;
     if (rows <= 0 || n <= 0 || (n & 1) || period <= 0 || cdiv <= 0 || S <= 0) return -2;
     hipLaunchKernelGGL(seg_sinusoid_kernel, dim3((uint32_t)rows), dim3(kThreads), 0,
@@ -967,8 +967,8 @@ extern "C" int gen_seg_sinusoid_bf16(long cu, int S, long y, int rows, int n, in
     return hip_rc();
 }
 
-extern "C" int gen_attn_local_rel_bf16(long q, long k, long v, long rk, long pds, long cu, long o,
-                                       int rows, const LocalRelGeom* g, long stream) {
+extern "C" int gen_attn_local_rel_bf16(int64_t q, int64_t k, int64_t v, int64_t rk, int64_t pds, int64_t cu, int64_t o,
+                                       int rows, const LocalRelGeom* g, int64_t stream) {
     if (!q || !k || !v || !rk || !pds || !cu || !o || !g) return -1;
     if (rows <= 0 || g->D <= 0 || g->H <= 0 || g->L < 0 || g->L + 1 > kLrMaxKeys) return -2;
     hipLaunchKernelGGL(attn_local_rel_kernel, dim3((uint32_t)rows, (uint32_t)g->H),
@@ -1008,7 +1008,7 @@ static int rad_xy_rows(const RadArgs* a, const RadTensor* X, const RadTensor* Y,
     return RAD_OK;
 }
 
-using UnaryLaunchFn = int (*)(long, long, int, int, int, int, long);
+using UnaryLaunchFn = int (*)(int64_t, int64_t, int, int, int, int, int64_t);
 
 static int rad_unary_dispatch(const RadArgs* a, RadStream s, uint32_t xdt, uint32_t ydt,
                               UnaryLaunchFn fn) {
@@ -1019,7 +1019,7 @@ static int rad_unary_dispatch(const RadArgs* a, RadStream s, uint32_t xdt, uint3
     long long M, n, x_ld, y_ld;
     GEN_NEED(rad_xy_rows(a, X, Y, &M, &n, &x_ld, &y_ld));
     return enc_status(fn(gen_addr(X), gen_addr(Y), (int)M, (int)n, (int)x_ld, (int)y_ld,
-                         (long)(uintptr_t)s));
+                         (int64_t)(uintptr_t)s));
 }
 
 static int parse_conv2d_geom(const RadArgs* a, const RadTensor* cu, ConvGeom* g, bool need_cout) {
@@ -1076,7 +1076,7 @@ extern "C" int gen_rad_act_mul(const RadArgs* a, RadStream s) {
     if (y_ld < 0 || a_ld < 0 || b_ld < 0) return GEN_NO(RAD_E_STRIDE);
     if (M <= 0 || Ma < M || Mb < M) return GEN_NO(RAD_E_SHAPE);
     return enc_status(act_mul_launch(gen_addr(A), gen_addr(B), gen_addr(Y), (int)M, (int)n, ai,
-                                     (int)a_ld, (int)b_ld, (int)y_ld, (long)(uintptr_t)s,
+                                     (int)a_ld, (int)b_ld, (int)y_ld, (int64_t)(uintptr_t)s,
                                      gen_geti_or(a, "chain", 0) != 0));
 }
 
@@ -1098,7 +1098,7 @@ extern "C" int gen_rad_seg_mean(const RadArgs* a, RadStream s) {
     if (x_ld < 0 || y_ld < 0) return GEN_NO(RAD_E_STRIDE);
     if (My < S) return GEN_NO(RAD_E_SHAPE);
     return enc_status(gen_seg_mean_bf16(gen_addr(X), gen_addr(cu), gen_addr(Y), (int)S, (int)n,
-                                        (int)x_ld, (int)y_ld, (long)(uintptr_t)s));
+                                        (int)x_ld, (int)y_ld, (int64_t)(uintptr_t)s));
 }
 
 extern "C" int gen_rad_seg_softmax_pool(const RadArgs* a, RadStream s) {
@@ -1122,7 +1122,7 @@ extern "C" int gen_rad_seg_softmax_pool(const RadArgs* a, RadStream s) {
     if (My < S || gen_numel(Sc) < Mv) return GEN_NO(RAD_E_SHAPE);
     return enc_status(gen_seg_softmax_pool_bf16(gen_addr(Sc), gen_addr(V), gen_addr(cu),
                                                 gen_addr(Y), (int)S, (int)n, (int)v_ld,
-                                                (int)y_ld, (long)(uintptr_t)s));
+                                                (int)y_ld, (int64_t)(uintptr_t)s));
 }
 
 /* ------------------------------------------------------------------ qk_norm_rope */
@@ -1132,7 +1132,7 @@ static int parse_ints(const char* v, int* out, int max) {
     int n = 0;
     while (v && *v && n < max) {
         char* end = nullptr;
-        const long x = std::strtol(v, &end, 10);
+        const int64_t x = std::strtol(v, &end, 10);
         if (end == v) break;
         out[n++] = (int)x;
         v = end;
@@ -1239,7 +1239,7 @@ extern "C" int gen_rad_qk_norm_rope(const RadArgs* a, RadStream s) {
                                         (float)gen_getf(a, "eps", 1e-6),
                                         (float)gen_getf(a, "scale", 1.0),
                                         (float)gen_getf(a, "wadd", 0.0), (int)ld, &blk,
-                                        (int)pplane, (long)(uintptr_t)s,
+                                        (int)pplane, (int64_t)(uintptr_t)s,
                                         w0 && w0->dtype == RAD_F32 ? 1 : 0, pos_f32);
     if (e == -2) return GEN_NO(RAD_E_SHAPE);
     return enc_status(e);
@@ -1261,7 +1261,7 @@ extern "C" int gen_rad_pool_rows(const RadArgs* a, RadStream s) {
     if (Mx <= 0 || Mx % k || My < Mx / k) return GEN_NO(RAD_E_SHAPE);
     return enc_status(gen_pool_rows_bf16(gen_addr(X), gen_addr(Y), (int)(Mx / k), (int)n, (int)k,
                                          (float)gen_getf(a, "mult", 1.0), (int)x_ld, (int)y_ld,
-                                         (long)(uintptr_t)s));
+                                         (int64_t)(uintptr_t)s));
 }
 
 /* ------------------------------------------------------------------ pool_cols */
@@ -1280,7 +1280,7 @@ extern "C" int gen_rad_pool_cols(const RadArgs* a, RadStream s) {
     if (M <= 0 || My < M) return GEN_NO(RAD_E_SHAPE);
     return enc_status(gen_pool_cols_bf16(gen_addr(X), gen_addr(Y), (int)M, (int)n, (int)k,
                                          (float)gen_getf(a, "mult", 1.0), (int)x_ld, (int)y_ld,
-                                         (long)(uintptr_t)s));
+                                         (int64_t)(uintptr_t)s));
 }
 
 /* ------------------------------------------------------------------ point_fourier */
@@ -1298,7 +1298,7 @@ extern "C" int gen_rad_point_fourier(const RadArgs* a, RadStream s) {
     if (M <= 0 || My < M) return GEN_NO(RAD_E_SHAPE);
     return enc_status(gen_point_fourier_f32(gen_addr(X), gen_addr(Y), (int)M, (int)n, (int)F,
                                            (int)gen_geti_or(a, "pi", 0), (int)x_ld, (int)y_ld,
-                                           (long)(uintptr_t)s));
+                                           (int64_t)(uintptr_t)s));
 }
 
 /* ------------------------------------------------------------------ casts & unary activations */
@@ -1324,7 +1324,7 @@ extern "C" int gen_rad_cast_bf16(const RadArgs* a, RadStream s) {
     if (M <= 0 || Mx < M) return GEN_NO(RAD_E_SHAPE);
     const bool chain = gen_geti_or(a, "chain", 0) != 0 && M <= 64;
     return enc_status(launch_unary_row<U_BF16, float, uint16_t>(
-        gen_addr(x), gen_addr(y), (int)M, (int)n, (int)x_ld, (int)y_ld, (long)(uintptr_t)s, chain));
+        gen_addr(x), gen_addr(y), (int)M, (int)n, (int)x_ld, (int)y_ld, (int64_t)(uintptr_t)s, chain));
 }
 
 extern "C" int gen_rad_relu(const RadArgs* a, RadStream s) {
@@ -1360,7 +1360,7 @@ extern "C" int gen_rad_silu(const RadArgs* a, RadStream s) {
         return enc_status(hip_rc());
     }
     return enc_status(gen_silu_bf16(gen_addr(X), gen_addr(Y), (int)M, (int)n, (int)x_ld, (int)y_ld,
-                                    (long)(uintptr_t)s));
+                                    (int64_t)(uintptr_t)s));
 }
 
 extern "C" int gen_rad_clamp(const RadArgs* a, RadStream s) {
@@ -1376,7 +1376,7 @@ extern "C" int gen_rad_clamp(const RadArgs* a, RadStream s) {
     GEN_NEED(rad_xy_rows(a, X, Y, &M, &n, &x_ld, &y_ld));
     return enc_status(gen_clamp_bf16(gen_addr(X), gen_addr(L), gen_addr(H), L->dtype == RAD_F32,
                                      gen_addr(Y), (int)M, (int)n, (int)x_ld, (int)y_ld,
-                                     (long)(uintptr_t)s));
+                                     (int64_t)(uintptr_t)s));
 }
 
 extern "C" int gen_rad_conv2d(const RadArgs* a, RadStream s) {
@@ -1401,7 +1401,7 @@ extern "C" int gen_rad_conv2d(const RadArgs* a, RadStream s) {
     if (Mx <= 0 || My <= 0) return GEN_NO(RAD_E_SHAPE);
     return enc_status(gen_conv2d_bf16(gen_addr(X), gen_addr(Wt), gen_addr(cu), V ? gen_addr(V) : 0,
                                       B ? gen_addr(B) : 0, gen_addr(Y), (int)My, &g, (int)x_ld,
-                                      (int)y_ld, (long)(uintptr_t)s));
+                                      (int)y_ld, (int64_t)(uintptr_t)s));
 }
 
 extern "C" int gen_rad_conv2d_unfold(const RadArgs* a, RadStream s) {
@@ -1421,7 +1421,7 @@ extern "C" int gen_rad_conv2d_unfold(const RadArgs* a, RadStream s) {
     if (Mx <= 0 || My <= 0 || My % g.Wo) return GEN_NO(RAD_E_SHAPE);
     return enc_status(gen_conv2d_unfold_bf16(gen_addr(X), gen_addr(cu), V ? gen_addr(V) : 0,
                                              gen_addr(Y), (int)(My / g.Wo), &g, (int)x_ld,
-                                             (int)y_ld, (long)(uintptr_t)s));
+                                             (int)y_ld, (int64_t)(uintptr_t)s));
 }
 
 extern "C" int gen_rad_conv1d_dw(const RadArgs* a, RadStream s) {
@@ -1448,7 +1448,7 @@ extern "C" int gen_rad_conv1d_dw(const RadArgs* a, RadStream s) {
     return enc_status(gen_conv1d_dw_bf16(gen_addr(X), gen_addr(Wt), gen_addr(cu), gen_addr(Y),
                                          (int)My, (int)C, (int)K, (int)cdiv,
                                          (int)(gen_numel(cu) - 1), (int)x_ld, (int)y_ld,
-                                         (long)(uintptr_t)s, B ? gen_addr(B) : 0,
+                                         (int64_t)(uintptr_t)s, B ? gen_addr(B) : 0,
                                          B && B->dtype == RAD_F32 ? 1 : 0));
 }
 
@@ -1464,7 +1464,7 @@ extern "C" int gen_rad_rel_sinusoid(const RadArgs* a, RadStream s) {
     if (M <= 0) return GEN_NO(RAD_E_SHAPE);
     const double mt = (double)(float)gen_getf(a, "max_timescale", 10000.0);
     return enc_status(gen_rel_sinusoid_bf16(gen_addr(Y), (int)M, (int)n, mt, (int)y_ld,
-                                            (long)(uintptr_t)s));
+                                            (int64_t)(uintptr_t)s));
 }
 
 extern "C" int gen_rad_seg_sinusoid(const RadArgs* a, RadStream s) {
@@ -1482,7 +1482,7 @@ extern "C" int gen_rad_seg_sinusoid(const RadArgs* a, RadStream s) {
     const double mt = (double)(float)gen_getf(a, "max_timescale", 10000.0);
     return enc_status(gen_seg_sinusoid_bf16(gen_addr(cu), (int)(gen_numel(cu) - 1), gen_addr(Y),
                                             (int)M, (int)n, (int)period, (int)cdiv, mt, (int)y_ld,
-                                            (long)(uintptr_t)s));
+                                            (int64_t)(uintptr_t)s));
 }
 
 extern "C" int gen_rad_attn_local_rel(const RadArgs* a, RadStream s) {
@@ -1523,5 +1523,5 @@ extern "C" int gen_rad_attn_local_rel(const RadArgs* a, RadStream s) {
     g.r_ld = (uint32_t)r_ld; g.o_ld = (uint32_t)o_ld;
     return enc_status(gen_attn_local_rel_bf16(gen_addr(q), gen_addr(k), gen_addr(v), gen_addr(rk),
                                               gen_addr(pds), gen_addr(cu), gen_addr(o), (int)Mo, &g,
-                                              (long)(uintptr_t)s));
+                                              (int64_t)(uintptr_t)s));
 }

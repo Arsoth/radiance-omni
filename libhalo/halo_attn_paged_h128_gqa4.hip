@@ -35,7 +35,7 @@ using std::max;
 // than the three it fits in.
 #define B_OPT  HALO_D_OPT
 
-extern "C" long halo_attn_decode_h128_gqa4_scratch_bytes(const HaloArgs* a) {
+extern "C" int64_t halo_attn_decode_h128_gqa4_scratch_bytes(const HaloArgs* a) {
     return decode_scratch_bytes<B_OPT, 1>(a);
 }
 

@@ -39,13 +39,13 @@ __device__ __forceinline__ float hc_sigmoid(float v) { return 1.0f / (1.0f + exp
 __global__ __launch_bounds__(256) void hc_norm_kernel(const uint16_t* __restrict__ h,
                                                       const float* __restrict__ w,
                                                       uint16_t* __restrict__ N,
-                                                      long n, int hc, long HN, float eps, float wadd) {
+                                                      int64_t n, int hc, int64_t HN, float eps, float wadd) {
     __shared__ float red[8];
-    const long m = (long)blockIdx.x / hc, c = (long)blockIdx.x - m * hc;
+    const int64_t m = (int64_t)blockIdx.x / hc, c = (int64_t)blockIdx.x - m * hc;
     const uint16_t* hr = h + m * HN + c * n;
     const int tid = threadIdx.x;
     float ss = 0.0f;
-    for (long i = tid; i < n; i += 256) {
+    for (int64_t i = tid; i < n; i += 256) {
         const float v = bf16_to_f32(hr[i]);
         ss += v * v;
     }
@@ -63,17 +63,17 @@ __global__ __launch_bounds__(256) void hc_norm_kernel(const uint16_t* __restrict
     __syncthreads();
     const float sc = red[0];
     uint16_t* Nr = N + m * HN + c * n;
-    for (long i = tid; i < n; i += 256)
+    for (int64_t i = tid; i < n; i += 256)
         Nr[i] = f32_to_bf16(bf16_to_f32(hr[i]) * sc * (w[c * n + i] + wadd));
 }
 
 /* ---- decode one stored E4M3 plane to bf16: out[r][k] = e4m3(code) * scale[k / G] -------- */
 __global__ __launch_bounds__(256) void hc_decode_f8_kernel(const uint8_t* __restrict__ src,
                                                            uint16_t* __restrict__ dst,
-                                                           long rows, long K, long G, long ld) {
-    const long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+                                                           int64_t rows, int64_t K, int64_t G, int64_t ld) {
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= rows * (K / 16)) return;
-    const long r = idx / (K / 16), chunk = idx % (K / 16);
+    const int64_t r = idx / (K / 16), chunk = idx % (K / 16);
     const uint8_t* rowp = src + r * ld;
     const float* scales = (const float*)(rowp + K);
     const uint4 raw = *(const uint4*)(rowp + chunk * 16);
@@ -81,7 +81,7 @@ __global__ __launch_bounds__(256) void hc_decode_f8_kernel(const uint8_t* __rest
     uint16_t* out = dst + r * K + chunk * 16;
 #pragma unroll
     for (int e = 0; e < 16; ++e) {
-        const long k = chunk * 16 + e;
+        const int64_t k = chunk * 16 + e;
         const unsigned code = (d[e >> 2] >> (8 * (e & 3))) & 0xffu;
         const float v = halo_fp8::e4m3_pk<false>((uint32_t)code).x;
         out[e] = f32_to_bf16(v * scales[k / G]);
@@ -92,14 +92,14 @@ __global__ __launch_bounds__(256) void hc_decode_f8_kernel(const uint8_t* __rest
 __global__ __launch_bounds__(128) void hc_inj_kernel(const uint16_t* __restrict__ N,
                                                      const uint16_t* __restrict__ injw,
                                                      uint16_t* __restrict__ inj,
-                                                     long HN, int hc, long irow) {
-    const long m = (long)blockIdx.x / hc;
-    const int c = (int)((long)blockIdx.x - m * hc);
+                                                     int64_t HN, int hc, int64_t irow) {
+    const int64_t m = (int64_t)blockIdx.x / hc;
+    const int c = (int)((int64_t)blockIdx.x - m * hc);
     const int lane = threadIdx.x & 31;
-    const uint16_t* wr = injw + (long)c * HN;
+    const uint16_t* wr = injw + (int64_t)c * HN;
     const uint16_t* Nr = N + m * HN;
     float acc = 0.0f;
-    for (long i = lane; i < HN; i += 32)
+    for (int64_t i = lane; i < HN; i += 32)
         acc += bf16_to_f32(Nr[i]) * bf16_to_f32(wr[i]);
 #pragma unroll
     for (int mask = 16; mask; mask >>= 1) acc += __shfl_xor(acc, mask);
@@ -113,13 +113,13 @@ __global__ __launch_bounds__(128) void hc_mix_kernel(const uint16_t* __restrict_
                                                      uint16_t* __restrict__ x,
                                                      uint8_t* __restrict__ q, float* __restrict__ qs,
                                                      uint8_t* __restrict__ rq, float* __restrict__ rs,
-                                                     long n, long HN, int hc, long xrow, long qrow,
-                                                     long srow, int i8) {
+                                                     int64_t n, int64_t HN, int hc, int64_t xrow, int64_t qrow,
+                                                     int64_t srow, int i8) {
     __shared__ float lds[128];
-    const long ng = n >> 7;
-    const long m = (long)blockIdx.x / ng;
-    const long g = (long)blockIdx.x - m * ng;
-    const long base = g << 7;
+    const int64_t ng = n >> 7;
+    const int64_t m = (int64_t)blockIdx.x / ng;
+    const int64_t g = (int64_t)blockIdx.x - m * ng;
+    const int64_t base = g << 7;
     const int j = threadIdx.x;
     float acc = 0.0f;
     for (int c = 0; c < hc; ++c) {
@@ -359,11 +359,11 @@ __device__ __forceinline__ uint32_t hcf_pk(float a, float b) {
 }
 
 /* ---- the norm scales: one block a (row, stream), sc[m][c] = rsqrt(ss/n + eps) ------------ */
-__global__ __launch_bounds__(256) void hcf_stats_kernel(const uint16_t* __restrict__ h, long hrow,
+__global__ __launch_bounds__(256) void hcf_stats_kernel(const uint16_t* __restrict__ h, int64_t hrow,
                                                         float* __restrict__ sc, int n, int hc, float eps) {
     __shared__ float red[8];
     const int m = (int)blockIdx.x / hc, c = (int)blockIdx.x - m * hc, tid = threadIdx.x;
-    const uint4* hr = (const uint4*)(h + (long)m * hrow + (long)c * n);
+    const uint4* hr = (const uint4*)(h + (int64_t)m * hrow + (int64_t)c * n);
     float ss = 0.0f;
     for (int i = tid; i < n / 8; i += 256) {
         const uint4 v = hr[i];
@@ -402,9 +402,9 @@ constexpr int kHcfSubMax = 8;      /* groups a slice at most */
 
 template <int RT, bool BF = false>
 __global__ __launch_bounds__(256) void hcf_down_dec_kernel(
-    const uint16_t* __restrict__ h, long hrow, const float* __restrict__ gain, float wadd,
-    const float* __restrict__ sc, const uint8_t* __restrict__ down, long dld,
-    const uint16_t* __restrict__ injw, float* __restrict__ P, long pslice, int pw,
+    const uint16_t* __restrict__ h, int64_t hrow, const float* __restrict__ gain, float wadd,
+    const float* __restrict__ sc, const uint8_t* __restrict__ down, int64_t dld,
+    const uint16_t* __restrict__ injw, float* __restrict__ P, int64_t pslice, int pw,
     int rows, int n, int hc, int HN, int lr) {
     constexpr int NP = kHcfSub + 8, NB = RT * 16 * NP;
     constexpr int LB = (2 * NB * 2 > 8 * RT * 8 * 32 * 4) ? 2 * NB * 2 : 8 * RT * 8 * 32 * 4;
@@ -413,7 +413,7 @@ __global__ __launch_bounds__(256) void hcf_down_dec_kernel(
     const int ct = blockIdx.x, s = blockIdx.y;
     const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, col = lane & 15;
     const int sps = HN / kHcfSub / (int)gridDim.y, sub0 = s * sps;
-    const uint8_t* wrow = down + (long)(ct * 16 + col) * dld;
+    const uint8_t* wrow = down + (int64_t)(ct * 16 + col) * dld;
     const float* wsc = (const float*)(wrow + HN);
 
     typedef typename HcfFrag<BF>::t frag_t;
@@ -423,12 +423,12 @@ __global__ __launch_bounds__(256) void hcf_down_dec_kernel(
     for (int i = 0; i < kHcfSubMax; ++i)
         if (i < sps) {
             if constexpr (BF) {                    /* sixteen bf16 weights, no scale */
-                const uint4* wp = (const uint4*)(wrow + ((long)(sub0 + i) * kHcfSub + wave * 16) * 2);
+                const uint4* wp = (const uint4*)(wrow + ((int64_t)(sub0 + i) * kHcfSub + wave * 16) * 2);
                 cw[i] = wp[0];
                 cw2[i] = wp[1];
                 cs[i] = 1.0f;
             } else {
-                cw[i] = *(const uint4*)(wrow + (long)(sub0 + i) * kHcfSub + wave * 16);
+                cw[i] = *(const uint4*)(wrow + (int64_t)(sub0 + i) * kHcfSub + wave * 16);
                 cs[i] = wsc[sub0 + i] * 256.0f;
             }
         }
@@ -448,7 +448,7 @@ __global__ __launch_bounds__(256) void hcf_down_dec_kernel(
     for (int i = 0; i < kHcfSubMax; ++i) {
         if (i >= sps) break;
         uint16_t* nb = Nb + (i & 1) * NB;
-        const long k0 = (long)(sub0 + i) * kHcfSub + sk;
+        const int64_t k0 = (int64_t)(sub0 + i) * kHcfSub + sk;
         const int c = (int)(k0 / n);
         const float4 g0 = *(const float4*)(gain + k0), g1 = *(const float4*)(gain + k0 + 4);
         const float gg[8] = { g0.x + wadd, g0.y + wadd, g0.z + wadd, g0.w + wadd,
@@ -459,7 +459,7 @@ __global__ __launch_bounds__(256) void hcf_down_dec_kernel(
             uint32_t ad[4] = { 0u, 0u, 0u, 0u };
             if (HCF_EXP_NOH == 0 && m < rows) {
                 const float sm = sc[m * kHcfMaxHc + c];
-                const uint4 hv = *(const uint4*)(h + (long)m * hrow + k0);
+                const uint4 hv = *(const uint4*)(h + (int64_t)m * hrow + k0);
                 const uint32_t hw[4] = { hv.x, hv.y, hv.z, hv.w };
                 float nv[8];
 #pragma unroll
@@ -470,7 +470,7 @@ __global__ __launch_bounds__(256) void hcf_down_dec_kernel(
                 }
                 if (doinj)
                     for (int cc = 0; cc < hc; ++cc) {
-                        const uint4 iv = *(const uint4*)(injw + (long)cc * HN + k0);
+                        const uint4 iv = *(const uint4*)(injw + (int64_t)cc * HN + k0);
                         const uint32_t iw[4] = { iv.x, iv.y, iv.z, iv.w };
                         float t = ip[p][cc];
 #pragma unroll
@@ -508,7 +508,7 @@ __global__ __launch_bounds__(256) void hcf_down_dec_kernel(
         }
     }
 
-    float* Ps = P + (long)s * pslice;
+    float* Ps = P + (int64_t)s * pslice;
     if (doinj)
 #pragma unroll
         for (int p = 0; p < RT; ++p)
@@ -519,7 +519,7 @@ __global__ __launch_bounds__(256) void hcf_down_dec_kernel(
                 v += __shfl_xor(v, 2);
                 v += __shfl_xor(v, 1);
                 const int m = sr + 16 * p;
-                if ((tid & 15) == 0 && m < rows) Ps[(long)m * pw + lr + cc] = v;
+                if ((tid & 15) == 0 && m < rows) Ps[(int64_t)m * pw + lr + cc] = v;
             }
     __syncthreads();
     float* red = (float*)lds;                      /* [8][RT][8][32], over the N buffers */
@@ -536,7 +536,7 @@ __global__ __launch_bounds__(256) void hcf_down_dec_kernel(
 #pragma unroll
         for (int w = 1; w < 8; ++w) v += red[((w * RT + p) * 8 + e) * 32 + ln];
         const int m = p * 16 + accRow(ln, e);
-        if (m < rows) Ps[(long)m * pw + ct * 16 + (ln & 15)] = v;
+        if (m < rows) Ps[(int64_t)m * pw + ct * 16 + (ln & 15)] = v;
     }
 }
 
@@ -562,21 +562,21 @@ __global__ __launch_bounds__(256) void hcf_down_dec_kernel(
 template <class CH = HaloUnchained>
 __global__ __launch_bounds__(256) void hc_wread_write_kernel(
     const uint16_t* __restrict__ y, const uint16_t* __restrict__ inj_prev,
-    uint16_t* __restrict__ h, long rows, long n, int hc, long yrow, long iprow, long hrow) {
+    uint16_t* __restrict__ h, int64_t rows, int64_t n, int hc, int64_t yrow, int64_t iprow, int64_t hrow) {
     if (CH::on) halo_chain_wait();
-    const long blocks = (n + 255) / 256;
-    const long r  = (long)blockIdx.x / blocks;
-    const long bx = (long)blockIdx.x - r * blocks;
+    const int64_t blocks = (n + 255) / 256;
+    const int64_t r  = (int64_t)blockIdx.x / blocks;
+    const int64_t bx = (int64_t)blockIdx.x - r * blocks;
     if (r < rows) {
         __shared__ float s_g[8];
         if ((int)threadIdx.x < hc) s_g[threadIdx.x] = bf2f(inj_prev[r * iprow + threadIdx.x]);
         __syncthreads();
         const uint16_t* yp = y + r * yrow;
         uint16_t* hp = h + r * hrow;
-        for (long i = bx * 256 + threadIdx.x; i < n; i += blocks * 256) {
+        for (int64_t i = bx * 256 + threadIdx.x; i < n; i += blocks * 256) {
             const float v = bf2f(yp[i]);
             for (int c = 0; c < hc; ++c) {
-                uint16_t* p = hp + (long)c * n + i;
+                uint16_t* p = hp + (int64_t)c * n + i;
                 *p = f2bf(bf2f(*p) + s_g[c] * v);
             }
         }
@@ -591,29 +591,29 @@ static int launch_hc_wread_write(hipStream_t st, const uint16_t* y, const uint16
     if (total_wg > 0x7fffffffu) return HALO_NO(RAD_E_SHAPE);
     if (chain)
         hc_wread_write_kernel<r4dchain><<<dim3((unsigned)total_wg), 256, 0, st>>>(
-            y, inj_prev, h, (long)rows, (long)n, (int)hc, (long)yrow, (long)iprow, (long)hrow);
+            y, inj_prev, h, (int64_t)rows, (int64_t)n, (int)hc, (int64_t)yrow, (int64_t)iprow, (int64_t)hrow);
     else
         hc_wread_write_kernel<HaloUnchained><<<dim3((unsigned)total_wg), 256, 0, st>>>(
-            y, inj_prev, h, (long)rows, (long)n, (int)hc, (long)yrow, (long)iprow, (long)hrow);
+            y, inj_prev, h, (int64_t)rows, (int64_t)n, (int)hc, (int64_t)yrow, (int64_t)iprow, (int64_t)hrow);
     return hipGetLastError() == hipSuccess ? RAD_OK : HALO_NO(RAD_E_DEVICE);
 }
 
 template <int HC, bool BF, bool WR = false>
 __device__ __forceinline__ void hcf_normdec_kernel_body(
-    uint16_t* __restrict__ h, long hrow, const float* __restrict__ gain, float wadd,
+    uint16_t* __restrict__ h, int64_t hrow, const float* __restrict__ gain, float wadd,
     const uint16_t* __restrict__ injw, float* __restrict__ sc, uint16_t* __restrict__ Nf,
-    uint16_t* __restrict__ inj, long irow, int n, float eps,
-    const uint16_t* __restrict__ y_prev = nullptr, long yrow = 0,
-    const uint16_t* __restrict__ inj_prev = nullptr, long iprow = 0) {
+    uint16_t* __restrict__ inj, int64_t irow, int n, float eps,
+    const uint16_t* __restrict__ y_prev = nullptr, int64_t yrow = 0,
+    const uint16_t* __restrict__ inj_prev = nullptr, int64_t iprow = 0) {
     constexpr int HN_CH = 2;                       /* chunks a thread: n / 8 <= 512 */
     __shared__ float red[HC][8];
     __shared__ float ired[HC][HC][8];
     const int m = blockIdx.x, tid = threadIdx.x, c = tid >> 8, v = tid & 255;
     const int lane = tid & 31, wv = v >> 5;
     const int HN = HC * n, nch = n / 8;
-    uint16_t* hr = h + (long)m * hrow + (long)c * n;
-    const uint16_t* yr = WR ? (y_prev + (long)m * yrow) : nullptr;
-    const float gp = WR ? bf16_to_f32(inj_prev[(long)m * iprow + c]) : 0.0f;
+    uint16_t* hr = h + (int64_t)m * hrow + (int64_t)c * n;
+    const uint16_t* yr = WR ? (y_prev + (int64_t)m * yrow) : nullptr;
+    const float gp = WR ? bf16_to_f32(inj_prev[(int64_t)m * iprow + c]) : 0.0f;
     uint4 hv[HN_CH];
     uint4 yv[HN_CH];
     float4 g0[HN_CH], g1[HN_CH];
@@ -622,7 +622,7 @@ __device__ __forceinline__ void hcf_normdec_kernel_body(
     for (int j = 0; j < HN_CH; ++j) {
         const int i = v + 256 * j;
         const int ic = i < nch ? i : 0;
-        const long k0 = (long)c * n + ic * 8;
+        const int64_t k0 = (int64_t)c * n + ic * 8;
         if constexpr (WR) {
             if (i < nch) {
                 hv[j] = *(const uint4*)(hr + i * 8);
@@ -635,7 +635,7 @@ __device__ __forceinline__ void hcf_normdec_kernel_body(
         g1[j] = *(const float4*)(gain + k0 + 4);
         if (injw)
 #pragma unroll
-            for (int cc = 0; cc < HC; ++cc) iv[j][cc] = *(const uint4*)(injw + (long)cc * HN + k0);
+            for (int cc = 0; cc < HC; ++cc) iv[j][cc] = *(const uint4*)(injw + (int64_t)cc * HN + k0);
     }
     float ss = 0.0f;
 #pragma unroll
@@ -676,7 +676,7 @@ __device__ __forceinline__ void hcf_normdec_kernel_body(
     for (int j = 0; j < HN_CH; ++j) {
         const int i = v + 256 * j;
         if (i >= nch) break;
-        const long k0 = (long)c * n + i * 8;
+        const int64_t k0 = (int64_t)c * n + i * 8;
         const uint32_t hw[4] = { hv[j].x, hv[j].y, hv[j].z, hv[j].w };
         const float gg[8] = { g0[j].x + wadd, g0[j].y + wadd, g0[j].z + wadd, g0[j].w + wadd,
                               g1[j].x + wadd, g1[j].y + wadd, g1[j].z + wadd, g1[j].w + wadd };
@@ -688,7 +688,7 @@ __device__ __forceinline__ void hcf_normdec_kernel_body(
             nv[2 * e + 1] = hcf_n(hw[e] >> 16, sm, gg[2 * e + 1]);
             ad[e] = hcf_pk<BF>(nv[2 * e], nv[2 * e + 1]);
         }
-        *(uint4*)(Nf + (long)m * HN + k0) = make_uint4(ad[0], ad[1], ad[2], ad[3]);
+        *(uint4*)(Nf + (int64_t)m * HN + k0) = make_uint4(ad[0], ad[1], ad[2], ad[3]);
         if (injw)
 #pragma unroll
             for (int cc = 0; cc < HC; ++cc) {
@@ -716,7 +716,7 @@ __device__ __forceinline__ void hcf_normdec_kernel_body(
         for (int cs = 0; cs < HC; ++cs)
 #pragma unroll
             for (int i = 0; i < 8; ++i) u += ired[tid][cs][i];
-        inj[(long)m * irow + tid] = f32_to_bf16(2.0f * hcf_sigmoid(u * (1.0f / (float)HC)));
+        inj[(int64_t)m * irow + tid] = f32_to_bf16(2.0f * hcf_sigmoid(u * (1.0f / (float)HC)));
     }
 }
 
@@ -724,11 +724,11 @@ __device__ __forceinline__ void hcf_normdec_kernel_body(
 template <int HC, class CH = HaloUnchained, bool BF = false, bool WR = false>
 __global__ __launch_bounds__(HC * 256)
 void hcf_normdec_kernel(
-    uint16_t* __restrict__ h, long hrow, const float* __restrict__ gain, float wadd,
+    uint16_t* __restrict__ h, int64_t hrow, const float* __restrict__ gain, float wadd,
     const uint16_t* __restrict__ injw, float* __restrict__ sc, uint16_t* __restrict__ Nf,
-    uint16_t* __restrict__ inj, long irow, int n, float eps,
-    const uint16_t* __restrict__ y_prev = nullptr, long yrow = 0,
-    const uint16_t* __restrict__ inj_prev = nullptr, long iprow = 0) {
+    uint16_t* __restrict__ inj, int64_t irow, int n, float eps,
+    const uint16_t* __restrict__ y_prev = nullptr, int64_t yrow = 0,
+    const uint16_t* __restrict__ inj_prev = nullptr, int64_t iprow = 0) {
     if (CH::on) halo_chain_wait();
     hcf_normdec_kernel_body<HC, BF, WR>(h, hrow, gain, wadd, injw, sc, Nf, inj, irow, n, eps,
                                         y_prev, yrow, inj_prev, iprow);
@@ -737,8 +737,8 @@ void hcf_normdec_kernel(
 
 template <int SPS, bool BF>
 __device__ __forceinline__ void hcf_down_dec1_kernel_body(
-    const uint16_t* __restrict__ Nf, const uint8_t* __restrict__ down, long dld,
-    float* __restrict__ P, long pslice, int pw, int rows, int HN) {
+    const uint16_t* __restrict__ Nf, const uint8_t* __restrict__ down, int64_t dld,
+    float* __restrict__ P, int64_t pslice, int pw, int rows, int HN) {
     __shared__ __attribute__((aligned(16))) float red[8 * 8 * 32];
     /* The K slice on x: consecutive blocks read consecutive spans of the same rows. With the
      * column tile there they read one span of rows a power of two apart (bf16 rows are HN * 2
@@ -746,10 +746,10 @@ __device__ __forceinline__ void hcf_down_dec1_kernel_body(
     const int ct = blockIdx.y, s = blockIdx.x;
     const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, col = lane & 15;
     const int sub0 = s * SPS;
-    const uint8_t* wrow = down + (long)(ct * 16 + col) * dld;
+    const uint8_t* wrow = down + (int64_t)(ct * 16 + col) * dld;
     const float* wsc = (const float*)(wrow + HN);
     const bool live = col < rows;
-    const uint16_t* np = Nf + (long)(live ? col : 0) * HN;
+    const uint16_t* np = Nf + (int64_t)(live ? col : 0) * HN;
 
     /* bf16: wave w takes the slice's k from w * SPS * 16 on, sixteen a step, so the span of a row
      * a wave reads is contiguous (SPS * 32 bytes), where the waves sixteen k apart left each load
@@ -760,8 +760,8 @@ __device__ __forceinline__ void hcf_down_dec1_kernel_body(
     float cs[SPS];
 #pragma unroll
     for (int i = 0; i < SPS; ++i) {
-        const long k = BF ? (long)sub0 * kHcfSub + (wave * SPS + i) * 16
-                          : (long)(sub0 + i) * kHcfSub + wave * 16;
+        const int64_t k = BF ? (int64_t)sub0 * kHcfSub + (wave * SPS + i) * 16
+                          : (int64_t)(sub0 + i) * kHcfSub + wave * 16;
         if constexpr (BF) {                        /* sixteen bf16 weights, no scale */
             const uint4* wp = (const uint4*)(wrow + k * 2);
             cw[i] = wp[0];
@@ -798,14 +798,14 @@ __device__ __forceinline__ void hcf_down_dec1_kernel_body(
 #pragma unroll
     for (int e = 0; e < 8; ++e) red[(wave * 8 + e) * 32 + lane] = acc[e];
     __syncthreads();
-    float* Ps = P + (long)s * pslice;
+    float* Ps = P + (int64_t)s * pslice;
     {
         const int e = (tid / 32) & 7, ln = tid & 31;
         float v = red[(0 * 8 + e) * 32 + ln];
 #pragma unroll
         for (int w = 1; w < 8; ++w) v += red[(w * 8 + e) * 32 + ln];
         const int m = accRow(ln, e);
-        if (m < rows) Ps[(long)m * pw + ct * 16 + (ln & 15)] = v;
+        if (m < rows) Ps[(int64_t)m * pw + ct * 16 + (ln & 15)] = v;
     }
 }
 
@@ -826,20 +826,20 @@ __device__ __forceinline__ float hcf_fdot2_8(const uint32_t bd[8], uint4 a0, uin
  * width-128 Hadamard twin `rq` (int8 or E4M3). */
 template <int HC>
 __device__ __forceinline__ void hcf_mix_epilogue(
-    const uint16_t* __restrict__ sg_row, const uint16_t* __restrict__ h, long hrow,
+    const uint16_t* __restrict__ sg_row, const uint16_t* __restrict__ h, int64_t hrow,
     const float* __restrict__ gain, float wadd, const float* __restrict__ sc,
-    uint16_t* __restrict__ x, long xrow, uint8_t* __restrict__ q, float* __restrict__ qs,
-    long qrow, long srow, uint8_t* __restrict__ rq, float* __restrict__ rs,
-    long rqrow, long rsrow, int m, int g, int n, int lane, int i8) {
+    uint16_t* __restrict__ x, int64_t xrow, uint8_t* __restrict__ q, float* __restrict__ qs,
+    int64_t qrow, int64_t srow, uint8_t* __restrict__ rq, float* __restrict__ rs,
+    int64_t rqrow, int64_t rsrow, int m, int g, int n, int lane, int i8) {
     constexpr float inv_hc = 1.0f / (float)HC;
     const int i0 = lane * 4;
-    const long gc = (long)g * 128 + i0;
+    const int64_t gc = (int64_t)g * 128 + i0;
     float ax[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 #pragma unroll
     for (int c = 0; c < HC; ++c) {
         const float sm = sc[m * kHcfMaxHc + c];
-        const long kb = (long)c * n + gc;
-        const uint2 hv = *(const uint2*)(h + (long)m * hrow + kb);
+        const int64_t kb = (int64_t)c * n + gc;
+        const uint2 hv = *(const uint2*)(h + (int64_t)m * hrow + kb);
         const float4 gv = *(const float4*)(gain + kb);
         const uint2 sv = *(const uint2*)(sg_row + c * 128 + i0);
         const uint32_t hw[2] = { hv.x, hv.y }, sw[2] = { sv.x, sv.y };
@@ -858,7 +858,7 @@ __device__ __forceinline__ void hcf_mix_epilogue(
         xb[e] = f32_to_bf16(ax[e] * inv_hc);
         xf[e] = bf16_to_f32(xb[e]);
     }
-    *(uint2*)(x + (long)m * xrow + gc) =
+    *(uint2*)(x + (int64_t)m * xrow + gc) =
         make_uint2((uint32_t)xb[0] | ((uint32_t)xb[1] << 16),
                    (uint32_t)xb[2] | ((uint32_t)xb[3] << 16));
     if (!q && !rq) return;
@@ -869,7 +869,7 @@ __device__ __forceinline__ void hcf_mix_epilogue(
         uint32_t qw = 0u;
         if (i8) {
             const float s8 = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
-            if (lane == 0) qs[(long)m * srow + g] = s8;
+            if (lane == 0) qs[(int64_t)m * srow + g] = s8;
             const float inv = 1.0f / s8;
 #pragma unroll
             for (int e = 0; e < 4; ++e)
@@ -877,13 +877,13 @@ __device__ __forceinline__ void hcf_mix_epilogue(
                       << (8 * e);
         } else {
             const float s8 = am > 0.0f ? am * (1.0f / 448.0f) : 1.0f;
-            if (lane == 0) qs[(long)m * srow + g] = s8;
+            if (lane == 0) qs[(int64_t)m * srow + g] = s8;
             const float inv = 1.0f / s8;
 #pragma unroll
             for (int e = 0; e < 4; ++e)
                 qw |= halo_fp8::f32_to_e4m3(fminf(fmaxf(xf[e] * inv, -448.0f), 448.0f)) << (8 * e);
         }
-        *(uint32_t*)(q + (long)m * qrow + gc) = qw;
+        *(uint32_t*)(q + (int64_t)m * qrow + gc) = qw;
     }
     if (!rq) return;
     float r[4] = { xf[0], xf[1], xf[2], xf[3] };
@@ -907,7 +907,7 @@ __device__ __forceinline__ void hcf_mix_epilogue(
     for (int mask = 16; mask; mask >>= 1) ra = fmaxf(ra, __shfl_xor(ra, mask));
     /* the plain twin's code: int8 (libr4d's hc_rot_group<true>) or E4M3 */
     const float rsc = ra > 0.0f ? ra * (1.0f / (i8 ? 127.0f : 448.0f)) : 1.0f;
-    if (lane == 0) rs[(long)m * rsrow + g] = rsc;
+    if (lane == 0) rs[(int64_t)m * rsrow + g] = rsc;
     const float rinv = 1.0f / rsc;
     uint32_t rw = 0u;
 #pragma unroll
@@ -915,7 +915,7 @@ __device__ __forceinline__ void hcf_mix_epilogue(
         rw |= (i8 ? (uint32_t)(uint8_t)(int8_t)(int)rintf(fminf(fmaxf(r[e] * rinv, -127.0f), 127.0f))
                   : halo_fp8::f32_to_e4m3(fminf(fmaxf(r[e] * rinv, -448.0f), 448.0f)))
               << (8 * e);
-    *(uint32_t*)(rq + (long)m * rqrow + gc) = rw;
+    *(uint32_t*)(rq + (int64_t)m * rqrow + gc) = rw;
 }
 
 /* E4M3 down decode GEMV for rows <= 4: NS slices across HN (8 at Qwen4 -> 128 blocks total),
@@ -924,8 +924,8 @@ __device__ __forceinline__ void hcf_mix_epilogue(
  * overlapped with D=2 weight prefetches behind lds_barrier(). Zero __syncthreads() and zero red LDS. */
 template <int MR, int SPS>
 __device__ __forceinline__ void hcf_down_dec1_gemv_body(
-    const uint16_t* __restrict__ Nf, const uint8_t* __restrict__ down, long dld,
-    float* __restrict__ P, long pslice, int pw, int rows, int HN) {
+    const uint16_t* __restrict__ Nf, const uint8_t* __restrict__ down, int64_t dld,
+    float* __restrict__ P, int64_t pslice, int pw, int rows, int HN) {
     constexpr int kSliceK = SPS * kHcfSub;
     constexpr int kV4PerRow = kSliceK / 8;
     __shared__ __attribute__((aligned(16))) uint4 s_nf[MR][kV4PerRow];
@@ -937,7 +937,7 @@ __device__ __forceinline__ void hcf_down_dec1_gemv_body(
     /* Stage Nf[0..rows-1, kbase..kbase+kSliceK-1] into LDS using 16-byte global loads. */
     for (int m = 0; m < MR; ++m) {
         if (m >= rows) break;
-        const uint16_t* nsrc = Nf + (long)m * HN + kbase;
+        const uint16_t* nsrc = Nf + (int64_t)m * HN + kbase;
         for (int i = tid; i < kV4PerRow; i += 128) {
             const hcf_v4u v = halo_ldg((const hcf_v4u*)(nsrc + i * 8));
             s_nf[m][i] = make_uint4(v[0], v[1], v[2], v[3]);
@@ -945,7 +945,7 @@ __device__ __forceinline__ void hcf_down_dec1_gemv_body(
     }
 
     const int row = ct * 16 + wave * 4 + g_id;
-    const uint8_t* wrow = down + (long)row * dld;
+    const uint8_t* wrow = down + (int64_t)row * dld;
     const float* wsc = (const float*)(wrow + HN);
     const int rot = (ct + wave + g_id) % SPS;
     auto gmap = [&](int i) { const int q = i + rot; return q < SPS ? q : q - SPS; };
@@ -987,7 +987,7 @@ __device__ __forceinline__ void hcf_down_dec1_gemv_body(
         }
     }
 
-    float* Ps = P + (long)s * pslice;
+    float* Ps = P + (int64_t)s * pslice;
 #pragma unroll
     for (int m = 0; m < MR; ++m) {
         if (m >= rows) break;
@@ -995,15 +995,15 @@ __device__ __forceinline__ void hcf_down_dec1_gemv_body(
         v += halo_xor_lane<4>(v);
         v += halo_xor_lane<2>(v);
         v += halo_xor_lane<1>(v);
-        if (p == 0) Ps[(long)m * pw + row] = v;
+        if (p == 0) Ps[(int64_t)m * pw + row] = v;
     }
 }
 
 template <int MR, int SPS, class CH = HaloUnchained>
 __global__ __launch_bounds__(128)
 void hcf_down_dec1_gemv_kernel(
-    const uint16_t* __restrict__ Nf, const uint8_t* __restrict__ down, long dld,
-    float* __restrict__ P, long pslice, int pw, int rows, int HN) {
+    const uint16_t* __restrict__ Nf, const uint8_t* __restrict__ down, int64_t dld,
+    float* __restrict__ P, int64_t pslice, int pw, int rows, int HN) {
     if (CH::on) halo_chain_wait();
     hcf_down_dec1_gemv_body<MR, SPS>(Nf, down, dld, P, pslice, pw, rows, HN);
     if (CH::on) halo_chain_done();
@@ -1015,12 +1015,12 @@ void hcf_down_dec1_gemv_kernel(
  * zero __syncthreads(). All 4 streams are issued upfront before forming d in LDS (512 B at MR=1). */
 template <int MR>
 __device__ __forceinline__ void hcf_upmix_gemv_body(
-    const float* __restrict__ P, long pslice, int pw, int ns,
-    const uint8_t* __restrict__ up, long uld,
-    const uint16_t* __restrict__ h, long hrow, const float* __restrict__ gain,
-    float wadd, const float* __restrict__ sc, uint16_t* __restrict__ x, long xrow,
-    uint8_t* __restrict__ q, float* __restrict__ qs, long qrow, long srow,
-    uint8_t* __restrict__ rq, float* __restrict__ rs, long rqrow, long rsrow,
+    const float* __restrict__ P, int64_t pslice, int pw, int ns,
+    const uint8_t* __restrict__ up, int64_t uld,
+    const uint16_t* __restrict__ h, int64_t hrow, const float* __restrict__ gain,
+    float wadd, const float* __restrict__ sc, uint16_t* __restrict__ x, int64_t xrow,
+    uint8_t* __restrict__ q, float* __restrict__ qs, int64_t qrow, int64_t srow,
+    uint8_t* __restrict__ rq, float* __restrict__ rs, int64_t rqrow, int64_t rsrow,
     int rows, int n, int i8) {
     constexpr int HC = 4, LR = 256, HC128 = HC * 128;
     constexpr float inv_hc = 0.25f;
@@ -1037,12 +1037,12 @@ __device__ __forceinline__ void hcf_upmix_gemv_body(
     const bool do_d = tid < rows * 32;
     if (do_d) {
         const int m = tid >> 5, idx8 = tid & 31, jj = idx8 * 8;
-        const float* pp = P + (long)m * pw + jj;
+        const float* pp = P + (int64_t)m * pw + jj;
         float4 p0[8], p1[8];
 #pragma unroll
         for (int s = 0; s < 8; ++s) {
             const bool ok = s < ns;
-            const long off = (long)(ok ? s : 0) * pslice;
+            const int64_t off = (int64_t)(ok ? s : 0) * pslice;
             p0[s] = ok ? halo_ldg((const float4*)(pp + off)) : make_float4(0.f, 0.f, 0.f, 0.f);
             p1[s] = ok ? halo_ldg((const float4*)(pp + off + 4)) : make_float4(0.f, 0.f, 0.f, 0.f);
         }
@@ -1053,8 +1053,8 @@ __device__ __forceinline__ void hcf_upmix_gemv_body(
             vp[4] += p1[s].x; vp[5] += p1[s].y; vp[6] += p1[s].z; vp[7] += p1[s].w;
         }
         for (int s = 8; s < ns; ++s) {
-            const float4 t0 = halo_ldg((const float4*)(pp + (long)s * pslice));
-            const float4 t1 = halo_ldg((const float4*)(pp + (long)s * pslice + 4));
+            const float4 t0 = halo_ldg((const float4*)(pp + (int64_t)s * pslice));
+            const float4 t1 = halo_ldg((const float4*)(pp + (int64_t)s * pslice + 4));
             vp[0] += t0.x; vp[1] += t0.y; vp[2] += t0.z; vp[3] += t0.w;
             vp[4] += t1.x; vp[5] += t1.y; vp[6] += t1.z; vp[7] += t1.w;
         }
@@ -1067,7 +1067,7 @@ __device__ __forceinline__ void hcf_upmix_gemv_body(
 #pragma unroll
     for (int k = 0; k < HC; ++k) {
         const int c = (k + g) & 3;
-        const uint8_t* rp = up + ((long)c * n + (long)g * 128 + col_g) * uld;
+        const uint8_t* rp = up + ((int64_t)c * n + (int64_t)g * 128 + col_g) * uld;
         w0[k] = halo_ldg((const hcf_v4u*)(rp + p * 32));
         w1[k] = halo_ldg((const hcf_v4u*)(rp + p * 32 + 16));
         wsc[k] = halo_ldg((const float*)(rp + LR) + (p >> 1));
@@ -1136,12 +1136,12 @@ __device__ __forceinline__ void hcf_upmix_gemv_body(
 template <int MR, class CH = HaloUnchained>
 __global__ __launch_bounds__(1024)
 void hcf_upmix_gemv_kernel(
-    const float* __restrict__ P, long pslice, int pw, int ns,
-    const uint8_t* __restrict__ up, long uld,
-    const uint16_t* __restrict__ h, long hrow, const float* __restrict__ gain,
-    float wadd, const float* __restrict__ sc, uint16_t* __restrict__ x, long xrow,
-    uint8_t* __restrict__ q, float* __restrict__ qs, long qrow, long srow,
-    uint8_t* __restrict__ rq, float* __restrict__ rs, long rqrow, long rsrow,
+    const float* __restrict__ P, int64_t pslice, int pw, int ns,
+    const uint8_t* __restrict__ up, int64_t uld,
+    const uint16_t* __restrict__ h, int64_t hrow, const float* __restrict__ gain,
+    float wadd, const float* __restrict__ sc, uint16_t* __restrict__ x, int64_t xrow,
+    uint8_t* __restrict__ q, float* __restrict__ qs, int64_t qrow, int64_t srow,
+    uint8_t* __restrict__ rq, float* __restrict__ rs, int64_t rqrow, int64_t rsrow,
     int rows, int n, int i8) {
     if (CH::on) halo_chain_wait();
     hcf_upmix_gemv_body<MR>(P, pslice, pw, ns, up, uld, h, hrow, gain, wadd, sc, x, xrow,
@@ -1153,8 +1153,8 @@ void hcf_upmix_gemv_kernel(
 template <int SPS, class CH = HaloUnchained, bool BF = false>
 __global__ __launch_bounds__(256)
 void hcf_down_dec1_kernel(
-    const uint16_t* __restrict__ Nf, const uint8_t* __restrict__ down, long dld,
-    float* __restrict__ P, long pslice, int pw, int rows, int HN) {
+    const uint16_t* __restrict__ Nf, const uint8_t* __restrict__ down, int64_t dld,
+    float* __restrict__ P, int64_t pslice, int pw, int rows, int HN) {
     if (CH::on) halo_chain_wait();
     hcf_down_dec1_kernel_body<SPS, BF>(Nf, down, dld, P, pslice, pw, rows, HN);
     if (CH::on) halo_chain_done();
@@ -1173,9 +1173,9 @@ void hcf_down_dec1_kernel(
  * wave-a-row form of hcf_stats_kernel itself measured no faster (both run near DRAM speed). */
 template <int LR, bool BF = false>
 __global__ __launch_bounds__(256) void hcf_down_pf_kernel(
-    const uint16_t* __restrict__ h, long hrow, const float* __restrict__ gain, float wadd,
-    const float* __restrict__ sc, const uint8_t* __restrict__ down, long dld,
-    const uint16_t* __restrict__ injw, float* __restrict__ P, long pslice, int pw,
+    const uint16_t* __restrict__ h, int64_t hrow, const float* __restrict__ gain, float wadd,
+    const float* __restrict__ sc, const uint8_t* __restrict__ down, int64_t dld,
+    const uint16_t* __restrict__ injw, float* __restrict__ P, int64_t pslice, int pw,
     int rows, int n, int hc, int HN, int lr) {
     constexpr int KT = 64, AP = KT + 8, BP = KT + 8;       /* k tile; LDS pitches (halves) */
     constexpr int TPW = LR / 64;                           /* column tiles a wave */
@@ -1186,13 +1186,13 @@ __global__ __launch_bounds__(256) void hcf_down_pf_kernel(
     const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, col = lane & 15;
     const int sw = __builtin_amdgcn_readfirstlane(wave);
     const int rp = sw & 1, cb = sw >> 1;                   /* row tiles 2rp, 2rp+1; col tiles cb*TPW.. */
-    const long kc = (long)c * n;
+    const int64_t kc = (int64_t)c * n;
 
     /* Staging: wave w takes sixteen k (w%4) of rows (w/4)*32 + lane, so its gains and inject
      * weights are wave-uniform and come through the scalar cache. */
     const int ar = (sw >> 2) * 32 + lane, ak = (sw & 3) * 16, am = m0 + ar;
     const bool arow = am < rows;
-    const uint16_t* ahp = h + (long)(arow ? am : 0) * hrow + kc + ak;
+    const uint16_t* ahp = h + (int64_t)(arow ? am : 0) * hrow + kc + ak;
     const float* agp = gain + kc + ak;
     const int last = LR * (KT / 16) - 1;
 
@@ -1212,7 +1212,7 @@ __global__ __launch_bounds__(256) void hcf_down_pf_kernel(
         rh1 = arow ? *(const halo_u32x4*)(ahp + k0 + 8) : (halo_u32x4)0u;                          \
         for (int i = 0; i < NBC; ++i) {                                                            \
             const int qd = min(tid + 256 * i, last);                                               \
-            const uint8_t* rowp = down + (long)(qd >> 2) * dld;                                    \
+            const uint8_t* rowp = down + (int64_t)(qd >> 2) * dld;                                    \
             if constexpr (BF) {                                                                    \
                 const halo_u32x4* wp = (const halo_u32x4*)(rowp + (kc + k0 + (qd & 3) * 16) * 2);  \
                 rb[i] = wp[0];                                                                     \
@@ -1257,7 +1257,7 @@ __global__ __launch_bounds__(256) void hcf_down_pf_kernel(
                 for (int cc = 0; cc < kHcfMaxHc; ++cc)
                     if (cc < hc) {
                         /* injw is small and stays in L2; loaded here rather than prefetched. */
-                        const uint16_t* ipp = injw + (long)cc * HN + kc + kx + ak;
+                        const uint16_t* ipp = injw + (int64_t)cc * HN + kc + kx + ak;
                         const halo_u32x4 i0 = ((const halo_u32x4*)ipp)[0], i1 = ((const halo_u32x4*)ipp)[1];
                         const uint32_t iw[8] = { i0.x, i0.y, i0.z, i0.w, i1.x, i1.y, i1.z, i1.w };
                         float t = ip[cc];
@@ -1313,7 +1313,7 @@ __global__ __launch_bounds__(256) void hcf_down_pf_kernel(
     }
 #undef HCF_PFLOAD
 
-    float* Ps = P + (long)c * pslice;
+    float* Ps = P + (int64_t)c * pslice;
 #pragma unroll
     for (int r2 = 0; r2 < 2; ++r2)
 #pragma unroll
@@ -1322,7 +1322,7 @@ __global__ __launch_bounds__(256) void hcf_down_pf_kernel(
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
                 const int m = m0 + (2 * rp + r2) * 16 + accRow(lane, e);
-                if (m < rows) Ps[(long)m * pw + ct * 16 + col] = acc[r2][i][e];
+                if (m < rows) Ps[(int64_t)m * pw + ct * 16 + col] = acc[r2][i][e];
             }
         }
     /* A row's inject terms are spread over the four waves of its k quarters: close them in LDS
@@ -1334,7 +1334,7 @@ __global__ __launch_bounds__(256) void hcf_down_pf_kernel(
         __syncthreads();
         if (tid < 64 && m0 + tid < rows)
             for (int cc = 0; cc < hc; ++cc)
-                Ps[(long)(m0 + tid) * pw + lr + cc] =
+                Ps[(int64_t)(m0 + tid) * pw + lr + cc] =
                     ((ired[(0 * 64 + tid) * kHcfMaxHc + cc] + ired[(1 * 64 + tid) * kHcfMaxHc + cc])
                      + ired[(2 * 64 + tid) * kHcfMaxHc + cc]) + ired[(3 * 64 + tid) * kHcfMaxHc + cc];
     }
@@ -1344,12 +1344,12 @@ __global__ __launch_bounds__(256) void hcf_down_pf_kernel(
  * out[r][k] = f16(e4m3(code) * scale[k / G]), the row's E4M3 rows as stored. At prefill every
  * block reads each weight many times, so decoding it once beats decoding it at every fragment;
  * f16 keeps eleven bits of the product (the general path's planes kept bf16's eight). */
-__global__ __launch_bounds__(256) void hcf_plane_kernel(const uint8_t* __restrict__ src, long ld,
+__global__ __launch_bounds__(256) void hcf_plane_kernel(const uint8_t* __restrict__ src, int64_t ld,
                                                         uint16_t* __restrict__ dst, int rows,
                                                         int K, int G) {
-    const long idx = (long)blockIdx.x * 256 + threadIdx.x;
-    if (idx >= (long)rows * (K / 16)) return;
-    const long r = idx / (K / 16);
+    const int64_t idx = (int64_t)blockIdx.x * 256 + threadIdx.x;
+    if (idx >= (int64_t)rows * (K / 16)) return;
+    const int64_t r = idx / (K / 16);
     const int k0 = (int)(idx - r * (K / 16)) * 16;
     const uint8_t* row = src + r * ld;
     const float s = ((const float*)(row + K))[k0 / G] * 256.0f;
@@ -1371,18 +1371,18 @@ __global__ __launch_bounds__(256) void hcf_plane_kernel(const uint8_t* __restric
  * One thread an output, the ns partials loaded together (unrolled to kHcfDecS) and summed in
  * slice order, once for every block of the up kernel. */
 template <bool BF = false>
-__global__ __launch_bounds__(256) void hcf_dsum_kernel(const float* __restrict__ P, long pslice,
+__global__ __launch_bounds__(256) void hcf_dsum_kernel(const float* __restrict__ P, int64_t pslice,
                                                        int pw, int ns, uint16_t* __restrict__ D,
-                                                       uint16_t* __restrict__ inj, long irow,
+                                                       uint16_t* __restrict__ inj, int64_t irow,
                                                        int rows, int hc, int lr) {
     const int width = lr + (inj ? hc : 0);
-    const long o = (long)blockIdx.x * 256 + threadIdx.x;
-    if (o >= (long)rows * width) return;
-    const int m = (int)(o / width), j = (int)(o - (long)m * width);
-    const float* pp = P + (long)m * pw + j;
+    const int64_t o = (int64_t)blockIdx.x * 256 + threadIdx.x;
+    if (o >= (int64_t)rows * width) return;
+    const int m = (int)(o / width), j = (int)(o - (int64_t)m * width);
+    const float* pp = P + (int64_t)m * pw + j;
     float t[kHcfDecS];
 #pragma unroll
-    for (int s = 0; s < kHcfDecS; ++s) t[s] = s < ns ? pp[(long)s * pslice] : 0.0f;
+    for (int s = 0; s < kHcfDecS; ++s) t[s] = s < ns ? pp[(int64_t)s * pslice] : 0.0f;
     float v = 0.0f;
 #pragma unroll
     for (int s = 0; s < kHcfDecS; ++s)
@@ -1391,9 +1391,9 @@ __global__ __launch_bounds__(256) void hcf_dsum_kernel(const float* __restrict__
     if (j < lr) {
         v *= inv_hc;
         v = v * hcf_sigmoid(v);
-        D[(long)m * lr + j] = (uint16_t)hcf_pk<BF>(bf16_to_f32(f32_to_bf16(v)), 0.0f);
+        D[(int64_t)m * lr + j] = (uint16_t)hcf_pk<BF>(bf16_to_f32(f32_to_bf16(v)), 0.0f);
     } else {
-        inj[(long)m * irow + (j - lr)] = f32_to_bf16(2.0f * hcf_sigmoid(v * inv_hc));
+        inj[(int64_t)m * irow + (j - lr)] = f32_to_bf16(2.0f * hcf_sigmoid(v * inv_hc));
     }
 }
 
@@ -1402,31 +1402,31 @@ __global__ __launch_bounds__(256) void hcf_dsum_kernel(const float* __restrict__
  * staged rows t and t+256. Staged row R is W_up row (R/128)*n + g*128 + R%128. */
 template <int LPT, int HC, int NTH = 256>
 __device__ __forceinline__ void hcf_up_load(halo_u32x4 (&rc)[LPT], float (&rsv)[(HC * 128 + NTH - 1) / NTH],
-                                            const uint8_t* __restrict__ up, long uld, int n, int g,
+                                            const uint8_t* __restrict__ up, int64_t uld, int n, int g,
                                             int tid, int nur, int qch, int QB, int lr, int qq) {
     const int last = nur * qch - 1;
 #pragma unroll
     for (int i = 0; i < LPT; ++i) {
         const int qd = min(tid + NTH * i, last), R = qd / qch;
-        rc[i] = *(const halo_u32x4*)(up + ((long)(R >> 7) * n + (long)g * 128 + (R & 127)) * uld +
+        rc[i] = *(const halo_u32x4*)(up + ((int64_t)(R >> 7) * n + (int64_t)g * 128 + (R & 127)) * uld +
                                 qq * QB + (qd - R * qch) * 16);
     }
 #pragma unroll
     for (int i = 0; i < (HC * 128 + NTH - 1) / NTH; ++i) {
         const int R = min(tid + NTH * i, nur - 1);
-        rsv[i] = ((const float*)(up + ((long)(R >> 7) * n + (long)g * 128 + (R & 127)) * uld + lr))[qq];
+        rsv[i] = ((const float*)(up + ((int64_t)(R >> 7) * n + (int64_t)g * 128 + (R & 127)) * uld + lr))[qq];
     }
 }
 
 template <int RT, int HC, int LR, bool PLANE, int NW = 8, bool DSUM = false, bool BF = false>
 __device__ __forceinline__ void hcf_upmix_kernel_body(
-    const uint16_t* __restrict__ D, const float* __restrict__ P, long pslice, int pw, int ns,
+    const uint16_t* __restrict__ D, const float* __restrict__ P, int64_t pslice, int pw, int ns,
     const uint8_t* __restrict__ up,
-    long uld, const uint16_t* __restrict__ Up, const uint16_t* __restrict__ h, long hrow, const float* __restrict__ gain,
-    float wadd, const float* __restrict__ sc, uint16_t* __restrict__ x, long xrow,
+    int64_t uld, const uint16_t* __restrict__ Up, const uint16_t* __restrict__ h, int64_t hrow, const float* __restrict__ gain,
+    float wadd, const float* __restrict__ sc, uint16_t* __restrict__ x, int64_t xrow,
     uint8_t* __restrict__ q, float* __restrict__ qs,
-    long qrow, long srow, uint8_t* __restrict__ rq, float* __restrict__ rs, long rqrow,
-    long rsrow, int rows, int n, int i8) {
+    int64_t qrow, int64_t srow, uint8_t* __restrict__ rq, float* __restrict__ rs, int64_t rqrow,
+    int64_t rsrow, int rows, int n, int i8) {
     constexpr int BM = RT * 16, lr = LR, NTH = NW * 32;
     constexpr int QCH = LR / 4 / 16;                 /* sixteen-code chunks a quarter */
     constexpr int LPT = (HC * 128 * QCH + NTH - 1) / NTH; /* chunks a thread stages */
@@ -1457,7 +1457,7 @@ __device__ __forceinline__ void hcf_upmix_kernel_body(
     halo_u32x4 pb[PREB ? LR / 16 : 1][2];
     if constexpr (PREB) {
         const int R = wave * 16 + col;
-        const uint16_t* ur = Up + ((long)(R >> 7) * n + (long)g * 128 + (R & 127)) * LR;
+        const uint16_t* ur = Up + ((int64_t)(R >> 7) * n + (int64_t)g * 128 + (R & 127)) * LR;
 #pragma unroll
         for (int kk = 0; kk < LR / 16; ++kk) {
             pb[kk][0] = ((const halo_u32x4*)(ur + kk * 16))[0];
@@ -1479,7 +1479,7 @@ __device__ __forceinline__ void hcf_upmix_kernel_body(
             const int ml = idx / (lr / 4), jj = (idx - ml * (lr / 4)) * 4, m = m0 + ml;
             uint32_t w0 = 0u, w1 = 0u;
             if (m < rows) {
-                const float* pp = P + (long)m * pw + jj;
+                const float* pp = P + (int64_t)m * pw + jj;
                 /* Under PREB, keep the slice loop rolled in chunks of 4 so the wave stays under
                  * 192 VGPRs at 1024 threads (no scratch spill beside pb[LR/16][2]); summation
                  * order is unchanged. */
@@ -1491,7 +1491,7 @@ __device__ __forceinline__ void hcf_upmix_kernel_body(
 #pragma unroll
                         for (int k = 0; k < 4; ++k) {
                             const int s = s0 + k;
-                            t[k] = s < ns ? *(const float4*)(pp + (long)s * pslice)
+                            t[k] = s < ns ? *(const float4*)(pp + (int64_t)s * pslice)
                                           : make_float4(0.f, 0.f, 0.f, 0.f);
                         }
 #pragma unroll
@@ -1504,7 +1504,7 @@ __device__ __forceinline__ void hcf_upmix_kernel_body(
                     float4 t[kHcfDecS];
 #pragma unroll
                     for (int s = 0; s < kHcfDecS; ++s)
-                        t[s] = s < ns ? *(const float4*)(pp + (long)s * pslice)
+                        t[s] = s < ns ? *(const float4*)(pp + (int64_t)s * pslice)
                                       : make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
                     for (int s = 0; s < kHcfDecS; ++s)
@@ -1526,7 +1526,7 @@ __device__ __forceinline__ void hcf_upmix_kernel_body(
         /* d for the block's rows: eight values a chunk, rows past the last zero. */
         for (int idx = tid; idx < BM * (lr / 8); idx += NTH) {
             const int ml = idx / (lr / 8), jj = (idx - ml * (lr / 8)) * 8, m = m0 + ml;
-            const uint4 v = m < rows ? *(const uint4*)(D + (long)m * lr + jj) : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 v = m < rows ? *(const uint4*)(D + (int64_t)m * lr + jj) : make_uint4(0u, 0u, 0u, 0u);
             *(uint4*)(dA + ml * dp + jj) = v;
         }
     }
@@ -1564,7 +1564,7 @@ __device__ __forceinline__ void hcf_upmix_kernel_body(
 #pragma unroll
         for (int i = 0; i < TPW; ++i) {
             const int R = (wave * TPW + i) * 16 + col;
-            urow[i] = Up + ((long)(R >> 7) * n + (long)g * 128 + (R & 127)) * LR;
+            urow[i] = Up + ((int64_t)(R >> 7) * n + (int64_t)g * 128 + (R & 127)) * LR;
         }
 #pragma unroll 4
         for (int kk = 0; kk < LR / 16; ++kk) {
@@ -1669,13 +1669,13 @@ template <int RT, int HC, int LR, bool PLANE, int NW = 8, bool DSUM = false, cla
           bool BF = false>
 __global__ __launch_bounds__(NW * 32)
 void hcf_upmix_kernel(
-    const uint16_t* __restrict__ D, const float* __restrict__ P, long pslice, int pw, int ns,
+    const uint16_t* __restrict__ D, const float* __restrict__ P, int64_t pslice, int pw, int ns,
     const uint8_t* __restrict__ up,
-    long uld, const uint16_t* __restrict__ Up, const uint16_t* __restrict__ h, long hrow, const float* __restrict__ gain,
-    float wadd, const float* __restrict__ sc, uint16_t* __restrict__ x, long xrow,
+    int64_t uld, const uint16_t* __restrict__ Up, const uint16_t* __restrict__ h, int64_t hrow, const float* __restrict__ gain,
+    float wadd, const float* __restrict__ sc, uint16_t* __restrict__ x, int64_t xrow,
     uint8_t* __restrict__ q, float* __restrict__ qs,
-    long qrow, long srow, uint8_t* __restrict__ rq, float* __restrict__ rs, long rqrow,
-    long rsrow, int rows, int n, int i8) {
+    int64_t qrow, int64_t srow, uint8_t* __restrict__ rq, float* __restrict__ rs, int64_t rqrow,
+    int64_t rsrow, int rows, int n, int i8) {
     if (CH::on) halo_chain_wait();
     hcf_upmix_kernel_body<RT, HC, LR, PLANE, NW, DSUM, BF>(D, P, pslice, pw, ns, up, uld, Up, h, hrow, gain, wadd, sc, x, xrow, q, qs, qrow, srow, rq, rs, rqrow, rsrow, rows, n, i8);
     if (CH::on) halo_chain_done();
@@ -1697,7 +1697,7 @@ long long hcf_dec1_bytes(long long hc, long long n) { return kHcfDec1Rows * hc *
 /* ... and past kHcfDecRows W_up's f16 plane (hc*n x lr halves). */
 long long hcf_bytes(long long M, long long hc, long long lr, long long n) {
     return hcf_plane_off(M, hc, lr) +
-           std::max(M > kHcfDecRows ? 2LL * lr * hc * n : 0LL, hcf_dec1_bytes(hc, n));
+           std::max<int64_t>(M > kHcfDecRows ? 2LL * lr * hc * n : 0LL, hcf_dec1_bytes(hc, n));
 }
 enum { HCR_H = 0, HCR_W, HCR_DOWN, HCR_UP, HCR_INJW, HCR_X, HCR_INJ, HCR_Q, HCR_S, HCR_RQ, HCR_RS, HCR_INJP };
 
@@ -1819,8 +1819,8 @@ static int hcf_launch_lr(const RadArgs* a, RadStream s, const HcPlan& p, float e
     float* scs = (float*)a->scratch;
     float* P = (float*)((unsigned char*)a->scratch + ((band * kHcfMaxHc * 4 + 255) & ~255LL));
     const int pw = (int)hcf_pw(lr);
-    const long dld = BF ? (long)HN * 2 : (long)halo_hc8::row_bytes(HN, halo_hc8::down_group(HN));
-    const long uld = BF ? (long)lr * 2 : (long)halo_hc8::row_bytes(lr, halo_hc8::up_group(lr));
+    const int64_t dld = BF ? (int64_t)HN * 2 : (int64_t)halo_hc8::row_bytes(HN, halo_hc8::down_group(HN));
+    const int64_t uld = BF ? (int64_t)lr * 2 : (int64_t)halo_hc8::row_bytes(lr, halo_hc8::up_group(lr));
     uint16_t* hp = (uint16_t*)halo_p(h);
     const float* wp = (const float*)halo_p(w);
     const uint8_t* dp = (const uint8_t*)halo_p(down);
@@ -1828,7 +1828,7 @@ static int hcf_launch_lr(const RadArgs* a, RadStream s, const HcPlan& p, float e
     const uint16_t* ip = injw ? (const uint16_t*)halo_p(injw) : nullptr;
     const uint16_t* ipp = inj_prev ? (const uint16_t*)halo_p(inj_prev) : nullptr;
     const bool dec = rows <= kHcfDecRows;
-    const long pslice = (long)(dec ? std::min(band, (long long)kHcfDecRows) : band) * pw;
+    const int64_t pslice = (int64_t)(dec ? std::min(band, (long long)kHcfDecRows) : band) * pw;
     /* The prefill form's f16 planes sit after D (hcf_bytes). */
     uint16_t* Wup = (uint16_t*)((unsigned char*)a->scratch + hcf_plane_off(band, hc, lr));
     /* The up product's plane: the E4M3 rows decoded to it at prefill, bf16 mixers as stored. */
@@ -1841,7 +1841,7 @@ static int hcf_launch_lr(const RadArgs* a, RadStream s, const HcPlan& p, float e
     uint8_t* rqp = rq ? (uint8_t*)halo_p(rq) : nullptr;
     float* rsp = rq ? (float*)halo_p(rs) : nullptr;
     const int i8 = q ? (q->dtype == RAD_I8 ? 1 : 0) : (rq && rq->dtype == RAD_I8 ? 1 : 0);
-    uint16_t* Dd = (uint16_t*)(P + (long)(dec ? S : hc) * pslice);
+    uint16_t* Dd = (uint16_t*)(P + (int64_t)(dec ? S : hc) * pslice);
 
     if (!dec) {
         /* W_up decoded once to a scaled f16 plane for the up kernel. W_down stays coded: its
@@ -1854,7 +1854,7 @@ static int hcf_launch_lr(const RadArgs* a, RadStream s, const HcPlan& p, float e
          * runs then go to DRAM (2.8 against 1.6 ms a chunk). */
         constexpr long long kHcfSlice = 1024;
         if (!BF) {
-            const long pu = (long)HN * (lr / 16);
+            const int64_t pu = (int64_t)HN * (lr / 16);
             hcf_plane_kernel<<<dim3((unsigned)((pu + 255) / 256)), 256, 0, st>>>(upp, uld, Wup, (int)HN,
                                                                                 (int)lr, (int)halo_hc8::up_group(lr));
         }
@@ -1874,7 +1874,7 @@ static int hcf_launch_lr(const RadArgs* a, RadStream s, const HcPlan& p, float e
             hcf_down_pf_kernel<LR, BF><<<dim3((unsigned)((sr + 63) / 64), (unsigned)hc), 256, 0, st>>>(
                 hs, hrow, wp, wadd, scs, dp, dld, ip, P, pslice, pw, sr, (int)n, (int)hc, (int)HN,
                 (int)lr);
-            const long nout = (long)sr * (lr + (injp ? hc : 0));
+            const int64_t nout = (int64_t)sr * (lr + (injp ? hc : 0));
             hcf_dsum_kernel<BF><<<dim3((unsigned)((nout + 255) / 256)), 256, 0, st>>>(
                 P, pslice, pw, (int)hc, Dd, injp ? injp + r0 * irow : nullptr, irow, sr, (int)hc, (int)lr);
             hcf_upmix_kernel<2, 4, LR, true, 8, false, HaloUnchained, BF>
@@ -2018,7 +2018,7 @@ static int hcf_launch_lr(const RadArgs* a, RadStream s, const HcPlan& p, float e
                 qrow, srow, rqp, rsp, rqrow, rsrow, (int)rows, (int)n, i8);
         return hipGetLastError() == hipSuccess ? RAD_OK : HALO_NO(RAD_E_DEVICE);
     }
-    const long nout = rows * (lr + (injp ? hc : 0));
+    const int64_t nout = rows * (lr + (injp ? hc : 0));
     hcf_dsum_kernel<BF><<<dim3((unsigned)((nout + 255) / 256)), 256, 0, st>>>(P, pslice, pw, S, Dd, injp,
                                                                          irow, (int)rows, (int)hc,
                                                                          (int)lr);
@@ -2149,10 +2149,10 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* inj_prev
     if (f8) {
         uint16_t* Wdb = (uint16_t*)(scr + p.off_wd);
         uint16_t* Wub = Wdb + (size_t)lr * HN;
-        const long dld = halo_hc8::row_bytes(HN, halo_hc8::down_group(HN));
-        const long uld = halo_hc8::row_bytes(lr, halo_hc8::up_group(lr));
-        auto dec = [&](const uint8_t* srcp, uint16_t* dstp, long rws, long K, long G, long ld) {
-            const long chunks = rws * (K / 16);
+        const int64_t dld = halo_hc8::row_bytes(HN, halo_hc8::down_group(HN));
+        const int64_t uld = halo_hc8::row_bytes(lr, halo_hc8::up_group(lr));
+        auto dec = [&](const uint8_t* srcp, uint16_t* dstp, int64_t rws, int64_t K, int64_t G, int64_t ld) {
+            const int64_t chunks = rws * (K / 16);
             hc_decode_f8_kernel<<<dim3((unsigned)((chunks + 255) / 256)), 256, 0, st>>>(
                 srcp, dstp, rws, K, G, ld);
         };

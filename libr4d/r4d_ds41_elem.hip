@@ -42,7 +42,7 @@ namespace {
 /* The engine asked for a chained launch and the step is at a decode height. A kernel whose threads
  * return early keeps its body in a *_run function, so every block reaches r4d_chain_done. The
  * waits are r4d_chain_wait_vec where tests/chain_scalar_audit.py finds no scalar load behind it. */
-bool ds_chain(const RadArgs* a, long rows) {
+bool ds_chain(const RadArgs* a, int64_t rows) {
     return r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(rows);
 }
 
@@ -400,7 +400,7 @@ __device__ __forceinline__ void ds_log1p_n(float (&v)[N]) {
 }
 
 // An element of a float plane of any of the dtypes ld_dt reads that these ops accept.
-__device__ __forceinline__ float ds_ld(uint32_t dt, const void* p, long i) {
+__device__ __forceinline__ float ds_ld(uint32_t dt, const void* p, int64_t i) {
     switch (dt) {
         case RAD_F32:    return ((const float*)p)[i];
         case RAD_F16:    return ds_f16(((const uint16_t*)p)[i]);
@@ -417,37 +417,37 @@ __device__ __forceinline__ float ds_ld(uint32_t dt, const void* p, long i) {
 
 // An index operand read as libref's offlin(t, m): element m at m * step. Contiguous, or one
 // non-unit axis with its stride.
-bool lin_step(const RadTensor& t, long* step) {
+bool lin_step(const RadTensor& t, int64_t* step) {
     if (!t.data || t.rank == 0) return false;
     if (rad_tensor_is_contiguous(&t)) { *step = 1; return true; }
     int nd = 0, d = 0;
     for (uint32_t i = 0; i < t.rank; ++i)
         if (t.shape[i] != 1) { ++nd; d = (int)i; }
     if (nd != 1) return false;
-    *step = (long)t.stride[d];
+    *step = (int64_t)t.stride[d];
     return true;
 }
 // [rows, cols] with a unit inner stride; the row pitch is stride[0].
-bool mat(const RadTensor& t, uint32_t dt, long rows, long cols) {
+bool mat(const RadTensor& t, uint32_t dt, int64_t rows, int64_t cols) {
     return t.data && t.dtype == dt && t.rank == 2 && t.shape[0] == rows && t.shape[1] == cols &&
            t.stride[1] == 1 && t.stride[0] >= cols;
 }
 // [rows, cols] of any inner stride (the few f32 coefficients a row of mhc_mix writes).
-bool mat_s(const RadTensor& t, uint32_t dt, long rows, long cols) {
+bool mat_s(const RadTensor& t, uint32_t dt, int64_t rows, int64_t cols) {
     return t.data && t.dtype == dt && t.rank == 2 && t.shape[0] == rows && t.shape[1] == cols;
 }
-long last_stride(const RadTensor& t) { return t.rank ? (long)t.stride[t.rank - 1] : 1; }
-unsigned grid_rows(long rows) { return (unsigned)(rows < 65535 ? rows : 65535); }
+int64_t last_stride(const RadTensor& t) { return t.rank ? (int64_t)t.stride[t.rank - 1] : 1; }
+unsigned grid_rows(int64_t rows) { return (unsigned)(rows < 65535 ? rows : 65535); }
 
 /* ==================================================================== token_map */
 
 template <class CH>
-__global__ __launch_bounds__(256) void token_map_kernel(const int32_t* ids, long is,
-                                                        const int32_t* tab, long ts, int32_t* y,
-                                                        long ys, long M, long nv) {
+__global__ __launch_bounds__(256) void token_map_kernel(const int32_t* ids, int64_t is,
+                                                        const int32_t* tab, int64_t ts, int32_t* y,
+                                                        int64_t ys, int64_t M, int64_t nv) {
     if (CH::on) r4d_chain_wait_vec();
-    for (long m = (long)blockIdx.x * 256 + threadIdx.x; m < M; m += (long)gridDim.x * 256) {
-        const long id = ids[m * is];
+    for (int64_t m = (int64_t)blockIdx.x * 256 + threadIdx.x; m < M; m += (int64_t)gridDim.x * 256) {
+        const int64_t id = ids[m * is];
         y[m * ys] = id < 0 || id >= nv ? -1 : tab[id * ts];
     }
     if (CH::on) r4d_chain_done();
@@ -456,14 +456,14 @@ __global__ __launch_bounds__(256) void token_map_kernel(const int32_t* ids, long
 int token_map_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3 || !a->t[0].data || !a->t[1].data || !a->t[2].data) return RAD_E_INVAL;
     const RadTensor &x = a->t[0], &tab = a->t[1], &y = a->t[2];
-    const long nv = (long)r4d_geti_or(a, "n_vocab", 0);
-    const long M = (long)rad_tensor_numel(&x);
+    const int64_t nv = (int64_t)r4d_geti_or(a, "n_vocab", 0);
+    const int64_t M = (int64_t)rad_tensor_numel(&x);
     if (nv < 1 || rad_tensor_numel(&tab) != nv || M < 1 || rad_tensor_numel(&y) != M)
         return R4D_NO(RAD_E_SHAPE);
     if (x.dtype != RAD_I32 || tab.dtype != RAD_I32 || y.dtype != RAD_I32) return R4D_NO(RAD_E_DTYPE);
-    long is, ts, ys;
+    int64_t is, ts, ys;
     if (!lin_step(x, &is) || !lin_step(tab, &ts) || !lin_step(y, &ys)) return R4D_NO(RAD_E_SHAPE);
-    const long blocks = (M + 255) / 256;
+    const int64_t blocks = (M + 255) / 256;
     return R4D_CH_EMIT(ds_chain(a, M), stream, token_map_kernel<CH>,
                        dim3((unsigned)(blocks < 65535 ? blocks : 65535)), dim3(256), 0,
                        (const int32_t*)x.data, is, (const int32_t*)tab.data, ts, (int32_t*)y.data,
@@ -475,33 +475,33 @@ int token_map_body(const RadArgs* a, RadStream stream) {
  * partial, the wave butterfly, the eight waves in order), the gate on one lane, then the write. */
 
 template <class CH>
-__global__ __launch_bounds__(256) void stream_gate_kernel(const uint16_t* h, long hp,
-                                                          const uint16_t* k, long kp,
-                                                          const uint16_t* v, long vp,
-                                                          const float* w, long wst, uint16_t* out,
-                                                          long op, int n, long rows, float eps,
+__global__ __launch_bounds__(256) void stream_gate_kernel(const uint16_t* h, int64_t hp,
+                                                          const uint16_t* k, int64_t kp,
+                                                          const uint16_t* v, int64_t vp,
+                                                          const float* w, int64_t wst, uint16_t* out,
+                                                          int64_t op, int n, int64_t rows, float eps,
                                                           float ge, const int32_t* mask) {
     if (CH::on) r4d_chain_wait();
     __shared__ float red[3][8];
     __shared__ float gate_s;
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, s = blockIdx.x;
-    const float* ws = w + (long)s * n * wst;
-    for (long r = blockIdx.y; r < rows; r += gridDim.y) {
+    const float* ws = w + (int64_t)s * n * wst;
+    for (int64_t r = blockIdx.y; r < rows; r += gridDim.y) {
         /* Image-span rows (mask != 0) take no Engram update: the reference zeros that gate. */
         if (mask && mask[r]) {
-            const uint16_t* src = h + r * hp + (long)s * n;
-            uint16_t* dst = out + r * op + (long)s * n;
+            const uint16_t* src = h + r * hp + (int64_t)s * n;
+            uint16_t* dst = out + r * op + (int64_t)s * n;
             for (int i = tid; i < n; i += 256) dst[i] = src[i];
             continue;
         }
-        const uint16_t* hr = h + r * hp + (long)s * n;
-        const uint16_t* kr = k + r * kp + (long)s * n;
+        const uint16_t* hr = h + r * hp + (int64_t)s * n;
+        const uint16_t* kr = k + r * kp + (int64_t)s * n;
         float sh = 0, sk = 0, dot = 0;
         for (int i = tid; i < n; i += 256) {
             const float hv = ds_bf(hr[i]), kv = ds_bf(kr[i]);
             sh += hv * hv;
             sk += kv * kv;
-            dot += hv * ws[(long)i * wst] * kv;
+            dot += hv * ws[(int64_t)i * wst] * kv;
         }
         sh = r4d_wave_sum(sh);
         sk = r4d_wave_sum(sk);
@@ -528,7 +528,7 @@ __global__ __launch_bounds__(256) void stream_gate_kernel(const uint16_t* h, lon
         __syncthreads();
         const float g = gate_s;
         const uint16_t* vr = v + r * vp;
-        uint16_t* orow = out + r * op + (long)s * n;
+        uint16_t* orow = out + r * op + (int64_t)s * n;
         for (int i = tid; i < n; i += 256) orow[i] = ds_bf16(ds_bf(hr[i]) + g * ds_bf(vr[i]));
         __syncthreads();
     }
@@ -538,12 +538,12 @@ __global__ __launch_bounds__(256) void stream_gate_kernel(const uint16_t* h, lon
 int stream_gate_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 5) return RAD_E_INVAL;
     const RadTensor &h = a->t[0], &k = a->t[1], &v = a->t[2], &w = a->t[3], &out = a->t[4];
-    const long n = (long)r4d_geti_or(a, "n", 0), hc = (long)r4d_geti_or(a, "hc", 0);
+    const int64_t n = (int64_t)r4d_geti_or(a, "n", 0), hc = (int64_t)r4d_geti_or(a, "hc", 0);
     const float eps = (float)r4d_getf(a, "eps", -1.0), ge = (float)r4d_getf(a, "gate_eps", -1.0);
     if (n < 1 || hc < 1 || hc > 16 || n * hc > INT_MAX || !(eps >= 0) || !(ge >= 0) ||
         h.rank != 2 || h.shape[0] < 1)
         return R4D_NO(RAD_E_SHAPE);
-    const long rows = h.shape[0];
+    const int64_t rows = h.shape[0];
     if (h.dtype != RAD_BF16 || k.dtype != RAD_BF16 || v.dtype != RAD_BF16 || w.dtype != RAD_F32 ||
         out.dtype != RAD_BF16)
         return R4D_NO(RAD_E_DTYPE);
@@ -554,9 +554,9 @@ int stream_gate_body(const RadArgs* a, RadStream stream) {
     const int32_t* mask = a->n_t >= 6 && a->t[5].data ? (const int32_t*)a->t[5].data : nullptr;
     return R4D_CH_EMIT(ds_chain(a, rows), stream, stream_gate_kernel<CH>,
                        dim3((unsigned)hc, grid_rows(rows)), dim3(256), 0, (const uint16_t*)h.data,
-                       (long)h.stride[0], (const uint16_t*)k.data, (long)k.stride[0],
-                       (const uint16_t*)v.data, (long)v.stride[0], (const float*)w.data,
-                       last_stride(w), (uint16_t*)out.data, (long)out.stride[0], (int)n, rows, eps,
+                       (int64_t)h.stride[0], (const uint16_t*)k.data, (int64_t)k.stride[0],
+                       (const uint16_t*)v.data, (int64_t)v.stride[0], (const float*)w.data,
+                       last_stride(w), (uint16_t*)out.data, (int64_t)out.stride[0], (int)n, rows, eps,
                        ge, mask);
 }
 
@@ -564,17 +564,17 @@ int stream_gate_body(const RadArgs* a, RadStream stream) {
  * One thread a rotated pair of a row, rows over grid.y. */
 
 #define DS_ROPE_ROWS_PARAMS                                                                        \
-    uint16_t* x, long xp, const float* cs, long cp, long cst, const int32_t* pos, long ps, long M, \
-    long tab_rows, int hd, int half, int off, int pairs, int gptj, float sign
+    uint16_t* x, int64_t xp, const float* cs, int64_t cp, int64_t cst, const int32_t* pos, int64_t ps, int64_t M, \
+    int64_t tab_rows, int hd, int half, int off, int pairs, int gptj, float sign
 __device__ __forceinline__ void rope_rows_run(DS_ROPE_ROWS_PARAMS) {
     const int q = blockIdx.x * 256 + threadIdx.x;
     if (q >= pairs) return;
     const int hh = q / half, i = q - hh * half;
-    const long ia = (long)hh * hd + off + (gptj ? 2 * i : i), ib = gptj ? ia + 1 : ia + half;
-    for (long m = blockIdx.y; m < M; m += gridDim.y) {
-        const long p = pos[m * ps];
+    const int64_t ia = (int64_t)hh * hd + off + (gptj ? 2 * i : i), ib = gptj ? ia + 1 : ia + half;
+    for (int64_t m = blockIdx.y; m < M; m += gridDim.y) {
+        const int64_t p = pos[m * ps];
         if (p < 0 || p >= tab_rows) continue;
-        const float c = cs[p * cp + (long)i * cst], s = sign * cs[p * cp + (long)(half + i) * cst];
+        const float c = cs[p * cp + (int64_t)i * cst], s = sign * cs[p * cp + (int64_t)(half + i) * cst];
         uint16_t* row = x + m * xp;
         const float va = ds_bf(row[ia]), vb = ds_bf(row[ib]);
         row[ia] = ds_bf16(va * c - vb * s);
@@ -592,9 +592,9 @@ __global__ __launch_bounds__(256) void rope_rows_kernel(DS_ROPE_ROWS_PARAMS) {
 int rope_rows_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3 || !a->t[0].data || !a->t[1].data || !a->t[2].data) return RAD_E_INVAL;
     const RadTensor &x = a->t[0], &cs = a->t[1], &pos = a->t[2];
-    const long nh = (long)r4d_geti_or(a, "n_head", 0), hd = (long)r4d_geti_or(a, "head_dim", 0);
-    const long rot = (long)r4d_geti_or(a, "rot", 0), off = (long)r4d_geti_or(a, "off", -1);
-    const long inv = (long)r4d_geti_or(a, "inverse", -1);
+    const int64_t nh = (int64_t)r4d_geti_or(a, "n_head", 0), hd = (int64_t)r4d_geti_or(a, "head_dim", 0);
+    const int64_t rot = (int64_t)r4d_geti_or(a, "rot", 0), off = (int64_t)r4d_geti_or(a, "off", -1);
+    const int64_t inv = (int64_t)r4d_geti_or(a, "inverse", -1);
     const char* mode = r4d_gets(a, "mode");
     if (!mode) return R4D_NO(RAD_E_UNSUPPORTED);
     const bool gptj = !std::strcmp(mode, "gptj");
@@ -604,17 +604,17 @@ int rope_rows_body(const RadArgs* a, RadStream stream) {
         return R4D_NO(RAD_E_SHAPE);
     if (x.dtype != RAD_BF16 || cs.dtype != RAD_F32 || pos.dtype != RAD_I32) return R4D_NO(RAD_E_DTYPE);
     if (x.rank != 2 || x.shape[0] < 1) return R4D_NO(RAD_E_SHAPE);
-    const long M = x.shape[0];
-    long ps;
+    const int64_t M = x.shape[0];
+    int64_t ps;
     if (!mat(x, RAD_BF16, M, nh * hd) || cs.rank != 2 || cs.shape[1] != rot ||
         rad_tensor_numel(&pos) != M || !lin_step(pos, &ps))
         return R4D_NO(RAD_E_SHAPE);
-    const long half = rot / 2, pairs = nh * half;
+    const int64_t half = rot / 2, pairs = nh * half;
     return R4D_CH_EMIT(ds_chain(a, M), stream, rope_rows_kernel<CH>,
                        dim3((unsigned)((pairs + 255) / 256), grid_rows(M)), dim3(256), 0,
-                       (uint16_t*)x.data, (long)x.stride[0], (const float*)cs.data,
-                       (long)cs.stride[0], (long)cs.stride[1], (const int32_t*)pos.data, ps, M,
-                       (long)cs.shape[0], (int)hd, (int)half, (int)off, (int)pairs, gptj ? 1 : 0,
+                       (uint16_t*)x.data, (int64_t)x.stride[0], (const float*)cs.data,
+                       (int64_t)cs.stride[0], (int64_t)cs.stride[1], (const int32_t*)pos.data, ps, M,
+                       (int64_t)cs.shape[0], (int)hd, (int)half, (int)off, (int)pairs, gptj ? 1 : 0,
                        inv ? -1.0f : 1.0f);
 }
 
@@ -670,12 +670,12 @@ __device__ __forceinline__ float roundtrip(float v, float scale, int fmt) {
 }
 
 template <int B, class CH>
-__global__ __launch_bounds__(256) void quant_group_kernel(uint16_t* x, long xp, int n, long rows,
+__global__ __launch_bounds__(256) void quant_group_kernel(uint16_t* x, int64_t xp, int n, int64_t rows,
                                                           int fmt, int sc) {
     if (CH::on) r4d_chain_wait_vec();
     const int col = blockIdx.x * 256 + threadIdx.x;
     const bool in = col < n;
-    for (long r = blockIdx.y; r < rows; r += gridDim.y) {
+    for (int64_t r = blockIdx.y; r < rows; r += gridDim.y) {
         uint16_t* row = x + r * xp;
         const float v = in ? ds_bf(row[col]) : 0.0f;
         float a = fabsf(v);
@@ -687,12 +687,12 @@ __global__ __launch_bounds__(256) void quant_group_kernel(uint16_t* x, long xp, 
 }
 
 #define DS_QUANT_SERIAL_PARAMS                                                                     \
-    uint16_t* x, long xp, int n, int block, long rows, int fmt, int sc
+    uint16_t* x, int64_t xp, int n, int block, int64_t rows, int fmt, int sc
 __device__ __forceinline__ void quant_serial_run(DS_QUANT_SERIAL_PARAMS) {
     const int b = blockIdx.x * 256 + threadIdx.x;
     if (b >= n / block) return;
-    for (long r = blockIdx.y; r < rows; r += gridDim.y) {
-        uint16_t* p = x + r * xp + (long)b * block;
+    for (int64_t r = blockIdx.y; r < rows; r += gridDim.y) {
+        uint16_t* p = x + r * xp + (int64_t)b * block;
         float amax = 0;
         for (int i = 0; i < block; ++i) amax = ds_max(amax, fabsf(ds_bf(p[i])));
         const float s = block_scale(amax, fmt, sc);
@@ -710,7 +710,7 @@ __global__ __launch_bounds__(256) void quant_serial_kernel(DS_QUANT_SERIAL_PARAM
 int quant_rt_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 1 || !a->t[0].data) return RAD_E_INVAL;
     const RadTensor& x = a->t[0];
-    const long n = (long)r4d_geti_or(a, "n", 0), block = (long)r4d_geti_or(a, "block", 0);
+    const int64_t n = (int64_t)r4d_geti_or(a, "n", 0), block = (int64_t)r4d_geti_or(a, "block", 0);
     const char* fs = r4d_gets(a, "format");
     const char* ss = r4d_gets(a, "scale");
     if (!fs || !ss) return R4D_NO(RAD_E_UNSUPPORTED);
@@ -726,10 +726,10 @@ int quant_rt_body(const RadArgs* a, RadStream stream) {
         x.shape[1] != n)
         return R4D_NO(RAD_E_SHAPE);
     if (x.dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
-    const long rows = x.shape[0];
+    const int64_t rows = x.shape[0];
     if (!mat(x, RAD_BF16, rows, n)) return R4D_NO(RAD_E_SHAPE);
     uint16_t* xd = (uint16_t*)x.data;
-    const long xp = (long)x.stride[0];
+    const int64_t xp = (int64_t)x.stride[0];
     const dim3 grid((unsigned)((n + 255) / 256), grid_rows(rows));
     const bool chain = ds_chain(a, rows);
 #define QRT_GROUP(B)                                                                               \
@@ -746,7 +746,7 @@ int quant_rt_body(const RadArgs* a, RadStream stream) {
         default: break;
     }
 #undef QRT_GROUP
-    const long nb = n / block;
+    const int64_t nb = n / block;
     return R4D_CH_EMIT(chain, stream, quant_serial_kernel<CH>,
                        dim3((unsigned)((nb + 255) / 256), grid_rows(rows)), dim3(256), 0, xd, xp,
                        (int)n, (int)block, rows, fmt, sc);
@@ -765,22 +765,22 @@ constexpr int kMixCols = 1024;
 
 struct MixOut {
     const float* scale;
-    long sst;
+    int64_t sst;
     const float* base;
-    long bst;
+    int64_t bst;
     float* pre;
-    long prp, prs;
+    int64_t prp, prs;
     float* post;
-    long pop, pos;
+    int64_t pop, pos;
     float* comb;
-    long cp, cs;
+    int64_t cp, cs;
     int width, iters;
     float eps, heps;
 };
 
 template <int HC, int R>
-__device__ __forceinline__ void mix_chunk(const uint16_t* h, long hp, const float* fn, long fp,
-                                          int width, long r0, int nr, int chunk, int lane,
+__device__ __forceinline__ void mix_chunk(const uint16_t* h, int64_t hp, const float* fn, int64_t fp,
+                                          int width, int64_t r0, int nr, int chunk, int lane,
                                           float (&acc)[HC * (HC + 2) + 1][R]) {
     constexpr int MIX = HC * (HC + 2);
 #pragma unroll
@@ -796,7 +796,7 @@ __device__ __forceinline__ void mix_chunk(const uint16_t* h, long hp, const floa
         for (int r = 0; r < R; ++r) v[r] = in && r < nr ? ds_bf(h[(r0 + r) * hp + col]) : 0.0f;
 #pragma unroll
         for (int j = 0; j < MIX; ++j) {
-            const float w = in ? fn[(long)j * fp + col] : 0.0f;
+            const float w = in ? fn[(int64_t)j * fp + col] : 0.0f;
 #pragma unroll
             for (int r = 0; r < R; ++r) acc[j][r] += v[r] * w;
         }
@@ -819,12 +819,12 @@ __device__ __forceinline__ MixPre<HC> mix_pre(int lane, const MixOut& o) {
     p.s1 = o.scale[o.sst];
     p.s2 = o.scale[2 * o.sst];
     const int jl = lane < HC ? lane : 0;
-    p.bpre = o.base[(long)jl * o.bst];
-    p.bpost = o.base[(long)(HC + jl) * o.bst];
+    p.bpre = o.base[(int64_t)jl * o.bst];
+    p.bpost = o.base[(int64_t)(HC + jl) * o.bst];
 #pragma unroll
     for (int u = 0; u < NE; ++u) {
         const int e = lane + 32 * u;
-        p.bc[u] = o.base[(long)(2 * HC + (e < NN ? e : 0)) * o.bst];
+        p.bc[u] = o.base[(int64_t)(2 * HC + (e < NN ? e : 0)) * o.bst];
     }
     return p;
 }
@@ -833,7 +833,7 @@ __device__ __forceinline__ MixPre<HC> mix_pre(int lane, const MixOut& o) {
 // owns one. Every lane must enter: the gathers are shuffles.
 template <int HC>
 __device__ __forceinline__ void mix_finish(const float (&d)[(HC * (HC + 2) + 32) / 32], int lane,
-                                           long row, const MixOut& o, const MixPre<HC>& pr) {
+                                           int64_t row, const MixOut& o, const MixPre<HC>& pr) {
     constexpr int MIX = HC * (HC + 2), Q = (MIX + 32) / 32, NN = HC * HC, NE = (NN + 31) / 32;
     const float sq = __shfl(d[MIX / 32], MIX % 32, 32);
     const float inv = 1.0f / sqrtf(sq / (float)o.width + o.eps);
@@ -926,7 +926,7 @@ __device__ __forceinline__ void mix_finish(const float (&d)[(HC * (HC + 2) + 32)
 #pragma unroll
     for (int u = 0; u < NE; ++u) {
         const int e = lane + 32 * u;
-        if (e < NN) o.comb[row * o.cp + (long)e * o.cs] = c[u];
+        if (e < NN) o.comb[row * o.cp + (int64_t)e * o.cs] = c[u];
     }
 }
 
@@ -941,9 +941,9 @@ __device__ __forceinline__ void mix_finish(const float (&d)[(HC * (HC + 2) + 32)
 constexpr int kMixSteps = 8;
 
 template <int HC, int R, int WV, int TS, class CH>
-__global__ __launch_bounds__(32 * WV) void mix_split_kernel(const uint16_t* h, long hp,
-                                                            const float* fn, long fp, float* part,
-                                                            int width, int chunks, long rows) {
+__global__ __launch_bounds__(32 * WV) void mix_split_kernel(const uint16_t* h, int64_t hp,
+                                                            const float* fn, int64_t fp, float* part,
+                                                            int width, int chunks, int64_t rows) {
     if (CH::on) r4d_chain_wait_vec();
     constexpr int MIX = HC * (HC + 2), S = MIX + 1, JW = (MIX + WV - 1) / WV;
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, chunk = blockIdx.x;
@@ -952,10 +952,10 @@ __global__ __launch_bounds__(32 * WV) void mix_split_kernel(const uint16_t* h, l
 #pragma unroll
     for (int q = 0; q < JW; ++q) {
         const int j = wave + WV * q;
-        wr[q] = fn + (long)(j < MIX ? j : 0) * fp;
+        wr[q] = fn + (int64_t)(j < MIX ? j : 0) * fp;
     }
-    for (long g = blockIdx.y; g * R < rows; g += gridDim.y) {
-        const long r0 = g * R;
+    for (int64_t g = blockIdx.y; g * R < rows; g += gridDim.y) {
+        const int64_t r0 = g * R;
         const int nr = (int)(rows - r0 < R ? rows - r0 : R);
         const uint16_t* hr[R];
 #pragma unroll
@@ -1021,12 +1021,12 @@ __global__ __launch_bounds__(32 * WV) void mix_split_kernel(const uint16_t* h, l
 }
 
 #define DS_MIX_FINISH_PARAMS                                                                       \
-    const float* part, int chunks, MixOut o, long rows
+    const float* part, int chunks, MixOut o, int64_t rows
 template <int HC>
 __device__ __forceinline__ void mix_finish_run(DS_MIX_FINISH_PARAMS) {
     constexpr int MIX = HC * (HC + 2), Q = (MIX + 32) / 32, CU = 32;
     const int lane = threadIdx.x & 31;
-    const long row = (long)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int64_t row = (int64_t)blockIdx.x * 4 + (threadIdx.x >> 5);
     if (row >= rows) return;
     const MixPre<HC> pr = mix_pre<HC>(lane, o);
     const bool vec = (chunks & 3) == 0 && ((uintptr_t)part & 15) == 0;
@@ -1074,12 +1074,12 @@ __global__ __launch_bounds__(128) void mix_finish_kernel(DS_MIX_FINISH_PARAMS) {
 
 // Without scratch: one wave a row, the chunks in order, the same partials and the same sums.
 #define DS_MIX_FUSED_PARAMS                                                                        \
-    const uint16_t* h, long hp, const float* fn, long fp, int chunks, MixOut o, long rows
+    const uint16_t* h, int64_t hp, const float* fn, int64_t fp, int chunks, MixOut o, int64_t rows
 template <int HC>
 __device__ __forceinline__ void mix_fused_run(DS_MIX_FUSED_PARAMS) {
     constexpr int MIX = HC * (HC + 2), Q = (MIX + 32) / 32;
     const int lane = threadIdx.x & 31;
-    const long row = (long)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int64_t row = (int64_t)blockIdx.x * 4 + (threadIdx.x >> 5);
     if (row >= rows) return;
     const MixPre<HC> pr = mix_pre<HC>(lane, o);
     float tot[MIX + 1];
@@ -1109,14 +1109,14 @@ __global__ __launch_bounds__(128) void mix_fused_kernel(DS_MIX_FUSED_PARAMS) {
 }
 #undef DS_MIX_FUSED_PARAMS
 
-long mix_chunks(long width) { return (width + kMixCols - 1) / kMixCols; }
+int64_t mix_chunks(int64_t width) { return (width + kMixCols - 1) / kMixCols; }
 
 
 template <int HC>
-int mix_emit(RadStream stream, const RadTensor& h, const RadTensor& fn, const MixOut& o, long rows,
+int mix_emit(RadStream stream, const RadTensor& h, const RadTensor& fn, const MixOut& o, int64_t rows,
              void* scratch, int64_t scratch_bytes, bool chain) {
     constexpr int MIX = HC * (HC + 2);
-    const long chunks = mix_chunks(o.width);
+    const int64_t chunks = mix_chunks(o.width);
     const int64_t need = (int64_t)rows * chunks * (MIX + 1) * (int64_t)sizeof(float);
     const unsigned fin = (unsigned)((rows + 3) / 4);
     if (scratch && scratch_bytes >= need) {
@@ -1128,8 +1128,8 @@ int mix_emit(RadStream stream, const RadTensor& h, const RadTensor& fn, const Mi
 #define MIX_SPLIT(RS, TS)                                                                          \
     R4D_CH_EMIT(chain, stream, (mix_split_kernel<HC, RS, 8, TS, CH>),                              \
                 dim3((unsigned)chunks, grid_rows((rows + (RS) - 1) / (RS))), dim3(256), 0,         \
-                (const uint16_t*)h.data, (long)h.stride[0], (const float*)fn.data,                 \
-                (long)fn.stride[0], part, o.width, (int)chunks, rows)
+                (const uint16_t*)h.data, (int64_t)h.stride[0], (const float*)fn.data,                 \
+                (int64_t)fn.stride[0], part, o.width, (int)chunks, rows)
         const int rc = rows <= 8 ? MIX_SPLIT(1, kMixSteps)
                      : rows <= 24 ? MIX_SPLIT(RM, 4)
                                   : MIX_SPLIT(RB, 4);
@@ -1139,31 +1139,31 @@ int mix_emit(RadStream stream, const RadTensor& h, const RadTensor& fn, const Mi
                            (const float*)part, (int)chunks, o, rows);
     }
     return R4D_CH_EMIT(chain, stream, (mix_fused_kernel<HC, CH>), dim3(fin), dim3(128), 0,
-                       (const uint16_t*)h.data, (long)h.stride[0], (const float*)fn.data,
-                       (long)fn.stride[0], (int)chunks, o, rows);
+                       (const uint16_t*)h.data, (int64_t)h.stride[0], (const float*)fn.data,
+                       (int64_t)fn.stride[0], (int)chunks, o, rows);
 }
 
-bool mix_params(const RadArgs* a, long* n, long* hc, long* iters, float* eps, float* heps) {
-    *n = (long)r4d_geti_or(a, "n", 0);
-    *hc = (long)r4d_geti_or(a, "hc", 0);
-    *iters = (long)r4d_geti_or(a, "iterations", 0);
+bool mix_params(const RadArgs* a, int64_t* n, int64_t* hc, int64_t* iters, float* eps, float* heps) {
+    *n = (int64_t)r4d_geti_or(a, "n", 0);
+    *hc = (int64_t)r4d_geti_or(a, "hc", 0);
+    *iters = (int64_t)r4d_geti_or(a, "iterations", 0);
     *eps = (float)r4d_getf(a, "eps", 0);
     *heps = (float)r4d_getf(a, "hc_eps", 0);
     return *n > 0 && *hc >= 2 && *hc <= 8 && *iters >= 1 && *iters <= 256 &&
-           *hc * *n <= (1L << 30) && std::isfinite(*eps) && std::isfinite(*heps) && *eps > 0 &&
+           *hc * *n <= (1LL << 30) && std::isfinite(*eps) && std::isfinite(*heps) && *eps > 0 &&
            *heps >= 0;
 }
 
 int mhc_mix_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 7) return RAD_E_INVAL;
-    long n, hc, iters;
+    int64_t n, hc, iters;
     float eps, heps;
     if (!mix_params(a, &n, &hc, &iters, &eps, &heps)) return R4D_NO(RAD_E_SHAPE);
     const RadTensor &h = a->t[0], &fn = a->t[1], &sc = a->t[2], &bs = a->t[3];
     const RadTensor &pre = a->t[4], &post = a->t[5], &comb = a->t[6];
-    const long width = hc * n, mix = hc * (hc + 2);
+    const int64_t width = hc * n, mix = hc * (hc + 2);
     if (h.rank != 2 || h.shape[0] < 1) return R4D_NO(RAD_E_SHAPE);
-    const long rows = h.shape[0];
+    const int64_t rows = h.shape[0];
     if (h.dtype != RAD_BF16 || fn.dtype != RAD_F32 || sc.dtype != RAD_F32 || bs.dtype != RAD_F32 ||
         pre.dtype != RAD_F32 || post.dtype != RAD_F32 || comb.dtype != RAD_F32)
         return R4D_NO(RAD_E_DTYPE);
@@ -1174,18 +1174,18 @@ int mhc_mix_body(const RadArgs* a, RadStream stream) {
         return R4D_NO(RAD_E_SHAPE);
     MixOut o;
     o.scale = (const float*)sc.data;
-    o.sst = (long)sc.stride[0];
+    o.sst = (int64_t)sc.stride[0];
     o.base = (const float*)bs.data;
-    o.bst = (long)bs.stride[0];
+    o.bst = (int64_t)bs.stride[0];
     o.pre = (float*)pre.data;
-    o.prp = (long)pre.stride[0];
-    o.prs = (long)pre.stride[1];
+    o.prp = (int64_t)pre.stride[0];
+    o.prs = (int64_t)pre.stride[1];
     o.post = (float*)post.data;
-    o.pop = (long)post.stride[0];
-    o.pos = (long)post.stride[1];
+    o.pop = (int64_t)post.stride[0];
+    o.pos = (int64_t)post.stride[1];
     o.comb = (float*)comb.data;
-    o.cp = (long)comb.stride[0];
-    o.cs = (long)comb.stride[1];
+    o.cp = (int64_t)comb.stride[0];
+    o.cs = (int64_t)comb.stride[1];
     o.width = (int)width;
     o.iters = (int)iters;
     o.eps = eps;
@@ -1207,14 +1207,14 @@ int mhc_mix_body(const RadArgs* a, RadStream stream) {
  * One column a thread (eight with 16-byte rows), the streams summed from zero in order. */
 
 #define DS_COLLAPSE_PARAMS                                                                         \
-    const uint16_t* h, long hp, const float* pre, long pp, long ps, uint16_t* x, long xp, int n,   \
-    int hc, long rows
+    const uint16_t* h, int64_t hp, const float* pre, int64_t pp, int64_t ps, uint16_t* x, int64_t xp, int n,   \
+    int hc, int64_t rows
 __device__ __forceinline__ void collapse_run(DS_COLLAPSE_PARAMS) {
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i >= n) return;
-    for (long r = blockIdx.y; r < rows; r += gridDim.y) {
+    for (int64_t r = blockIdx.y; r < rows; r += gridDim.y) {
         float v = 0;
-        for (int j = 0; j < hc; ++j) v += pre[r * pp + j * ps] * ds_bf(h[r * hp + (long)j * n + i]);
+        for (int j = 0; j < hc; ++j) v += pre[r * pp + j * ps] * ds_bf(h[r * hp + (int64_t)j * n + i]);
         x[r * xp + i] = ds_bf16(v);
     }
 }
@@ -1227,16 +1227,16 @@ __global__ __launch_bounds__(256) void collapse_kernel(DS_COLLAPSE_PARAMS) {
 #undef DS_COLLAPSE_PARAMS
 
 #define DS_COLLAPSE_VEC_PARAMS                                                                     \
-    const uint16_t* h, long hp, const float* pre, long pp, long ps, uint16_t* x, long xp, int n,   \
-    int hc, long rows
+    const uint16_t* h, int64_t hp, const float* pre, int64_t pp, int64_t ps, uint16_t* x, int64_t xp, int n,   \
+    int hc, int64_t rows
 __device__ __forceinline__ void collapse_vec_run(DS_COLLAPSE_VEC_PARAMS) {
     const int i = (blockIdx.x * 256 + threadIdx.x) * 8;
     if (i >= n) return;
-    for (long r = blockIdx.y; r < rows; r += gridDim.y) {
+    for (int64_t r = blockIdx.y; r < rows; r += gridDim.y) {
         float v[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
         for (int j = 0; j < hc; ++j) {
             const float pj = pre[r * pp + j * ps];
-            const uint4 q = *reinterpret_cast<const uint4*>(h + r * hp + (long)j * n + i);
+            const uint4 q = *reinterpret_cast<const uint4*>(h + r * hp + (int64_t)j * n + i);
             const uint32_t w[4] = { q.x, q.y, q.z, q.w };
 #pragma unroll
             for (int e = 0; e < 8; ++e) v[e] += pj * ds_bf((uint16_t)(w[e >> 1] >> (16 * (e & 1))));
@@ -1258,11 +1258,11 @@ __global__ __launch_bounds__(256) void collapse_vec_kernel(DS_COLLAPSE_VEC_PARAM
 
 int mhc_collapse_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3) return RAD_E_INVAL;
-    const long n = (long)r4d_geti_or(a, "n", 0), hc = (long)r4d_geti_or(a, "hc", 0);
+    const int64_t n = (int64_t)r4d_geti_or(a, "n", 0), hc = (int64_t)r4d_geti_or(a, "hc", 0);
     if (n <= 0 || hc < 2 || hc > 8 || hc * n > INT_MAX) return R4D_NO(RAD_E_SHAPE);
     const RadTensor &h = a->t[0], &pre = a->t[1], &x = a->t[2];
     if (h.rank != 2 || h.shape[0] < 1) return R4D_NO(RAD_E_SHAPE);
-    const long rows = h.shape[0];
+    const int64_t rows = h.shape[0];
     if (h.dtype != RAD_BF16 || pre.dtype != RAD_F32 || x.dtype != RAD_BF16)
         return R4D_NO(RAD_E_DTYPE);
     if (!mat(h, RAD_BF16, rows, hc * n) || !mat_s(pre, RAD_F32, rows, hc) ||
@@ -1275,14 +1275,14 @@ int mhc_collapse_body(const RadArgs* a, RadStream stream) {
     if (n % 8 == 0 && al16(h) && al16(x))
         return R4D_CH_EMIT(chain, stream, collapse_vec_kernel<CH>,
                            dim3((unsigned)((n / 8 + 255) / 256), grid_rows(rows)), dim3(256), 0,
-                           (const uint16_t*)h.data, (long)h.stride[0], (const float*)pre.data,
-                           (long)pre.stride[0], (long)pre.stride[1], (uint16_t*)x.data,
-                           (long)x.stride[0], (int)n, (int)hc, rows);
+                           (const uint16_t*)h.data, (int64_t)h.stride[0], (const float*)pre.data,
+                           (int64_t)pre.stride[0], (int64_t)pre.stride[1], (uint16_t*)x.data,
+                           (int64_t)x.stride[0], (int)n, (int)hc, rows);
     return R4D_CH_EMIT(chain, stream, collapse_kernel<CH>,
                        dim3((unsigned)((n + 255) / 256), grid_rows(rows)), dim3(256), 0,
-                       (const uint16_t*)h.data, (long)h.stride[0], (const float*)pre.data,
-                       (long)pre.stride[0], (long)pre.stride[1], (uint16_t*)x.data,
-                       (long)x.stride[0], (int)n, (int)hc, rows);
+                       (const uint16_t*)h.data, (int64_t)h.stride[0], (const float*)pre.data,
+                       (int64_t)pre.stride[0], (int64_t)pre.stride[1], (uint16_t*)x.data,
+                       (int64_t)x.stride[0], (int)n, (int)hc, rows);
 }
 
 /* ==================================================================== softmax_pool
@@ -1290,12 +1290,12 @@ int mhc_collapse_body(const RadArgs* a, RadStream stream) {
  * each in row order; the exp is recomputed for the third pass (the same value). */
 
 #define DS_SOFTMAX_POOL_PARAMS                                                                     \
-    const float* st, long sp, uint16_t* out, long op, const int32_t* page, long pgs, int n,        \
-    int ratio, long W
+    const float* st, int64_t sp, uint16_t* out, int64_t op, const int32_t* page, int64_t pgs, int n,        \
+    int ratio, int64_t W
 __device__ __forceinline__ void softmax_pool_run(DS_SOFTMAX_POOL_PARAMS) {
     const int c = blockIdx.x * 256 + threadIdx.x;
     if (c >= n) return;
-    for (long w = blockIdx.y; w < W; w += gridDim.y) {
+    for (int64_t w = blockIdx.y; w < W; w += gridDim.y) {
         if (page && page[w * pgs] < 0) continue;
         const float* b = st + w * ratio * sp;
         float mx = -INFINITY;
@@ -1319,22 +1319,22 @@ int softmax_pool_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 2 || !a->t[0].data || !a->t[1].data) return RAD_E_INVAL;
     const RadTensor &st = a->t[0], &out = a->t[1];
     const RadTensor* page = a->n_t > 2 && a->t[2].data ? &a->t[2] : nullptr;
-    const long n = (long)r4d_geti_or(a, "n", 0), ratio = (long)r4d_geti_or(a, "ratio", 0);
+    const int64_t n = (int64_t)r4d_geti_or(a, "n", 0), ratio = (int64_t)r4d_geti_or(a, "ratio", 0);
     if (n < 1 || n > INT_MAX / 2 || ratio < 1 || ratio > 64 || st.rank != 2 || out.rank != 2 ||
         out.shape[0] < 1 || out.shape[1] != n || st.shape[0] != out.shape[0] * ratio ||
         st.shape[1] != 2 * n || (page && rad_tensor_numel(page) < out.shape[0]))
         return R4D_NO(RAD_E_SHAPE);
     if (st.dtype != RAD_F32 || out.dtype != RAD_BF16 || (page && page->dtype != RAD_I32))
         return R4D_NO(RAD_E_DTYPE);
-    const long W = out.shape[0];
-    long pgs = 0;
+    const int64_t W = out.shape[0];
+    int64_t pgs = 0;
     if (!mat(st, RAD_F32, W * ratio, 2 * n) || !mat(out, RAD_BF16, W, n) ||
         (page && !lin_step(*page, &pgs)))
         return R4D_NO(RAD_E_SHAPE);
     return R4D_CH_EMIT(ds_chain(a, W), stream, softmax_pool_kernel<CH>,
                        dim3((unsigned)((n + 255) / 256), grid_rows(W)), dim3(256), 0,
-                       (const float*)st.data, (long)st.stride[0], (uint16_t*)out.data,
-                       (long)out.stride[0], page ? (const int32_t*)page->data : nullptr, pgs,
+                       (const float*)st.data, (int64_t)st.stride[0], (uint16_t*)out.data,
+                       (int64_t)out.stride[0], page ? (const int32_t*)page->data : nullptr, pgs,
                        (int)n, (int)ratio, W);
 }
 
@@ -1342,13 +1342,13 @@ int softmax_pool_body(const RadArgs* a, RadStream stream) {
  * One thread an element; a block's n values land at pg * n as libref writes them. */
 
 #define DS_ENTRY_STORE_PARAMS                                                                      \
-    const uint16_t* x, long xp, const int32_t* page, long pgs, uint16_t* cache, long blocks,       \
-    int n, long W
+    const uint16_t* x, int64_t xp, const int32_t* page, int64_t pgs, uint16_t* cache, int64_t blocks,       \
+    int n, int64_t W
 __device__ __forceinline__ void entry_store_run(DS_ENTRY_STORE_PARAMS) {
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i >= n) return;
-    for (long w = blockIdx.y; w < W; w += gridDim.y) {
-        const long pg = page[w * pgs];
+    for (int64_t w = blockIdx.y; w < W; w += gridDim.y) {
+        const int64_t pg = page[w * pgs];
         if (pg < 0 || pg >= blocks) continue;
         cache[pg * n + i] = ds_bf16(ds_bf(x[w * xp + i]));
     }
@@ -1364,24 +1364,24 @@ __global__ __launch_bounds__(256) void entry_store_kernel(DS_ENTRY_STORE_PARAMS)
 /* format e4m3_e4m3_16 / e4m3_ue8m0_32: one thread a block of an entry packs it with
  * rad_kv_fp8.h's own code (libref's bytes); the entry's last thread zeroes its padding. */
 #define DS_ENTRY_STORE_FP8_PARAMS                                                                  \
-    const uint16_t* x, long xp, const int32_t* page, long pgs, uint8_t* cache, long blocks, int n, \
-    long ne, int f, long W
+    const uint16_t* x, int64_t xp, const int32_t* page, int64_t pgs, uint8_t* cache, int64_t blocks, int n, \
+    int64_t ne, int f, int64_t W
 __device__ __forceinline__ void entry_store_fp8_run(DS_ENTRY_STORE_FP8_PARAMS) {
     const int nb = (int)rad_kvf_block(f), nblk = n / nb;
     const int b = blockIdx.x * 256 + threadIdx.x;
     if (b >= nblk) return;
-    for (long w = blockIdx.y; w < W; w += gridDim.y) {
-        const long pg = page[w * pgs];
+    for (int64_t w = blockIdx.y; w < W; w += gridDim.y) {
+        const int64_t pg = page[w * pgs];
         if (pg < 0 || pg >= blocks) continue;
         float v[32];
-        const uint16_t* xr = x + w * xp + (long)b * nb;
+        const uint16_t* xr = x + w * xp + (int64_t)b * nb;
         for (int i = 0; i < nb; ++i) v[i] = ds_bf(xr[i]);
         uint8_t c[32];
         uint8_t* e = cache + pg * ne;
         e[n + b] = rad_kvf_pack_block(f, v, c);
-        for (int i = 0; i < nb; ++i) e[(long)b * nb + i] = c[i];
+        for (int i = 0; i < nb; ++i) e[(int64_t)b * nb + i] = c[i];
         if (b == nblk - 1)
-            for (long i = n + nblk; i < ne; ++i) e[i] = 0;
+            for (int64_t i = n + nblk; i < ne; ++i) e[i] = 0;
     }
 }
 template <class CH>
@@ -1395,32 +1395,32 @@ __global__ __launch_bounds__(256) void entry_store_fp8_kernel(DS_ENTRY_STORE_FP8
 int entry_store_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3 || !a->t[0].data || !a->t[1].data || !a->t[2].data) return RAD_E_INVAL;
     const RadTensor &x = a->t[0], &page = a->t[1], &cache = a->t[2];
-    const long n = (long)r4d_geti_or(a, "n", 0), bs = (long)r4d_geti_or(a, "block_size", 0);
+    const int64_t n = (int64_t)r4d_geti_or(a, "n", 0), bs = (int64_t)r4d_geti_or(a, "block_size", 0);
     const int f = rad_kvf_parse(r4d_gets(a, "format"));
     if (f < 0) return R4D_NO(RAD_E_UNSUPPORTED);
-    const long ne = f ? (long)rad_kvf_bytes(f, n) : n;
+    const int64_t ne = f ? (int64_t)rad_kvf_bytes(f, n) : n;
     if (n < 1 || n > INT_MAX || ne < 1 || bs < 1 || x.rank != 2 || x.shape[0] < 1 || x.shape[1] != n ||
         rad_tensor_numel(&page) < x.shape[0] || cache.rank != 4 || cache.shape[2] != bs ||
         cache.shape[1] * cache.shape[2] * cache.shape[3] != ne)
         return R4D_NO(RAD_E_SHAPE);
     if (x.dtype != RAD_BF16 || page.dtype != RAD_I32 || cache.dtype != (f ? RAD_F8E4M3 : RAD_BF16))
         return R4D_NO(RAD_E_DTYPE);
-    const long W = x.shape[0];
-    long pgs;
+    const int64_t W = x.shape[0];
+    int64_t pgs;
     if (!mat(x, RAD_BF16, W, n) || !lin_step(page, &pgs)) return R4D_NO(RAD_E_SHAPE);
     const bool chain = ds_chain(a, W);
     if (f) {
         if (!rad_tensor_is_contiguous(&cache)) return R4D_NO(RAD_E_SHAPE);
-        const long nblk = n / rad_kvf_block(f);
+        const int64_t nblk = n / rad_kvf_block(f);
         return R4D_CH_EMIT(chain, stream, entry_store_fp8_kernel<CH>,
                            dim3((unsigned)((nblk + 255) / 256), grid_rows(W)), dim3(256), 0,
-                           (const uint16_t*)x.data, (long)x.stride[0], (const int32_t*)page.data,
-                           pgs, (uint8_t*)cache.data, (long)cache.shape[0], (int)n, ne, f, W);
+                           (const uint16_t*)x.data, (int64_t)x.stride[0], (const int32_t*)page.data,
+                           pgs, (uint8_t*)cache.data, (int64_t)cache.shape[0], (int)n, ne, f, W);
     }
     return R4D_CH_EMIT(chain, stream, entry_store_kernel<CH>,
                        dim3((unsigned)((n + 255) / 256), grid_rows(W)), dim3(256), 0,
-                       (const uint16_t*)x.data, (long)x.stride[0], (const int32_t*)page.data, pgs,
-                       (uint16_t*)cache.data, (long)cache.shape[0], (int)n, W);
+                       (const uint16_t*)x.data, (int64_t)x.stride[0], (const int32_t*)page.data, pgs,
+                       (uint16_t*)cache.data, (int64_t)cache.shape[0], (int)n, W);
 }
 
 /* ==================================================================== router_scored_topk
@@ -1454,16 +1454,16 @@ __device__ __forceinline__ unsigned long long ds_wave_max_u64(unsigned long long
 }
 
 #define DS_ROUTER_SCORED_PARAMS                                                                    \
-    const float* logits, long lp, const float* bias, long bp, const float* bias_vl, long bpv,      \
-    const int32_t* mask, long mp, int32_t* ids, long ip, float* weights, long wp, long m, int ne,  \
+    const float* logits, int64_t lp, const float* bias, int64_t bp, const float* bias_vl, int64_t bpv,      \
+    const int32_t* mask, int64_t mp, int32_t* ids, int64_t ip, float* weights, int64_t wp, int64_t m, int ne,  \
     int k, int norm, float factor
 template <int OWN, int SCORE, bool VariableLen>
 __device__ __forceinline__ void router_scored_run(DS_ROUTER_SCORED_PARAMS) {
     const int lane = threadIdx.x & 31;
-    const long r = (long)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int64_t r = (int64_t)blockIdx.x * 4 + (threadIdx.x >> 5);
     if (r >= m) return;
     const float* bsel = bias;
-    long bs = bp;
+    int64_t bs = bp;
     if constexpr (VariableLen) {
         if (mask[r * mp] != 0) {
             bsel = bias_vl;
@@ -1475,7 +1475,7 @@ __device__ __forceinline__ void router_scored_run(DS_ROUTER_SCORED_PARAMS) {
     for (int i = 0; i < OWN; ++i) {
         const int e = lane + 32 * i, ec = e < ne ? e : 0;
         const float x = logits[r * lp + ec];
-        bv[i] = bsel[(long)ec * bs];
+        bv[i] = bsel[(int64_t)ec * bs];
         p[i] = e < ne ? x : 0.0f;
     }
     if (SCORE == kSoftmax) {
@@ -1560,17 +1560,17 @@ __global__ __launch_bounds__(128) void router_scored_kernel(DS_ROUTER_SCORED_PAR
 
 template <int SCORE, bool VariableLen = false>
 int router_emit(RadStream stream, const RadTensor& lg, const RadTensor& bias,
-                const float* bias_vl, long bpv, const int32_t* mask, long mp,
+                const float* bias_vl, int64_t bpv, const int32_t* mask, int64_t mp,
                 const RadTensor& ids, const RadTensor& w, int ne, int k, int norm, float factor,
                 bool asked) {
-    const long m = lg.shape[0];
+    const int64_t m = lg.shape[0];
     const dim3 grid((unsigned)((m + 3) / 4));
     const bool chain = asked && r4d_chain_rows_ok(m);
 #define ROUTER(OWN)                                                                                \
     return R4D_CH_EMIT(chain, stream, (router_scored_kernel<OWN, SCORE, VariableLen, CH>), grid,     \
-                       dim3(128), 0, (const float*)lg.data, (long)lg.stride[0],                    \
-                       (const float*)bias.data, (long)bias.stride[0], bias_vl, bpv, mask, mp,      \
-                       (int32_t*)ids.data, (long)ids.stride[0], (float*)w.data, (long)w.stride[0], \
+                       dim3(128), 0, (const float*)lg.data, (int64_t)lg.stride[0],                    \
+                       (const float*)bias.data, (int64_t)bias.stride[0], bias_vl, bpv, mask, mp,      \
+                       (int32_t*)ids.data, (int64_t)ids.stride[0], (float*)w.data, (int64_t)w.stride[0], \
                        m, ne, k, norm, factor)
     if (ne <= 128) ROUTER(4);
     if (ne <= 256) ROUTER(8);
@@ -1590,7 +1590,7 @@ int router_scored_body(const RadArgs* a, RadStream stream) {
     else if (!std::strcmp(sc, "softmax")) score = kSoftmax;
     else return R4D_NO(RAD_E_UNSUPPORTED);
     const RadTensor &lg = a->t[0], &bias = a->t[1], &ids = a->t[2], &w = a->t[3];
-    const long ne = (long)r4d_geti_or(a, "n_expert", 0), k = (long)r4d_geti_or(a, "top_k", 0);
+    const int64_t ne = (int64_t)r4d_geti_or(a, "n_expert", 0), k = (int64_t)r4d_geti_or(a, "top_k", 0);
     const float factor = (float)r4d_getf(a, "route_scale", 0);
     const int norm = r4d_geti_or(a, "norm", 0) != 0 ? 1 : 0;
     if (ne < 1 || ne > 512 || k < 1 || k > 32 || k > ne || !std::isfinite(factor) || factor <= 0 ||
@@ -1627,8 +1627,8 @@ template <int SCORE>
 int router_vl_emit(RadStream stream, const RadTensor& lg, const RadTensor& bias,
                    const RadTensor& vl, const RadTensor& mask, const RadTensor& ids,
                    const RadTensor& w, int ne, int k, int norm, float factor, bool asked) {
-    return router_emit<SCORE, true>(stream, lg, bias, (const float*)vl.data, (long)vl.stride[0],
-                                    (const int32_t*)mask.data, (long)mask.stride[0], ids, w, ne, k,
+    return router_emit<SCORE, true>(stream, lg, bias, (const float*)vl.data, (int64_t)vl.stride[0],
+                                    (const int32_t*)mask.data, (int64_t)mask.stride[0], ids, w, ne, k,
                                     norm, factor, asked);
 }
 
@@ -1644,7 +1644,7 @@ int router_scored_vl_body(const RadArgs* a, RadStream stream) {
     else return R4D_NO(RAD_E_UNSUPPORTED);
     const RadTensor &lg = a->t[0], &bias = a->t[1], &vl = a->t[2], &mask = a->t[3], &ids = a->t[4],
                     &w = a->t[5];
-    const long ne = (long)r4d_geti_or(a, "n_expert", 0), k = (long)r4d_geti_or(a, "top_k", 0);
+    const int64_t ne = (int64_t)r4d_geti_or(a, "n_expert", 0), k = (int64_t)r4d_geti_or(a, "top_k", 0);
     const float factor = (float)r4d_getf(a, "route_scale", 0);
     const int norm = r4d_geti_or(a, "norm", 0) != 0 ? 1 : 0;
     if (ne < 1 || ne > 512 || k < 1 || k > 32 || k > ne || !std::isfinite(factor) || factor <= 0 ||
@@ -1676,14 +1676,14 @@ int router_scored_vl_body(const RadArgs* a, RadStream stream) {
 }
 
 #define DS_EMBED_PLANES_PARAMS                                                                     \
-    const int32_t* tok, long ts, const uint8_t* codes, long rb, uint32_t cdt, const void* scale,   \
-    uint32_t sdt, long sp, long ss, const void* table, uint32_t tdt, uint16_t* x, long xp, int E,  \
-    int G, long V, long voff, float mult, long M
+    const int32_t* tok, int64_t ts, const uint8_t* codes, int64_t rb, uint32_t cdt, const void* scale,   \
+    uint32_t sdt, int64_t sp, int64_t ss, const void* table, uint32_t tdt, uint16_t* x, int64_t xp, int E,  \
+    int G, int64_t V, int64_t voff, float mult, int64_t M
 __device__ __forceinline__ void embed_planes_run(DS_EMBED_PLANES_PARAMS) {
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i >= E) return;
-    for (long m = blockIdx.y; m < M; m += gridDim.y) {
-        const long id = (long)tok[m * ts] - voff;
+    for (int64_t m = blockIdx.y; m < M; m += gridDim.y) {
+        const int64_t id = (int64_t)tok[m * ts] - voff;
         float val = 0.0f;
         if (id >= 0 && id < V) {
             const uint8_t* row = codes + id * rb;
@@ -1698,7 +1698,7 @@ __device__ __forceinline__ void embed_planes_run(DS_EMBED_PLANES_PARAMS) {
             }
             const float v = table ? ds_ld(tdt, table, code)
                 : cdt == RAD_F8E4M3 ? ds_e4m3((uint32_t)code) : (float)code;
-            val = v * ds_ld(sdt, scale, id * sp + (long)(i / G) * ss) * mult;
+            val = v * ds_ld(sdt, scale, id * sp + (int64_t)(i / G) * ss) * mult;
         }
         x[m * xp + i] = ds_bf16(val);
     }
@@ -1725,8 +1725,8 @@ int embed_planes_body(const RadArgs* a, RadStream stream) {
         return RAD_E_INVAL;
     const RadTensor &tok = a->t[0], &cd = a->t[1], &sc = a->t[2], &tb = a->t[3], &x = a->t[4];
     const bool tab = tb.data != nullptr;
-    const long E = (long)r4d_geti_or(a, "n_embd", 0), V = (long)r4d_geti_or(a, "n_vocab", 0);
-    const long G = (long)r4d_geti_or(a, "group", 0), voff = (long)r4d_geti_or(a, "vocab_offset", 0);
+    const int64_t E = (int64_t)r4d_geti_or(a, "n_embd", 0), V = (int64_t)r4d_geti_or(a, "n_vocab", 0);
+    const int64_t G = (int64_t)r4d_geti_or(a, "group", 0), voff = (int64_t)r4d_geti_or(a, "vocab_offset", 0);
     const float mult = (float)r4d_getf(a, "mult", 1.0);
     if (E <= 0 || E > INT_MAX || V <= 0 || G <= 0 || E % G || voff < 0 || cd.rank != 2 ||
         cd.shape[0] < V || cd.shape[1] != E || sc.rank != 2 || sc.shape[0] < V ||
@@ -1742,25 +1742,25 @@ int embed_planes_body(const RadArgs* a, RadStream stream) {
     if (!float_plane_dt(sc.dtype) || (tab && !table_dt(tb.dtype)) || tok.dtype != RAD_I32 ||
         x.dtype != RAD_BF16)
         return R4D_NO(RAD_E_DTYPE);
-    const long rb = (long)rad_dtype_bytes(cdt, E);
-    const long nx = (long)rad_tensor_numel(&x);
+    const int64_t rb = (int64_t)rad_dtype_bytes(cdt, E);
+    const int64_t nx = (int64_t)rad_tensor_numel(&x);
     if (rb <= 0 || nx < E || nx % E) return R4D_NO(RAD_E_SHAPE);
-    const long M = nx / E;
-    long xp;
+    const int64_t M = nx / E;
+    int64_t xp;
     if (x.rank == 2 && x.shape[1] == E) {
         if (x.stride[1] != 1) return R4D_NO(RAD_E_SHAPE);
-        xp = (long)x.stride[0];
+        xp = (int64_t)x.stride[0];
     } else if (rad_tensor_is_contiguous(&x)) {
         xp = E;
     } else {
         return R4D_NO(RAD_E_SHAPE);
     }
-    long ts;
+    int64_t ts;
     if (rad_tensor_numel(&tok) < M || !lin_step(tok, &ts)) return R4D_NO(RAD_E_SHAPE);
     return R4D_CH_EMIT(ds_chain(a, M), stream, embed_planes_kernel<CH>,
                        dim3((unsigned)((E + 255) / 256), grid_rows(M)), dim3(256), 0,
                        (const int32_t*)tok.data, ts, (const uint8_t*)cd.data, rb, cdt,
-                       (const void*)sc.data, sc.dtype, (long)sc.stride[0], (long)sc.stride[1],
+                       (const void*)sc.data, sc.dtype, (int64_t)sc.stride[0], (int64_t)sc.stride[1],
                        tab ? (const void*)tb.data : nullptr, tab ? tb.dtype : 0u,
                        (uint16_t*)x.data, xp, (int)E, (int)G, V, voff, mult, M);
 }
@@ -1798,9 +1798,9 @@ __device__ __forceinline__ float fz_block_sum(float v, float* lds) {
 // rope_rows' operands and geometry, as rope_rows_body passes them to rope_rows_kernel.
 struct FzRope {
     const float* cs;
-    long cp, cst;
+    int64_t cp, cst;
     const int32_t* pos;
-    long ps, tab_rows;
+    int64_t ps, tab_rows;
     int hd, half, off, pairs, gptj;
     float sign;
 };
@@ -1824,11 +1824,11 @@ __device__ __forceinline__ void fz_quant_group(const uint16_t* buf, uint16_t* yr
 __device__ __forceinline__ void fz_quant_serial(const uint16_t* buf, uint16_t* yr, int n, int block,
                                                 uint32_t width, int fmt, int sc) {
     for (int b = (int)threadIdx.x; b < n / block; b += (int)width) {
-        const uint16_t* p = buf + (long)b * block;
+        const uint16_t* p = buf + (int64_t)b * block;
         float amax = 0;
         for (int i = 0; i < block; ++i) amax = ds_max(amax, fabsf(ds_bf(p[i])));
         const float s = block_scale(amax, fmt, sc);
-        for (int i = 0; i < block; ++i) yr[(long)b * block + i] = ds_bf16(roundtrip(ds_bf(p[i]), s, fmt));
+        for (int i = 0; i < block; ++i) yr[(int64_t)b * block + i] = ds_bf16(roundtrip(ds_bf(p[i]), s, fmt));
     }
 }
 
@@ -1882,14 +1882,14 @@ __device__ __forceinline__ void norm_rope_rt_run(DS_NORM_ROPE_RT_PARAMS) {
     }
     __syncthreads();
 
-    const long p = r.pos[(long)m * r.ps];
+    const int64_t p = r.pos[(int64_t)m * r.ps];
     if (p >= 0 && p < r.tab_rows)
         for (int q = (int)threadIdx.x; q < r.pairs; q += (int)THR) {
             const int hh = q / r.half, i = q - hh * r.half;
-            const long ia = (long)hh * r.hd + r.off + (r.gptj ? 2 * i : i);
-            const long ib = r.gptj ? ia + 1 : ia + r.half;
-            const float c = r.cs[p * r.cp + (long)i * r.cst];
-            const float sn = r.sign * r.cs[p * r.cp + (long)(r.half + i) * r.cst];
+            const int64_t ia = (int64_t)hh * r.hd + r.off + (r.gptj ? 2 * i : i);
+            const int64_t ib = r.gptj ? ia + 1 : ia + r.half;
+            const float c = r.cs[p * r.cp + (int64_t)i * r.cst];
+            const float sn = r.sign * r.cs[p * r.cp + (int64_t)(r.half + i) * r.cst];
             const float va = ds_bf(fz_row[ia]), vb = ds_bf(fz_row[ib]);
             fz_row[ia] = ds_bf16(va * c - vb * sn);
             fz_row[ib] = ds_bf16(va * sn + vb * c);
@@ -1919,7 +1919,7 @@ __global__ __launch_bounds__(THR) void norm_rope_rt_kernel(DS_NORM_ROPE_RT_PARAM
  * a rotated column takes its gptj partner (the other lane of its even/odd pair, the same wave)
  * by a shuffle, forms its half of rope_rows' pair and rounds it as rope_rows stores it. */
 template <int B, class CH>
-__global__ __launch_bounds__(256) void rope_rt_kernel(uint16_t* x, long xp, int n, long rows,
+__global__ __launch_bounds__(256) void rope_rt_kernel(uint16_t* x, int64_t xp, int n, int64_t rows,
                                                       FzRope r, int fmt, int sc) {
     if (CH::on) r4d_chain_wait_vec();
     const int col = blockIdx.x * 256 + threadIdx.x;
@@ -1928,15 +1928,15 @@ __global__ __launch_bounds__(256) void rope_rt_kernel(uint16_t* x, long xp, int 
     const bool rot = in && d >= 0 && d < 2 * r.half;
     const int i = d >> 1;
     const bool is_a = (d & 1) == 0;
-    for (long m = blockIdx.y; m < rows; m += gridDim.y) {
+    for (int64_t m = blockIdx.y; m < rows; m += gridDim.y) {
         uint16_t* row = x + m * xp;
         const uint32_t h = in ? (uint32_t)row[col] : 0u;
         const uint32_t hp = (uint32_t)__shfl_xor((int)h, 1);
         float v = ds_bf((uint16_t)h);
-        const long p = r.pos[m * r.ps];
+        const int64_t p = r.pos[m * r.ps];
         if (rot && p >= 0 && p < r.tab_rows) {
-            const float c = r.cs[p * r.cp + (long)i * r.cst];
-            const float sn = r.sign * r.cs[p * r.cp + (long)(r.half + i) * r.cst];
+            const float c = r.cs[p * r.cp + (int64_t)i * r.cst];
+            const float sn = r.sign * r.cs[p * r.cp + (int64_t)(r.half + i) * r.cst];
             const float va = is_a ? v : ds_bf((uint16_t)hp), vb = is_a ? ds_bf((uint16_t)hp) : v;
             v = ds_bf(is_a ? ds_bf16(va * c - vb * sn) : ds_bf16(va * sn + vb * c));
         }
@@ -1955,22 +1955,22 @@ __global__ __launch_bounds__(256) void rope_rt_kernel(uint16_t* x, long xp, int 
  * tree order (fmaxf is exact and the inputs are normalized non-NaN), so the 4-lane local max over
  * 8 values each gives the same scale bits as the old 32-lane xor tree. */
 template <class CH>
-__global__ __launch_bounds__(256) void rope_rt_vec_kernel(uint16_t* x, long xp, int n, long rows,
+__global__ __launch_bounds__(256) void rope_rt_vec_kernel(uint16_t* x, int64_t xp, int n, int64_t rows,
                                                           FzRope r, int fmt, int sc) {
     if (CH::on) r4d_chain_wait();
-    const long tid = (long)blockIdx.x * 256 + threadIdx.x;
-    const long col0 = tid * 8;
+    const int64_t tid = (int64_t)blockIdx.x * 256 + threadIdx.x;
+    const int64_t col0 = tid * 8;
     const bool in = col0 < n;
-    const int hh = (int)(col0 / r.hd), d0 = (int)(col0 - (long)hh * r.hd - r.off);
+    const int hh = (int)(col0 / r.hd), d0 = (int)(col0 - (int64_t)hh * r.hd - r.off);
     const bool rot = in && d0 >= 0 && d0 < 2 * r.half;
-    for (long g = blockIdx.y; g * 8 < rows; g += gridDim.y) {
-        const long m0 = g * 8;
+    for (int64_t g = blockIdx.y; g * 8 < rows; g += gridDim.y) {
+        const int64_t m0 = g * 8;
 #pragma unroll 1
         for (int rr = 0; rr < 8; ++rr) {
-            const long m = m0 + rr;
+            const int64_t m = m0 + rr;
             if (m >= rows) break;
             uint16_t* row = x + m * xp;
-            const long p = r.pos[m * r.ps];
+            const int64_t p = r.pos[m * r.ps];
             if (in) {
                 const uint4 raw = *reinterpret_cast<const uint4*>(row + col0);
                 const uint16_t h[8] = {
@@ -1983,8 +1983,8 @@ __global__ __launch_bounds__(256) void rope_rt_vec_kernel(uint16_t* x, long xp, 
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         const int i = (d0 >> 1) + j;
-                        const float c = r.cs[p * r.cp + (long)i * r.cst];
-                        const float sn = r.sign * r.cs[p * r.cp + (long)(r.half + i) * r.cst];
+                        const float c = r.cs[p * r.cp + (int64_t)i * r.cst];
+                        const float sn = r.sign * r.cs[p * r.cp + (int64_t)(r.half + i) * r.cst];
                         const float va = ds_bf(h[2 * j]), vb = ds_bf(h[2 * j + 1]);
                         v[2 * j] = ds_bf(ds_bf16(va * c - vb * sn));
                         v[2 * j + 1] = ds_bf(ds_bf16(va * sn + vb * c));
@@ -2026,7 +2026,7 @@ __global__ __launch_bounds__(256) void rope_rt_vec_kernel(uint16_t* x, long xp, 
  * gains stay in registers across the barrier, else the second pass re-reads what this thread stored
  * (as add_rmsnorm_body), so no barrier between. HCM: streams loaded a column (4 or 8, hc <= HCM). */
 #define DS_COLLAPSE_NORM_PARAMS                                                                    \
-    const uint16_t* __restrict__ h, long hp, const float* __restrict__ pre, long pp, long pst,     \
+    const uint16_t* __restrict__ h, int64_t hp, const float* __restrict__ pre, int64_t pp, int64_t pst,     \
     uint16_t* __restrict__ x, uint32_t x_ld, const void* __restrict__ w, uint16_t* __restrict__ y, \
     uint32_t y_ld, uint32_t n, int hc, float eps, float wadd, float mult, uint32_t M
 template <bool WF32, uint32_t THR, int HCM>
@@ -2034,12 +2034,12 @@ __device__ __forceinline__ void collapse_norm_run(DS_COLLAPSE_NORM_PARAMS) {
     __shared__ float lds[THR / kFzWave];
     const uint32_t m = blockIdx.x;
     if (m >= M) return;
-    const uint16_t* __restrict__ hr = h + (long)m * hp;
-    const float* __restrict__ pr = pre + (long)m * pp;
+    const uint16_t* __restrict__ hr = h + (int64_t)m * hp;
+    const float* __restrict__ pr = pre + (int64_t)m * pp;
     uint16_t* __restrict__ xr = x + (size_t)m * x_ld;
     float pj[HCM];
 #pragma unroll
-    for (int j = 0; j < HCM; ++j) pj[j] = pr[(long)(j < hc ? j : hc - 1) * pst];
+    for (int j = 0; j < HCM; ++j) pj[j] = pr[(int64_t)(j < hc ? j : hc - 1) * pst];
     const bool one = n <= (uint32_t)kFzCols * THR;
     float xv[kFzCols], gv[kFzCols];
     float ss = 0.0f;
@@ -2050,7 +2050,7 @@ __device__ __forceinline__ void collapse_norm_run(DS_COLLAPSE_NORM_PARAMS) {
         for (int c = 0; c < kFzCols; ++c) {
             const uint32_t i = min(i0 + (uint32_t)c * THR, n - 1);
 #pragma unroll
-            for (int j = 0; j < HCM; ++j) hv[c][j] = hr[(long)(j < hc ? j : hc - 1) * n + i];
+            for (int j = 0; j < HCM; ++j) hv[c][j] = hr[(int64_t)(j < hc ? j : hc - 1) * n + i];
             gv[c] = WF32 ? ((const float*)w)[i] : bf16_to_f32(((const uint16_t*)w)[i]);
         }
 #pragma unroll
@@ -2109,9 +2109,9 @@ __global__ __launch_bounds__(THR) void collapse_norm_kernel(DS_COLLAPSE_NORM_PAR
  * h[j] over the source streams in order, then + post[k] * x, f32_to_bf16), stores it, and collapses
  * the stored values (collapse_kernel's sum over k, ds_bf16); the norm is collapse_norm_kernel's. */
 #define DS_POST_COLLAPSE_NORM_PARAMS                                                               \
-    const uint16_t* __restrict__ xin, long xp, const uint16_t* __restrict__ h, long hp,            \
-    const float* __restrict__ post, long ptp, const float* __restrict__ comb, long cbp,            \
-    uint16_t* __restrict__ out, long op, const float* __restrict__ pre, long pp, long pst,         \
+    const uint16_t* __restrict__ xin, int64_t xp, const uint16_t* __restrict__ h, int64_t hp,            \
+    const float* __restrict__ post, int64_t ptp, const float* __restrict__ comb, int64_t cbp,            \
+    uint16_t* __restrict__ out, int64_t op, const float* __restrict__ pre, int64_t pp, int64_t pst,         \
     uint16_t* __restrict__ x, uint32_t x_ld, const void* __restrict__ w, uint16_t* __restrict__ y, \
     uint32_t y_ld, uint32_t n, int hc, float eps, float wadd, float mult, uint32_t M
 template <bool WF32, uint32_t THR, int HCM>
@@ -2119,19 +2119,19 @@ __device__ __forceinline__ void post_collapse_norm_run(DS_POST_COLLAPSE_NORM_PAR
     __shared__ float lds[THR / kFzWave];
     const uint32_t m = blockIdx.x;
     if (m >= M) return;
-    const uint16_t* __restrict__ xir = xin + (long)m * xp;
-    const uint16_t* __restrict__ hr = h + (long)m * hp;
-    uint16_t* __restrict__ orow = out + (long)m * op;
-    const float* __restrict__ pr = pre + (long)m * pp;
+    const uint16_t* __restrict__ xir = xin + (int64_t)m * xp;
+    const uint16_t* __restrict__ hr = h + (int64_t)m * hp;
+    uint16_t* __restrict__ orow = out + (int64_t)m * op;
+    const float* __restrict__ pr = pre + (int64_t)m * pp;
     uint16_t* __restrict__ xr = x + (size_t)m * x_ld;
     float pj[HCM], pk[HCM], cb[HCM][HCM];
 #pragma unroll
     for (int k = 0; k < HCM; ++k) {
         const int kk = k < hc ? k : hc - 1;
-        pj[k] = pr[(long)kk * pst];
-        pk[k] = post[(long)m * ptp + kk];
+        pj[k] = pr[(int64_t)kk * pst];
+        pk[k] = post[(int64_t)m * ptp + kk];
 #pragma unroll
-        for (int j = 0; j < HCM; ++j) cb[j][k] = comb[(long)m * cbp + (j < hc ? j : hc - 1) * hc + kk];
+        for (int j = 0; j < HCM; ++j) cb[j][k] = comb[(int64_t)m * cbp + (j < hc ? j : hc - 1) * hc + kk];
     }
     const bool one = n <= (uint32_t)kFzCols * THR;
     float xv[kFzCols], gv[kFzCols];
@@ -2143,7 +2143,7 @@ __device__ __forceinline__ void post_collapse_norm_run(DS_POST_COLLAPSE_NORM_PAR
         for (int c = 0; c < kFzCols; ++c) {
             const uint32_t i = min(i0 + (uint32_t)c * THR, n - 1);
 #pragma unroll
-            for (int j = 0; j < HCM; ++j) hv[c][j] = hr[(long)(j < hc ? j : hc - 1) * n + i];
+            for (int j = 0; j < HCM; ++j) hv[c][j] = hr[(int64_t)(j < hc ? j : hc - 1) * n + i];
             xi[c] = xir[i];
             gv[c] = WF32 ? ((const float*)w)[i] : bf16_to_f32(((const uint16_t*)w)[i]);
         }
@@ -2160,7 +2160,7 @@ __device__ __forceinline__ void post_collapse_norm_run(DS_POST_COLLAPSE_NORM_PAR
                     if (j < hc) u += cb[j][k] * bf16_to_f32((uint16_t)hv[c][j]);
                 u += pk[k] * bf16_to_f32((uint16_t)xi[c]);
                 const uint16_t o = f32_to_bf16(u);
-                if (i < n) orow[(long)k * n + i] = o;
+                if (i < n) orow[(int64_t)k * n + i] = o;
                 v += pj[k] * ds_bf(o);
             }
             const uint16_t b = ds_bf16(v);
@@ -2224,10 +2224,10 @@ bool fz_quant_fmt(const RadArgs* a, int* fmt, int* sc) {
 
 // rope_rows_body's checks over `x` [M, nh*hd] and its cos_sin / positions, into an FzRope.
 int fz_rope_args(const RadArgs* a, const RadTensor& x, const RadTensor& cs, const RadTensor& pos,
-                 long M, FzRope* r) {
-    const long nh = (long)r4d_geti_or(a, "n_head", 0), hd = (long)r4d_geti_or(a, "head_dim", 0);
-    const long rot = (long)r4d_geti_or(a, "rot", 0), off = (long)r4d_geti_or(a, "off", -1);
-    const long inv = (long)r4d_geti_or(a, "inverse", -1);
+                 int64_t M, FzRope* r) {
+    const int64_t nh = (int64_t)r4d_geti_or(a, "n_head", 0), hd = (int64_t)r4d_geti_or(a, "head_dim", 0);
+    const int64_t rot = (int64_t)r4d_geti_or(a, "rot", 0), off = (int64_t)r4d_geti_or(a, "off", -1);
+    const int64_t inv = (int64_t)r4d_geti_or(a, "inverse", -1);
     const char* mode = r4d_gets(a, "mode");
     if (!mode) return RAD_E_UNSUPPORTED;
     const bool gptj = !std::strcmp(mode, "gptj");
@@ -2236,16 +2236,16 @@ int fz_rope_args(const RadArgs* a, const RadTensor& x, const RadTensor& cs, cons
         (inv != 0 && inv != 1) || nh * hd > INT_MAX)
         return RAD_E_SHAPE;
     if (x.dtype != RAD_BF16 || cs.dtype != RAD_F32 || pos.dtype != RAD_I32) return RAD_E_DTYPE;
-    long ps;
+    int64_t ps;
     if (!mat(x, RAD_BF16, M, nh * hd) || !cs.data || cs.rank != 2 || cs.shape[1] != rot ||
         rad_tensor_numel(&pos) != M || !lin_step(pos, &ps))
         return RAD_E_SHAPE;
     r->cs = (const float*)cs.data;
-    r->cp = (long)cs.stride[0];
-    r->cst = (long)cs.stride[1];
+    r->cp = (int64_t)cs.stride[0];
+    r->cst = (int64_t)cs.stride[1];
     r->pos = (const int32_t*)pos.data;
     r->ps = ps;
-    r->tab_rows = (long)cs.shape[0];
+    r->tab_rows = (int64_t)cs.shape[0];
     r->hd = (int)hd;
     r->half = (int)(rot / 2);
     r->off = (int)off;
@@ -2256,7 +2256,7 @@ int fz_rope_args(const RadArgs* a, const RadTensor& x, const RadTensor& cs, cons
 }
 
 // Most columns the fused norm holds in LDS (the row as bf16); the row's constraint says the same.
-constexpr long kFzMaxN = 16384;
+constexpr int64_t kFzMaxN = 16384;
 
 /* x [M, n] (rows as rmsnorm reads them), w, y [M, n], cos_sin, positions. */
 int norm_rope_rt_body(const RadArgs* a, RadStream stream) {
@@ -2273,7 +2273,7 @@ int norm_rope_rt_body(const RadArgs* a, RadStream stream) {
     if (x_ld < 0) return R4D_NO(RAD_E_STRIDE);
     if (M <= 0 || M > INT_MAX) return R4D_NO(RAD_E_SHAPE);
     FzRope r;
-    const int rc = fz_rope_args(a, y, cs, pos, (long)M, &r);
+    const int rc = fz_rope_args(a, y, cs, pos, (int64_t)M, &r);
     if (rc != RAD_OK) return R4D_NO(rc);
     if ((long long)r.hd * (r.pairs / r.half) != n) return R4D_NO(RAD_E_SHAPE);
     const long long block = r4d_geti_or(a, "block", 0);
@@ -2284,7 +2284,7 @@ int norm_rope_rt_body(const RadArgs* a, RadStream stream) {
     const float mult = (float)r4d_getf(a, "mult", 1.0);
     const int thr = r4d_act_threads((int)M, (int)n);
     const uint32_t lds = (uint32_t)(n * sizeof(uint16_t));
-    const bool chain = ds_chain(a, (long)M);
+    const bool chain = ds_chain(a, (int64_t)M);
 #define FZ_NRQ(WF, T)                                                                              \
     R4D_CH_EMIT(chain, stream, (norm_rope_rt_kernel<WF, T, CH>),                                   \
                 dim3(r4d_cliff_rows((uint32_t)M, 1, T / kFzWave)), dim3(T), lds,                   \
@@ -2306,12 +2306,12 @@ int rope_rt_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3 || !a->t[0].data || !a->t[1].data || !a->t[2].data) return RAD_E_INVAL;
     const RadTensor &x = a->t[0], &cs = a->t[1], &pos = a->t[2];
     if (x.rank != 2 || x.shape[0] < 1) return R4D_NO(RAD_E_SHAPE);
-    const long M = (long)x.shape[0];
+    const int64_t M = (int64_t)x.shape[0];
     FzRope r;
     const int rc = fz_rope_args(a, x, cs, pos, M, &r);
     if (rc != RAD_OK) return R4D_NO(rc);
-    const long n = (long)r.hd * (r.pairs / r.half);
-    const long block = (long)r4d_geti_or(a, "block", 0);
+    const int64_t n = (int64_t)r.hd * (r.pairs / r.half);
+    const int64_t block = (int64_t)r4d_geti_or(a, "block", 0);
     int fmt, sc;
     if (!fz_quant_fmt(a, &fmt, &sc)) return R4D_NO(RAD_E_UNSUPPORTED);
     if (block < 1 || n % block) return R4D_NO(RAD_E_SHAPE);
@@ -2335,7 +2335,7 @@ int rope_rt_body(const RadArgs* a, RadStream stream) {
         return quant_rt_body(&q, stream);
     }
     uint16_t* xd = (uint16_t*)x.data;
-    const long xp = (long)x.stride[0];
+    const int64_t xp = (int64_t)x.stride[0];
     const bool chain = ds_chain(a, M);
     if (pf_small_on() && M >= 64 && block == 32 && (n % 2048) == 0 && (r.hd % 8) == 0 &&
         (r.off % 8) == 0 && ((2 * r.half) % 8) == 0 && (xp % 8) == 0 &&
@@ -2365,12 +2365,12 @@ int rope_rt_body(const RadArgs* a, RadStream stream) {
 /* h [M, hc*n], pre [M, hc] f32, x [M, n] (the collapsed row, stored), w, y (rows as rmsnorm). */
 int collapse_norm_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 5) return RAD_E_INVAL;
-    const long n = (long)r4d_geti_or(a, "n", 0), hc = (long)r4d_geti_or(a, "hc", 0);
+    const int64_t n = (int64_t)r4d_geti_or(a, "n", 0), hc = (int64_t)r4d_geti_or(a, "hc", 0);
     if (n <= 0 || hc < 2 || hc > 8 || hc * n > INT_MAX) return R4D_NO(RAD_E_SHAPE);
     const RadTensor &h = a->t[0], &pre = a->t[1], &x = a->t[2], &w = a->t[3], &y = a->t[4];
     if (!w.data || !y.data) return R4D_NO(RAD_E_INVAL);
     if (h.rank != 2 || h.shape[0] < 1) return R4D_NO(RAD_E_SHAPE);
-    const long rows = h.shape[0];
+    const int64_t rows = h.shape[0];
     if (h.dtype != RAD_BF16 || pre.dtype != RAD_F32 || x.dtype != RAD_BF16 || y.dtype != RAD_BF16)
         return R4D_NO(RAD_E_DTYPE);
     if (!mat(h, RAD_BF16, rows, hc * n) || !mat_s(pre, RAD_F32, rows, hc) ||
@@ -2390,8 +2390,8 @@ int collapse_norm_body(const RadArgs* a, RadStream stream) {
 #define FZ_CN(WF, T, HM)                                                                           \
     R4D_CH_EMIT(chain, stream, (collapse_norm_kernel<WF, T, HM, CH>),                              \
                 dim3(r4d_cliff_rows((uint32_t)rows, 1, T / kFzWave)), dim3(T), 0,                  \
-                (const uint16_t*)h.data, (long)h.stride[0], (const float*)pre.data,                \
-                (long)pre.stride[0], (long)pre.stride[1], (uint16_t*)x.data,                       \
+                (const uint16_t*)h.data, (int64_t)h.stride[0], (const float*)pre.data,                \
+                (int64_t)pre.stride[0], (int64_t)pre.stride[1], (uint16_t*)x.data,                       \
                 (uint32_t)x.stride[0], (const void*)w.data, (uint16_t*)y.data, (uint32_t)y_ld,     \
                 (uint32_t)n, (int)hc, eps, wadd, mult, (uint32_t)rows)
 #define FZ_CN_T(WF, HM)                                                                            \
@@ -2409,13 +2409,13 @@ int collapse_norm_body(const RadArgs* a, RadStream stream) {
  * checks: n <= 16384, out not h); pre, xc, w, y as mhc_collapse_rmsnorm. */
 int post_collapse_norm_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 9) return RAD_E_INVAL;
-    const long n = (long)r4d_geti_or(a, "n", 0), hc = (long)r4d_geti_or(a, "hc", 0);
+    const int64_t n = (int64_t)r4d_geti_or(a, "n", 0), hc = (int64_t)r4d_geti_or(a, "hc", 0);
     if (n <= 0 || n > 16384 || hc < 2 || hc > 8) return R4D_NO(RAD_E_SHAPE);
     const RadTensor &xi = a->t[0], &h = a->t[1], &po = a->t[2], &cb = a->t[3], &o = a->t[4];
     const RadTensor &pre = a->t[5], &x = a->t[6], &w = a->t[7], &y = a->t[8];
     if (!w.data || !y.data) return R4D_NO(RAD_E_INVAL);
     if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > 65535) return R4D_NO(RAD_E_SHAPE);
-    const long rows = xi.shape[0];
+    const int64_t rows = xi.shape[0];
     if (xi.dtype != RAD_BF16 || h.dtype != RAD_BF16 || po.dtype != RAD_F32 || cb.dtype != RAD_F32 ||
         o.dtype != RAD_BF16 || pre.dtype != RAD_F32 || x.dtype != RAD_BF16 || y.dtype != RAD_BF16)
         return R4D_NO(RAD_E_DTYPE);
@@ -2438,10 +2438,10 @@ int post_collapse_norm_body(const RadArgs* a, RadStream stream) {
 #define FZ_PCN(WF, T, HM)                                                                          \
     R4D_CH_EMIT(chain, stream, (post_collapse_norm_kernel<WF, T, HM, CH>),                         \
                 dim3(r4d_cliff_rows((uint32_t)rows, 1, T / kFzWave)), dim3(T), 0,                  \
-                (const uint16_t*)xi.data, (long)xi.stride[0], (const uint16_t*)h.data,             \
-                (long)h.stride[0], (const float*)po.data, (long)po.stride[0],                      \
-                (const float*)cb.data, (long)cb.stride[0], (uint16_t*)o.data, (long)o.stride[0],   \
-                (const float*)pre.data, (long)pre.stride[0], (long)pre.stride[1],                  \
+                (const uint16_t*)xi.data, (int64_t)xi.stride[0], (const uint16_t*)h.data,             \
+                (int64_t)h.stride[0], (const float*)po.data, (int64_t)po.stride[0],                      \
+                (const float*)cb.data, (int64_t)cb.stride[0], (uint16_t*)o.data, (int64_t)o.stride[0],   \
+                (const float*)pre.data, (int64_t)pre.stride[0], (int64_t)pre.stride[1],                  \
                 (uint16_t*)x.data, (uint32_t)x.stride[0], (const void*)w.data, (uint16_t*)y.data,  \
                 (uint32_t)y_ld, (uint32_t)n, (int)hc, eps, wadd, mult, (uint32_t)rows)
 #define FZ_PCN_T(WF, HM)                                                                           \
@@ -2464,16 +2464,16 @@ int post_collapse_norm_body(const RadArgs* a, RadStream stream) {
  * cell, then fills K*K*N values, zeros where the padded grid runs past the true grid. */
 
 template <uint32_t DT>
-__device__ __forceinline__ void ds_put(void* p, long i, float v) {
+__device__ __forceinline__ void ds_put(void* p, int64_t i, float v) {
     if (DT == RAD_BF16) ((uint16_t*)p)[i] = ds_bf16(v);
     else ((float*)p)[i] = v;
 }
 
 template <uint32_t DT>
-__global__ __launch_bounds__(64) void ds41_vit_rope2d_kernel(void* x, long xp, const int32_t* crd,
-                                                             long ca, long cb, long m, int D, int H,
+__global__ __launch_bounds__(64) void ds41_vit_rope2d_kernel(void* x, int64_t xp, const int32_t* crd,
+                                                             int64_t ca, int64_t cb, int64_t m, int D, int H,
                                                              float theta) {
-    const long p = blockIdx.x;
+    const int64_t p = blockIdx.x;
     if (p >= m) return;
     const int rot = D / 2, quad = D / 4;
     const int row = crd[0 * ca + p * cb], col = crd[1 * ca + p * cb];
@@ -2484,7 +2484,7 @@ __global__ __launch_bounds__(64) void ds41_vit_rope2d_kernel(void* x, long xp, c
             const float inv = 1.0f / __powf(theta, (float)(2 * j) / (float)rot);
             const float ang = pos * inv;
             const float c = cosf(ang), s = sinf(ang);
-            const long u = p * xp + (long)(h * D + i), v = u + rot;
+            const int64_t u = p * xp + (int64_t)(h * D + i), v = u + rot;
             const float a = ds_ld(DT, x, u), b = ds_ld(DT, x, v);
             ds_put<DT>(x, u, a * c - b * s);
             ds_put<DT>(x, v, b * c + a * s);
@@ -2492,16 +2492,16 @@ __global__ __launch_bounds__(64) void ds41_vit_rope2d_kernel(void* x, long xp, c
 }
 
 template <uint32_t DT>
-__global__ __launch_bounds__(256) void ds41_pack3x3_kernel(const void* x, long xp,
-                                                            const int32_t* crd, long ca, long cb,
-                                                            void* y, long yp, long M, long N, int K) {
-    const long r = blockIdx.x;
-    long p = 0, rr = 0, h = 0, w = 0, seg = 0;
+__global__ __launch_bounds__(256) void ds41_pack3x3_kernel(const void* x, int64_t xp,
+                                                            const int32_t* crd, int64_t ca, int64_t cb,
+                                                            void* y, int64_t yp, int64_t M, int64_t N, int K) {
+    const int64_t r = blockIdx.x;
+    int64_t p = 0, rr = 0, h = 0, w = 0, seg = 0;
     int oy = 0, ox = 0;
     while (p < M) {
-        const long hh = crd[2 * ca + p * cb], ww = crd[3 * ca + p * cb];
+        const int64_t hh = crd[2 * ca + p * cb], ww = crd[3 * ca + p * cb];
         if (hh <= 0 || ww <= 0) break;
-        const long oh = (hh + K - 1) / K, ow = (ww + K - 1) / K;
+        const int64_t oh = (hh + K - 1) / K, ow = (ww + K - 1) / K;
         if (r < rr + oh * ow) {
             seg = p;
             h = hh;
@@ -2513,13 +2513,13 @@ __global__ __launch_bounds__(256) void ds41_pack3x3_kernel(const void* x, long x
         rr += oh * ow;
         p += hh * ww;
     }
-    const long nb = (long)K * K * (long)N;
+    const int64_t nb = (int64_t)K * K * (int64_t)N;
     /* Column order is the checkpoint's (channel, kernel row, kernel column): one merged block's
      * row is N pixels' worth of K*K patches, pixel-major, matching HF's unfold of the
      * (channel, row, col) view -- not patch-major. */
-    for (long j = threadIdx.x; j < nb; j += blockDim.x) {
-        const long cell = j % (long)(K * K), jj = j / (long)(K * K);
-        const long yy = (long)oy * K + cell / K, xx = (long)ox * K + cell % K;
+    for (int64_t j = threadIdx.x; j < nb; j += blockDim.x) {
+        const int64_t cell = j % (int64_t)(K * K), jj = j / (int64_t)(K * K);
+        const int64_t yy = (int64_t)oy * K + cell / K, xx = (int64_t)ox * K + cell % K;
         float v = 0.0f;
         if (yy < h && xx < w) v = ds_ld(DT, x, (seg + yy * w + xx) * xp + jj);
         ds_put<DT>(y, r * yp + j, v);
@@ -2531,12 +2531,12 @@ int vit_rope2d_body(const RadArgs* a, RadStream stream) {
     const RadTensor &x = a->t[0], &crd = a->t[1];
     /* The ranged M in the args is the band's upper bound, not this issue's rows. The view's
      * leading dimension is the count (brows / praw2). */
-    const long m = x.rank == 2 ? (long)x.shape[0] : 0;
+    const int64_t m = x.rank == 2 ? (int64_t)x.shape[0] : 0;
     const int D = (int)r4d_geti_or(a, "head_dim", 0), H = (int)r4d_geti_or(a, "n_head", 0);
     const float theta = (float)r4d_getf(a, "theta", 0);
     if (m < 1 || D < 4 || D % 4 || H < 1 || !std::isfinite(theta) || theta <= 0)
         return R4D_NO(RAD_E_SHAPE);
-    if (x.rank != 2 || x.shape[0] < m || x.shape[1] != (long)3 * H * D || crd.rank != 2 ||
+    if (x.rank != 2 || x.shape[0] < m || x.shape[1] != (int64_t)3 * H * D || crd.rank != 2 ||
         crd.shape[0] < 2 || crd.shape[1] < m)
         return R4D_NO(RAD_E_SHAPE);
     if (crd.dtype != RAD_I32 || (x.dtype != RAD_BF16 && x.dtype != RAD_F32))
@@ -2544,10 +2544,10 @@ int vit_rope2d_body(const RadArgs* a, RadStream stream) {
     const dim3 grid((unsigned)m);
     if (x.dtype == RAD_BF16)
         return R4D_EMIT(stream, ds41_vit_rope2d_kernel<RAD_BF16>, grid, dim3(64), 0, x.data,
-                        (long)x.stride[0], crd.data, (long)crd.stride[0], (long)crd.stride[1], m, D,
+                        (int64_t)x.stride[0], crd.data, (int64_t)crd.stride[0], (int64_t)crd.stride[1], m, D,
                         H, theta);
     return R4D_EMIT(stream, ds41_vit_rope2d_kernel<RAD_F32>, grid, dim3(64), 0, x.data,
-                    (long)x.stride[0], crd.data, (long)crd.stride[0], (long)crd.stride[1], m, D, H,
+                    (int64_t)x.stride[0], crd.data, (int64_t)crd.stride[0], (int64_t)crd.stride[1], m, D, H,
                     theta);
 }
 
@@ -2568,7 +2568,7 @@ int span_rows_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 4 || !a->t[0].data || !a->t[1].data || !a->t[2].data || !a->t[3].data)
         return R4D_NO(RAD_E_INVAL);
     const RadTensor &s = a->t[0], &nl = a->t[1], &e = a->t[2], &y = a->t[3];
-    const long n = (long)r4d_geti_or(a, "n", 0);
+    const int64_t n = (int64_t)r4d_geti_or(a, "n", 0);
     if (n < 1 || y.rank != 2 || y.shape[0] != 4 || y.shape[1] != n) return R4D_NO(RAD_E_SHAPE);
     if (y.dtype != RAD_BF16 || s.dtype != RAD_BF16 || nl.dtype != RAD_BF16 || e.dtype != RAD_BF16)
         return R4D_NO(RAD_E_DTYPE);
@@ -2583,7 +2583,7 @@ int span_rows_body(const RadArgs* a, RadStream stream) {
 int pack3x3_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3 || !a->t[0].data || !a->t[1].data || !a->t[2].data) return RAD_E_INVAL;
     const RadTensor &x = a->t[0], &crd = a->t[1], &y = a->t[2];
-    const long m = x.rank == 2 ? (long)x.shape[0] : 0, N = (long)r4d_geti_or(a, "n", 0);
+    const int64_t m = x.rank == 2 ? (int64_t)x.shape[0] : 0, N = (int64_t)r4d_geti_or(a, "n", 0);
     const int K = (int)r4d_geti_or(a, "merge", 0);
     if (m < 1 || N < 1 || K < 2 || x.rank != 2 || x.shape[0] != m || x.shape[1] != N ||
         crd.rank != 2 || crd.shape[0] != 4 || crd.shape[1] != m || y.rank != 2 ||
@@ -2599,16 +2599,16 @@ int pack3x3_body(const RadArgs* a, RadStream stream) {
      * still be in flight, so reading a raw device pointer returns the previous pass's
      * bytes (or zeros), and a computed `rows` of 0 aborts a valid step and stops the engine.
      * The device kernel walks crd at execution time, after the copy lands. */
-    const long rows = (long)y.shape[0];
+    const int64_t rows = (int64_t)y.shape[0];
     if (rows < 1 || rows > m) return R4D_NO(RAD_E_SHAPE);
     const dim3 grid((unsigned)rows);
     if (x.dtype == RAD_BF16)
         return R4D_EMIT(stream, ds41_pack3x3_kernel<RAD_BF16>, grid, dim3(256), 0, x.data,
-                        (long)x.stride[0], crd.data, (long)crd.stride[0], (long)crd.stride[1],
-                        y.data, (long)y.stride[0], m, N, K);
+                        (int64_t)x.stride[0], crd.data, (int64_t)crd.stride[0], (int64_t)crd.stride[1],
+                        y.data, (int64_t)y.stride[0], m, N, K);
     return R4D_EMIT(stream, ds41_pack3x3_kernel<RAD_F32>, grid, dim3(256), 0, x.data,
-                    (long)x.stride[0], crd.data, (long)crd.stride[0], (long)crd.stride[1], y.data,
-                    (long)y.stride[0], m, N, K);
+                    (int64_t)x.stride[0], crd.data, (int64_t)crd.stride[0], (int64_t)crd.stride[1], y.data,
+                    (int64_t)y.stride[0], m, N, K);
 }
 
 }  // namespace
@@ -2625,7 +2625,7 @@ extern "C" int64_t r4d_rad_mhc_mix_scratch(const RadArgs* a) {
     const long long M = r4d_geti_or(a, "M", 0), n = r4d_geti_or(a, "n", 0);
     const long long hc = r4d_geti_or(a, "hc", 0);
     if (M < 1 || n < 1 || hc < 2 || hc > 8 || hc * n > (1LL << 30)) return 0;
-    return (int64_t)(M * mix_chunks((long)(hc * n)) * (hc * (hc + 2) + 1) * (long long)sizeof(float));
+    return (int64_t)(M * mix_chunks((int64_t)(hc * n)) * (hc * (hc + 2) + 1) * (long long)sizeof(float));
 }
 extern "C" int r4d_rad_mhc_collapse(const RadArgs* a, RadStream s) {
     return mhc_collapse_body(a, s);
