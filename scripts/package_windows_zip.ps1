@@ -27,6 +27,8 @@ $ErrorActionPreference = "Stop"
 
 $buildRoot = (Resolve-Path $BuildDir).Path
 $srcRoot = (Resolve-Path $SourceDir).Path
+# Normalize OutputZip against PowerShell $PWD (not .NET Environment.CurrentDirectory).
+$OutputZip = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputZip)
 
 $outDir = Split-Path -Parent $OutputZip
 if (-not [string]::IsNullOrEmpty($outDir)) {
@@ -66,12 +68,12 @@ try {
         }
     }
 
-    # Copy staged runtime DLLs (libomp.dll, cudart64_12.dll / cublas*, amdhip64_7.dll / amd_comgr.dll, etc.)
+    # Copy staged runtime DLLs (libomp.dll, cudart64_12.dll / cublas*, amdhip64*.dll / amd_comgr*.dll, etc.)
     Get-ChildItem -Path (Join-Path $buildRoot "bin") -Filter "*.dll" -File -ErrorAction SilentlyContinue | ForEach-Object {
         Copy-Item -LiteralPath $_.FullName -Destination $binDir
     }
 
-    # Variant-specific DLL assertions (never allow missing required runtime DLLs).
+    # Variant-specific runtime DLL assertions (fail closed).
     if (-not (Test-Path -LiteralPath (Join-Path $binDir "libomp.dll"))) {
         throw "Missing required staged runtime DLL: bin\libomp.dll"
     }
@@ -81,15 +83,22 @@ try {
                 throw "CUDA package missing required EULA Attachment A DLL: bin\$dll"
             }
         }
+    } elseif ($Variant -eq "rocm") {
+        if (@(Get-ChildItem -Path $binDir -Filter "amdhip64*.dll" -File).Count -eq 0) {
+            throw "ROCm package missing required runtime DLL: bin\amdhip64*.dll"
+        }
+        if (@(Get-ChildItem -Path $binDir -Filter "amd_comgr*.dll" -File).Count -eq 0) {
+            throw "ROCm package missing required runtime DLL: bin\amd_comgr*.dll"
+        }
     }
 
     # 2. Windows CLI wrappers + Python scripts + hfget.ps1
     foreach ($pair in @(
-        @{ Src = (Join-Path $srcRoot "scripts\radiance-omni");        Dst = $binDir },
-        @{ Src = (Join-Path $srcRoot "win\bin\radiance-omni.cmd");    Dst = $binDir },
-        @{ Src = (Join-Path $srcRoot "tools\radiance-omni-proxy");    Dst = $binDir },
+        @{ Src = (Join-Path $srcRoot "scripts\radiance-omni");           Dst = $binDir },
+        @{ Src = (Join-Path $srcRoot "win\bin\radiance-omni.cmd");       Dst = $binDir },
+        @{ Src = (Join-Path $srcRoot "tools\radiance-omni-proxy");       Dst = $binDir },
         @{ Src = (Join-Path $srcRoot "win\bin\radiance-omni-proxy.cmd"); Dst = $binDir },
-        @{ Src = (Join-Path $srcRoot "win\libexec\hfget.ps1");        Dst = $libexecDir }
+        @{ Src = (Join-Path $srcRoot "win\libexec\hfget.ps1");           Dst = $libexecDir }
     )) {
         if (-not (Test-Path -LiteralPath $pair.Src -PathType Leaf)) {
             throw "Missing required helper file: $($pair.Src)"
@@ -111,11 +120,22 @@ try {
         }
     }
 
-    # Verify non-plugin runtime DLLs never leaked into kernels\
-    foreach ($forbidden in @("libomp.dll", "cudart64_12.dll", "cublasLt64_12.dll", "cublas64_12.dll", "amdhip64_7.dll")) {
-        if (Test-Path -LiteralPath (Join-Path $kernelsDir $forbidden)) {
-            throw "Runtime DLL must not be inside share\radiance\kernels\: $forbidden"
+    # Verify non-plugin runtime DLLs never leaked into kernels\ (wildcard patterns).
+    foreach ($pat in @("libomp*.dll", "cudart*.dll", "cublas*.dll", "amdhip64*.dll", "amd_comgr*.dll", "hipblaslt*.dll", "rocm_kpack*.dll")) {
+        $leaked = @(Get-ChildItem -Path $kernelsDir -Filter $pat -File -ErrorAction SilentlyContinue)
+        if ($leaked.Count -gt 0) {
+            throw "Runtime DLL must not be inside share\radiance\kernels\: $($leaked[0].Name)"
         }
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $kernelsDir "libavx.dll")) -and
+        -not (Test-Path -LiteralPath (Join-Path $kernelsDir "libref.dll"))) {
+        throw "Package missing CPU kernel plugin (libavx.dll or libref.dll) in share\radiance\kernels\"
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $quantDir "libquant.dll"))) {
+        throw "Package missing share\radiance\quantizers\libquant.dll"
+    }
+    if (@(Get-ChildItem -Path $archDir -Filter "*.dll" -File -ErrorAction SilentlyContinue).Count -eq 0) {
+        throw "Package missing architecture plugins (*.dll) in share\radiance\architectures\"
     }
     if ($Variant -eq "cuda12" -and -not (Test-Path -LiteralPath (Join-Path $kernelsDir "libbw.dll"))) {
         throw "CUDA package missing share\radiance\kernels\libbw.dll"
@@ -132,25 +152,41 @@ try {
         }
     }
 
-    # 5. License / NOTICE files
+    # 5. License / NOTICE files (fail closed on CUDA EULA!)
     foreach ($doc in @("LICENSE", "NOTICE")) {
         $p = Join-Path $srcRoot $doc
         if (Test-Path -LiteralPath $p -PathType Leaf) {
             Copy-Item -LiteralPath $p -Destination $stage
         }
     }
-    if ($Variant -eq "cuda12" -and $env:CUDA_PATH) {
-        $eula = Join-Path $env:CUDA_PATH "EULA.txt"
-        if (Test-Path -LiteralPath $eula -PathType Leaf) {
-            Copy-Item -LiteralPath $eula -Destination (Join-Path $tpDir "NVIDIA_CUDA_EULA.txt")
+    if ($Variant -eq "cuda12") {
+        $eulaFound = $null
+        foreach ($cand in @(
+            $(if ($env:CUDA_PATH) { Join-Path $env:CUDA_PATH "EULA.txt" } else { $null }),
+            $(if ($env:CUDA_HOME) { Join-Path $env:CUDA_HOME "EULA.txt" } else { $null }),
+            (Join-Path $buildRoot "third_party\NVIDIA_CUDA_EULA.txt")
+        )) {
+            if ($cand -and (Test-Path -LiteralPath $cand -PathType Leaf)) {
+                $eulaFound = $cand
+                break
+            }
         }
+        if (-not $eulaFound) {
+            throw "CUDA package requires NVIDIA CUDA Toolkit EULA.txt (set CUDA_PATH) for EULA compliance"
+        }
+        Copy-Item -LiteralPath $eulaFound -Destination (Join-Path $tpDir "NVIDIA_CUDA_EULA.txt")
     }
 
-    # 6. Create .zip archive + .sha256 checksum
+    # 6. Create .zip archive via .NET ZipFile (supports >2 GiB archives on PS 5.1 & pwsh 7) + .sha256
     if (Test-Path -LiteralPath $OutputZip) {
         Remove-Item -LiteralPath $OutputZip -Force
     }
-    Compress-Archive -Path $stage -DestinationPath $OutputZip -CompressionLevel Optimal
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::CreateFromDirectory(
+        $stageParent,
+        $OutputZip,
+        [System.IO.Compression.CompressionLevel]::Optimal,
+        $false)
     $hash = (Get-FileHash -LiteralPath $OutputZip -Algorithm SHA256).Hash.ToLowerInvariant()
     $leaf = Split-Path -Leaf $OutputZip
     [System.IO.File]::WriteAllText("$OutputZip.sha256", "$hash  $leaf`n", (New-Object System.Text.UTF8Encoding($false)))

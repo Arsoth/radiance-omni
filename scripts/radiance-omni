@@ -3531,7 +3531,7 @@ def run_background_update_check(
                         skip_stage = True
             except (OSError, ValueError):
                 pass
-        if not skip_stage:
+        if not skip_stage and native_eng.get("backend") in ("amd", "nvidia"):
             try:
                 staged_info = stage_native_release(
                     probe,
@@ -6551,7 +6551,13 @@ def cmd_run(args: argparse.Namespace, probe: SystemProbe) -> int:
             return 1
 
         print(f"Starting native Radiance Omni (profile={profile_res['profile']}) on http://{host}:{port} ...", flush=True)
-        return int(subprocess.call(native_cmd, env=native_env, preexec_fn=_native_preexec_limits))
+        return int(
+            subprocess.call(
+                native_cmd,
+                env=native_env,
+                preexec_fn=(None if sys.platform == "win32" else _native_preexec_limits),
+            )
+        )
 
     if not probe.which("docker"):
         print("radiance-omni run: error: docker not found. Run `radiance-omni doctor` for install steps.", file=sys.stderr)

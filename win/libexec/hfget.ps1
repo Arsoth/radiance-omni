@@ -10,8 +10,8 @@
 #   Exit 2: invalid CLI arguments / invalid HF_TOKEN.
 #   Exit 1: security refusal or incomplete transfer (re-run to resume).
 #
-# Uses built-in Windows System32\curl.exe (HTTPS-only, config via stdin so HF_TOKEN never appears
-# in process argv) + PowerShell ConvertFrom-Json + Get-FileHash -Algorithm SHA256.
+# Note: path-level reparse-point checks guard against pre-existing symlinks/junctions in the
+# destination tree, but cannot eliminate kernel-level TOCTOU against a concurrent same-user attacker.
 
 [CmdletBinding()]
 param(
@@ -35,7 +35,7 @@ if ([string]::IsNullOrWhiteSpace($Repo)) {
     exit 2
 }
 
-if ($Repo -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$' -or $Repo.Contains("..")) {
+if ($Repo -notmatch '\A[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*\z' -or $Repo.Contains("..")) {
     Write-Err "hfget: invalid repo-id '$Repo'"
     exit 2
 }
@@ -43,7 +43,7 @@ if ($Repo -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$' -o
 if ([string]::IsNullOrWhiteSpace($Revision)) {
     $Revision = "main"
 }
-if ($Revision -notmatch '^[A-Za-z0-9._/-]+$' -or
+if ($Revision -notmatch '\A[A-Za-z0-9._/-]+\z' -or
     $Revision.StartsWith("/") -or $Revision.EndsWith("/") -or
     $Revision -eq "." -or $Revision -eq ".." -or
     $Revision.Contains("..")) {
@@ -55,10 +55,12 @@ if ([string]::IsNullOrWhiteSpace($Dest)) {
     $homeDir = if ($env:USERPROFILE) { $env:USERPROFILE } else { [Environment]::GetFolderPath("UserProfile") }
     $Dest = Join-Path (Join-Path $homeDir "models") ($Repo -replace '/', '\')
 }
+# Normalize relative paths against PowerShell $PWD (not .NET Environment.CurrentDirectory).
+$Dest = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Dest)
 
 $hfToken = $env:HF_TOKEN
 if (-not [string]::IsNullOrEmpty($hfToken)) {
-    if ($hfToken -match '["\\\r\n]') {
+    if ($hfToken -match '[\x00-\x1F\x7F"\\]') {
         Write-Err "hfget: HF_TOKEN contains invalid characters"
         exit 2
     }
@@ -86,15 +88,19 @@ if (-not $curlExe) {
 function Invoke-HfCurl {
     param(
         [string[]]$CurlArgs,
-        [string]$OutBodyPath = $null
+        [switch]$CaptureStdOut
     )
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $curlExe
     $psi.UseShellExecute = $false
     $psi.RedirectStandardInput = $true
-    $psi.RedirectStandardOutput = ($null -eq $OutBodyPath)
+    $psi.RedirectStandardOutput = [bool]$CaptureStdOut
     $psi.RedirectStandardError = $true
     $psi.CreateNoWindow = $true
+    if ($CaptureStdOut) {
+        $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    }
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
 
     $allArgs = New-Object System.Collections.Generic.List[string]
     $allArgs.Add("--proto")
@@ -108,7 +114,6 @@ function Invoke-HfCurl {
     }
     foreach ($a in $CurlArgs) { $allArgs.Add($a) }
 
-    # Quote arguments cleanly for Win32 command line.
     $quoted = foreach ($a in $allArgs) {
         if ($a -match '[\s"]') {
             '"' + ($a -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
@@ -125,11 +130,17 @@ function Invoke-HfCurl {
     [void]$proc.Start()
     try {
         if (-not [string]::IsNullOrEmpty($hfToken)) {
-            $proc.StandardInput.Write("header = `"Authorization: Bearer $hfToken`"`n")
+            $cfgBytes = [System.Text.Encoding]::ASCII.GetBytes("header = `"Authorization: Bearer $hfToken`"`n")
+            try {
+                $proc.StandardInput.BaseStream.Write($cfgBytes, 0, $cfgBytes.Length)
+                $proc.StandardInput.BaseStream.Flush()
+            } catch [System.IO.IOException] {
+                # Ignore broken pipe if curl exited early; ExitCode reflects the real failure.
+            }
         }
-        $proc.StandardInput.Close()
+        try { $proc.StandardInput.Close() } catch {}
         $stderrTask = $proc.StandardError.ReadToEndAsync()
-        $stdout = if ($psi.RedirectStandardOutput) { $proc.StandardOutput.ReadToEnd() } else { "" }
+        $stdout = if ($CaptureStdOut) { $proc.StandardOutput.ReadToEnd() } else { "" }
         $stderr = $stderrTask.GetAwaiter().GetResult()
         $proc.WaitForExit()
         return [PSCustomObject]@{
@@ -145,24 +156,84 @@ function Invoke-HfCurl {
 function Test-SafeRepoFilePath([string]$PathStr) {
     if ([string]::IsNullOrEmpty($PathStr)) { return $false }
     if ($PathStr.StartsWith("/") -or $PathStr.EndsWith("/")) { return $false }
-    if ($PathStr.Contains("\") -or $PathStr.Contains(":")) { return $false }
-    if ($PathStr -match '[\x00-\x1F\x7F#?]') { return $false }
-    $segs = $PathStr.Split("/")
+    # Note: in PowerShell, '\' is literal (backtick is the escape char); reject single backslash!
+    if ($PathStr.Contains('\') -or $PathStr.Contains(':')) { return $false }
+    if ($PathStr -match '[\x00-\x1F\x7F#?<>|"*]') { return $false }
+    $segs = $PathStr -split '[\\/]'
     foreach ($seg in $segs) {
         if ($seg.Length -eq 0 -or $seg -eq "." -or $seg -eq "..") { return $false }
-        if ($seg -eq ".hfget-manifest" -or $seg.StartsWith(".hfget-manifest.")) { return $false }
+        if ($seg.EndsWith(".") -or $seg.EndsWith(" ")) { return $false }
+        if ($seg -match '(?i)\A\.hfget-manifest(\.|\z)') { return $false }
+        if ($seg -match '(?i)\A(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|\z)') { return $false }
     }
     return $true
 }
 
 function Test-IsReparsePoint([string]$FullPath) {
-    if (-not (Test-Path -LiteralPath $FullPath)) { return $false }
-    $item = Get-Item -LiteralPath $FullPath -Force
-    return (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+    # Inspect link attributes directly without following (catches dangling symlinks on PS 5.1!).
+    try {
+        $attrs = [System.IO.File]::GetAttributes($FullPath)
+        return (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+    } catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] {
+        return $false
+    } catch {
+        return $true
+    }
+}
+
+function Test-PathInsideRoot([string]$CandidatePath, [string]$RootPath) {
+    $fullRoot = [System.IO.Path]::GetFullPath($RootPath).TrimEnd('\', '/') + '\'
+    $fullCand = [System.IO.Path]::GetFullPath($CandidatePath)
+    return $fullCand.StartsWith($fullRoot, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Test-ValidNextHfApiUrl([string]$UrlStr) {
+    if ([string]::IsNullOrWhiteSpace($UrlStr)) { return $false }
+    if ($UrlStr -match '[\x00-\x1F\x7F\s]') { return $false }
+    [System.Uri]$u = $null
+    if (-not [System.Uri]::TryCreate($UrlStr, [System.UriKind]::Absolute, [ref]$u)) { return $false }
+    if ($u.Scheme -ne "https") { return $false }
+    if (-not $u.Host.Equals("huggingface.co", [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+    if (-not $u.IsDefaultPort) { return $false }
+    if (-not [string]::IsNullOrEmpty($u.UserInfo)) { return $false }
+    if (-not $u.AbsolutePath.StartsWith("/api/models/")) { return $false }
+    return $true
+}
+
+function Get-AvailableFreeSpaceBytes([string]$DirPath) {
+    try {
+        if (-not ("RadWinDiskSpace" -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class RadWinDiskSpace {
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern bool GetDiskFreeSpaceExW(
+        string lpDirectoryName,
+        out ulong lpFreeBytesAvailableToCaller,
+        out ulong lpTotalNumberOfBytes,
+        out ulong lpTotalNumberOfFreeBytes);
+}
+"@
+        }
+        [uint64]$avail = 0
+        [uint64]$total = 0
+        [uint64]$free  = 0
+        if ([RadWinDiskSpace]::GetDiskFreeSpaceExW($DirPath, [ref]$avail, [ref]$total, [ref]$free)) {
+            if ($avail -gt [uint64][int64]::MaxValue) { return [int64]::MaxValue }
+            return [int64]$avail
+        }
+    } catch {
+    }
+    return $null
 }
 
 function Read-ManifestMap([string]$ManifestPath) {
     $map = @{}
+    if (Test-IsReparsePoint $ManifestPath) {
+        Write-Err "hfget: refusing to read symlink/reparse-point manifest '$ManifestPath'"
+        exit 1
+    }
     if (Test-Path -LiteralPath $ManifestPath -PathType Leaf) {
         foreach ($line in [System.IO.File]::ReadAllLines($ManifestPath)) {
             $tab = $line.IndexOf("`t")
@@ -176,6 +247,25 @@ function Read-ManifestMap([string]$ManifestPath) {
     return $map
 }
 
+function Parse-NextLinkFromFinalResponse([string]$HdrFilePath) {
+    if (-not (Test-Path -LiteralPath $HdrFilePath -PathType Leaf)) { return $null }
+    $lines = [System.IO.File]::ReadAllLines($HdrFilePath)
+    $startIdx = 0
+    for ($i = 0; $i -lt $lines.Length; $i++) {
+        if ($lines[$i] -match '^HTTP/\d') { $startIdx = $i }
+    }
+    for ($i = $startIdx; $i -lt $lines.Length; $i++) {
+        $hLine = $lines[$i]
+        if ($hLine -match '^(?i)link:\s*(.+)$') {
+            $val = $Matches[1]
+            if ($val -match '(?:^|,)\s*<([^>\s]+)>\s*;[^,]*\brel="next"') {
+                return $Matches[1]
+            }
+        }
+    }
+    return $null
+}
+
 Write-Host "hfget: listing $Repo@$Revision"
 
 $apiUrl = "https://huggingface.co/api/models/$Repo/tree/$Revision`?recursive=true&expand=true"
@@ -185,19 +275,19 @@ $page = 0
 while (-not [string]::IsNullOrEmpty($apiUrl)) {
     $hdrFile = Join-Path ([System.IO.Path]::GetTempPath()) ("hfhdr-" + [System.Guid]::NewGuid().ToString("N") + ".tmp")
     try {
-        $res = Invoke-HfCurl -CurlArgs @("-sSL", "--fail-with-body", "-D", $hdrFile, "--", $apiUrl)
+        $res = Invoke-HfCurl -CaptureStdOut -CurlArgs @("-sSL", "--fail-with-body", "-D", $hdrFile, "--", $apiUrl)
+        $jsonOk = $false
         $parsed = $null
-        if (-not [string]::IsNullOrWhiteSpace($res.StdOut)) {
+        $trimmed = if ($null -ne $res.StdOut) { $res.StdOut.TrimStart() } else { "" }
+        if ($trimmed.Length -gt 0) {
             try {
                 $parsed = $res.StdOut | ConvertFrom-Json
+                $jsonOk = $true
             } catch {
-                $parsed = $null
+                $jsonOk = $false
             }
         }
-        $isArray = ($null -ne $parsed) -and (
-            ($parsed -is [System.Array]) -or
-            ($res.StdOut.TrimStart().StartsWith("["))
-        )
+        $isArray = $jsonOk -and $trimmed.StartsWith("[")
         if ($res.ExitCode -ne 0 -or -not $isArray) {
             Write-Err "hfget: listing $Repo@$Revision failed (curl exit $($res.ExitCode))"
             if ($parsed -and $parsed.error) { Write-Err "hfget: $($parsed.error)" }
@@ -205,21 +295,15 @@ while (-not [string]::IsNullOrEmpty($apiUrl)) {
             Write-Err "hfget: a gated or private repo needs HF_TOKEN in the environment"
             exit 3
         }
-        foreach ($entry in @($parsed)) {
-            $allItems.Add($entry)
-        }
-
-        $nextUrl = $null
-        if (Test-Path -LiteralPath $hdrFile -PathType Leaf) {
-            foreach ($hLine in [System.IO.File]::ReadAllLines($hdrFile)) {
-                if ($hLine -match '^[Ll]ink:\s*<([^>]+)>;\s*rel="next"') {
-                    $nextUrl = $Matches[1]
-                    break
-                }
+        if ($null -ne $parsed) {
+            foreach ($entry in @($parsed)) {
+                $allItems.Add($entry)
             }
         }
+
+        $nextUrl = Parse-NextLinkFromFinalResponse $hdrFile
         if (-not [string]::IsNullOrEmpty($nextUrl)) {
-            if (-not $nextUrl.StartsWith("https://huggingface.co/")) {
+            if (-not (Test-ValidNextHfApiUrl $nextUrl)) {
                 Write-Err "hfget: refusing pagination Link to non-HuggingFace URL"
                 exit 1
             }
@@ -249,8 +333,10 @@ if ($badPaths.Count -gt 0) {
     exit 1
 }
 
-$haveSafetensors = ($fileItems | Where-Object { ([string]$_.path).EndsWith(".safetensors") }).Count -gt 0
+$haveSafetensors = @($fileItems | Where-Object { ([string]$_.path).EndsWith(".safetensors") }).Count -gt 0
 $selected = New-Object System.Collections.Generic.List[object]
+$seenCaseInsensitive = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
 foreach ($f in $fileItems) {
     $p = [string]$f.path
     if ($haveSafetensors) {
@@ -259,13 +345,34 @@ foreach ($f in $fileItems) {
             continue
         }
     }
-    $sz = [int64]$f.size
-    $oid = if ($f.lfs -and $f.lfs.oid) { [string]$f.lfs.oid } else { "" }
+    if (-not $seenCaseInsensitive.Add($p)) {
+        Write-Err "hfget: refusing case-colliding file path '$p' on Windows filesystem"
+        exit 1
+    }
+    if ($null -eq $f.size) {
+        Write-Err "hfget: listing entry '$p' is missing size"
+        exit 1
+    }
+    [int64]$sz = 0
+    if (-not [int64]::TryParse([string]$f.size, [ref]$sz) -or $sz -lt 0) {
+        Write-Err "hfget: listing entry '$p' has invalid size '$($f.size)'"
+        exit 1
+    }
+    $lfsOid = if ($f.lfs -and $f.lfs.oid) { [string]$f.lfs.oid } else { "" }
+    if (-not [string]::IsNullOrEmpty($lfsOid) -and $lfsOid -notmatch '\A(sha256:)?[0-9a-fA-F]{64}\z') {
+        Write-Err "hfget: listing entry '$p' has malformed LFS oid"
+        exit 1
+    }
+    $gitOid = if ($f.oid) { [string]$f.oid } else { "" }
+    if (-not [string]::IsNullOrEmpty($gitOid) -and $gitOid -notmatch '\A[0-9a-fA-F]{40,64}\z') {
+        $gitOid = ""
+    }
+    $contentKey = if ($lfsOid) { $lfsOid } elseif ($gitOid) { "git:${gitOid}:${sz}" } else { [string]$sz }
     $selected.Add([PSCustomObject]@{
         Path = $p
         Size = $sz
-        Oid  = $oid
-        Key  = if ($oid) { $oid } else { [string]$sz }
+        Oid  = $lfsOid
+        Key  = $contentKey
     })
 }
 
@@ -293,37 +400,26 @@ foreach ($item in $selected) {
     $totalBytes += $item.Size
     $outPath = Join-Path $Dest ($item.Path -replace '/', '\')
     [int64]$cur = 0
-    if (Test-Path -LiteralPath $outPath -PathType Leaf) {
-        $cur = (Get-Item -LiteralPath $outPath).Length
+    if ((Test-Path -LiteralPath $outPath -PathType Leaf) -and -not (Test-IsReparsePoint $outPath)) {
+        $cur = (Get-Item -LiteralPath $outPath -Force).Length
     }
-    if ($cur -eq $item.Size -and $oldManifest.ContainsKey($item.Path)) {
-        if ($oldManifest[$item.Path] -ne $item.Key) { $cur = 0 }
+    $rec = if ($oldManifest.ContainsKey($item.Path)) { $oldManifest[$item.Path] } else { "" }
+    if ($cur -gt $item.Size -or (-not [string]::IsNullOrEmpty($rec) -and $rec -ne $item.Key)) {
+        $cur = 0
     }
     if ($cur -lt $item.Size) {
         $todoBytes += ($item.Size - $cur)
     }
 }
 
-$rootPath = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($Dest))
-[int64]$freeBytes = [int64]::MaxValue
-$haveFree = $false
-if ($rootPath -match '^[A-Za-z]:\\?$') {
-    try {
-        $driveInfo = New-Object System.IO.DriveInfo($rootPath)
-        $freeBytes = $driveInfo.AvailableFreeSpace
-        $haveFree = $true
-    } catch {
-        $haveFree = $false
-    }
-}
-
+$freeBytes = Get-AvailableFreeSpaceBytes $Dest
 $needGib = [math]::Round($totalBytes / 1073741824.0, 1)
 $todoGib = [math]::Round($todoBytes / 1073741824.0, 1)
 Write-Host ("hfget: {0} file(s), {1:F1} GiB -> {2}" -f $selected.Count, $needGib, $Dest)
 if ($haveSafetensors) {
     Write-Host "hfget: safetensors present, pickle weight formats skipped"
 }
-if ($haveFree) {
+if ($null -ne $freeBytes) {
     $freeGib = [math]::Round($freeBytes / 1073741824.0, 1)
     Write-Host ("hfget: {0:F1} GiB to fetch, {1:F1} GiB free on destination" -f $todoGib, $freeGib)
     if ($todoBytes -gt $freeBytes) {
@@ -341,10 +437,13 @@ try {
     foreach ($item in $selected) {
         $relWin = $item.Path -replace '/', '\'
         $outPath = Join-Path $Dest $relWin
+        if (-not (Test-PathInsideRoot $outPath $Dest)) {
+            Write-Err "hfget: refusing path escaping destination '$outPath'"
+            exit 1
+        }
 
-        # Refuse symlink/reparse points along intermediate directories and target file.
-        $chk = $Dest
         $segs = $item.Path.Split("/")
+        $chk = $Dest
         for ($i = 0; $i -lt $segs.Count - 1; $i++) {
             $chk = Join-Path $chk $segs[$i]
             if (Test-IsReparsePoint $chk) {
@@ -352,24 +451,46 @@ try {
                 exit 1
             }
         }
-
-        $rec = if ($oldManifest.ContainsKey($item.Path)) { $oldManifest[$item.Path] } else { "" }
-        $exists = Test-Path -LiteralPath $outPath -PathType Leaf
-        if ($exists -and (Test-IsReparsePoint $outPath)) {
+        if (Test-IsReparsePoint $outPath) {
             Write-Err "hfget: refusing to write through reparse point '$outPath'"
             exit 1
         }
-        $localSize = if ($exists) { (Get-Item -LiteralPath $outPath).Length } else { -1 }
+        if (Test-Path -LiteralPath $outPath -PathType Container) {
+            Write-Err "hfget: target path '$outPath' is a directory"
+            exit 1
+        }
+
+        $rec = if ($oldManifest.ContainsKey($item.Path)) { $oldManifest[$item.Path] } else { "" }
+        $exists = Test-Path -LiteralPath $outPath -PathType Leaf
+        $localSize = if ($exists) { (Get-Item -LiteralPath $outPath -Force).Length } else { -1 }
 
         if ($exists -and $localSize -eq $item.Size) {
-            if ([string]::IsNullOrEmpty($rec) -or $rec -eq $item.Key) {
+            $contentMatches = (-not [string]::IsNullOrEmpty($rec) -and $rec -eq $item.Key)
+            if (-not $contentMatches -and [string]::IsNullOrEmpty($rec)) {
+                if (-not [string]::IsNullOrEmpty($item.Oid)) {
+                    $expectedHash = ($item.Oid -replace '^sha256:', '').ToLowerInvariant()
+                    $actualHash = (Get-FileHash -LiteralPath $outPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                    $contentMatches = ($actualHash -eq $expectedHash)
+                } else {
+                    $contentMatches = $true
+                }
+            }
+            if ($contentMatches) {
                 Write-Host "  = $($item.Path)"
                 $manLines.Add("$($item.Key)`t$($item.Path)")
                 continue
             }
             Remove-Item -LiteralPath $outPath -Force
-            Write-Host "  ~ $($item.Path) (same size, new content)"
-        } elseif ($exists) {
+            $exists = $false
+            $localSize = -1
+            Write-Host "  ~ $($item.Path) (same size, content mismatch; redownloading)"
+        } elseif ($exists -and ($localSize -gt $item.Size -or (-not [string]::IsNullOrEmpty($rec) -and $rec -ne $item.Key))) {
+            # Prevent HTTP 416 wedge or curl -C - splicing of old + new revisions!
+            Remove-Item -LiteralPath $outPath -Force
+            $exists = $false
+            $localSize = -1
+            Write-Host "  ~ $($item.Path) (stale/oversized local file; starting fresh)"
+        } elseif ($exists -and $localSize -gt 0) {
             Write-Host "  + $($item.Path) (resuming at $localSize of $($item.Size))"
         } else {
             Write-Host "  > $($item.Path)"
@@ -378,22 +499,39 @@ try {
         $parentDir = Split-Path -Parent $outPath
         if (-not [string]::IsNullOrEmpty($parentDir)) {
             New-Item -ItemType Directory -Force -Path $parentDir | Out-Null
+            # Re-verify destination and intermediate dirs after directory creation.
+            if (Test-IsReparsePoint $Dest) {
+                Write-Err "hfget: destination became a reparse point '$Dest'"
+                exit 1
+            }
+            $chk2 = $Dest
+            for ($i = 0; $i -lt $segs.Count - 1; $i++) {
+                $chk2 = Join-Path $chk2 $segs[$i]
+                if (Test-IsReparsePoint $chk2) {
+                    Write-Err "hfget: refusing to traverse reparse point '$chk2'"
+                    exit 1
+                }
+            }
         }
         if (Test-IsReparsePoint $outPath) {
             Write-Err "hfget: refusing to write through reparse point '$outPath'"
             exit 1
         }
 
-        $url = "https://huggingface.co/$Repo/resolve/$Revision/$($item.Path)"
-        $dl = Invoke-HfCurl -OutBodyPath $outPath -CurlArgs @(
-            "-sSL", "--fail", "--retry", "5", "--retry-delay", "5", "--retry-all-errors",
-            "-C", "-", "-o", $outPath, "--", $url
-        )
+        $encodedPath = ($segs | ForEach-Object { [System.Uri]::EscapeDataString($_) }) -join "/"
+        $url = "https://huggingface.co/$Repo/resolve/$Revision/$encodedPath"
+        $curlArgs = @("-sSL", "--fail", "--retry", "5", "--retry-delay", "5", "--retry-all-errors")
+        if ($exists -and $localSize -gt 0 -and $localSize -lt $item.Size) {
+            $curlArgs += @("-C", "-")
+        }
+        $curlArgs += @("-o", $outPath, "--", $url)
+
+        $dl = Invoke-HfCurl -CurlArgs $curlArgs
         if ($dl.ExitCode -ne 0) {
             Write-Err "hfget: failed to fetch $($item.Path) (curl exit $($dl.ExitCode)): $($dl.StdErr)"
             exit 1
         }
-        $gotSize = (Get-Item -LiteralPath $outPath).Length
+        $gotSize = (Get-Item -LiteralPath $outPath -Force).Length
         if ($gotSize -ne $item.Size) {
             Write-Err "hfget: $($item.Path) is $gotSize bytes, listing says $($item.Size)"
             exit 1
@@ -410,8 +548,16 @@ try {
         $manLines.Add("$($item.Key)`t$($item.Path)")
     }
 
+    if (Test-IsReparsePoint $manifestPath) {
+        Write-Err "hfget: refusing to overwrite reparse-point manifest '$manifestPath'"
+        exit 1
+    }
     [System.IO.File]::WriteAllLines($manTmp, $manLines, (New-Object System.Text.UTF8Encoding($false)))
-    Move-Item -LiteralPath $manTmp -Destination $manifestPath -Force
+    if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+        [System.IO.File]::Replace($manTmp, $manifestPath, $null)
+    } else {
+        Move-Item -LiteralPath $manTmp -Destination $manifestPath -Force
+    }
     Write-Host "hfget: complete -> $Dest"
     exit 0
 } catch {

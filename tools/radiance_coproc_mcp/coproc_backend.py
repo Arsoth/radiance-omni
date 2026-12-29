@@ -982,6 +982,9 @@ class CoprocBackend:
         proc = self._proc
         self._proc = None
         self._read_buf.clear()
+        stdout_th = getattr(self, "_stdout_thread", None)
+        self._stdout_thread = None
+        self._win_line_q = None
         if proc is None:
             return
         try:
@@ -998,6 +1001,11 @@ class CoprocBackend:
                 pass
             try:
                 proc.wait(timeout=2.0)
+            except Exception:
+                pass
+        if stdout_th is not None:
+            try:
+                stdout_th.join(timeout=1.0)
             except Exception:
                 pass
         try:
@@ -1031,39 +1039,53 @@ class CoprocBackend:
                 cmd.extend(["--enable-packs", ",".join(self.enable_packs)])
             if self.disable_packs:
                 cmd.extend(["--disable-packs", ",".join(self.disable_packs)])
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            bufsize=0,
-            preexec_fn=_disable_coredumps if os.name == "posix" else None,
-        )
+        popen_kwargs: Dict[str, Any] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "bufsize": 0,
+        }
+        if os.name == "posix":
+            popen_kwargs["preexec_fn"] = _disable_coredumps
+        elif sys.platform == "win32":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.Popen(cmd, **popen_kwargs)
         assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
         self._proc = proc
         self._read_buf.clear()
         self._win_line_q: Optional["queue.Queue[Optional[bytes]]"] = None
+        self._stdout_thread: Optional[threading.Thread] = None
 
         t = threading.Thread(target=self._drain_stderr, args=(proc.stderr,), daemon=True)
         t.start()
         self._stderr_thread = t
 
         if sys.platform == "win32":
-            q: "queue.Queue[Optional[bytes]]" = queue.Queue()
+            q: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=64)
             self._win_line_q = q
+            _max_line_bytes = 1024 * 1024
+
             def _win_read_stdout(stream: Any, out_q: "queue.Queue[Optional[bytes]]") -> None:
                 try:
                     while True:
-                        ln = stream.readline()
+                        ln = stream.readline(_max_line_bytes)
                         if not ln:
+                            break
+                        if not ln.endswith(b"\n") and len(ln) >= _max_line_bytes:
+                            # Reject unbounded oversized line to prevent host RAM exhaustion.
                             break
                         out_q.put(ln)
                 except Exception:
                     pass
                 finally:
-                    out_q.put(None)
+                    try:
+                        out_q.put(None, timeout=1.0)
+                    except Exception:
+                        pass
+
             rt = threading.Thread(target=_win_read_stdout, args=(proc.stdout, q), daemon=True)
             rt.start()
+            self._stdout_thread = rt
 
         # Verify warm startup (loads KB index on first read loop).
         resp = self._roundtrip_raw_locked("RESET", timeout_s=self.startup_timeout_s)

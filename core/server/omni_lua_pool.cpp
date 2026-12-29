@@ -29,6 +29,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <sddl.h>
+extern "C" BOOLEAN WINAPI SystemFunction036(PVOID RandomBuffer, ULONG RandomBufferLength);
 #elif defined(__linux__) || defined(__unix__)
 #include <fcntl.h>
 #include <poll.h>
@@ -228,18 +230,32 @@ std::wstring win_quote_arg(std::wstring_view arg) {
     return out;
 }
 
-std::vector<wchar_t> win_build_scrubbed_env() {
+std::wstring win_get_env_wide(const wchar_t* name) {
+    const DWORD need = GetEnvironmentVariableW(name, nullptr, 0);
+    if (need == 0 || need > 32768) return {};
+    std::wstring out(need, L'\0');
+    const DWORD got = GetEnvironmentVariableW(name, out.data(), need);
+    if (got == 0 || got >= need) return {};
+    out.resize(got);
+    return out;
+}
+
+std::wstring win_system_root_wide() {
+    /* Use GetWindowsDirectoryW (cannot be tainted via process environment). */
+    std::wstring dir(MAX_PATH + 1, L'\0');
+    const UINT n = GetWindowsDirectoryW(dir.data(), static_cast<UINT>(dir.size()));
+    if (n > 0 && n < dir.size()) {
+        dir.resize(n);
+        return dir;
+    }
+    std::wstring env_sr = win_get_env_wide(L"SystemRoot");
+    if (!env_sr.empty()) return env_sr;
+    return L"C:\\Windows";
+}
+
+std::vector<wchar_t> win_build_scrubbed_env(const std::wstring& sysroot) {
     /* Strictly scrubbed minimal environment: LC_ALL=C and SystemRoot only
      * (ZERO API keys / HF tokens / HSA/CUDA secrets). */
-    std::wstring sysroot;
-    const DWORD need = GetEnvironmentVariableW(L"SystemRoot", nullptr, 0);
-    if (need > 1 && need < 4096) {
-        sysroot.resize(need - 1);
-        const DWORD got = GetEnvironmentVariableW(L"SystemRoot", sysroot.data(), need);
-        if (got == 0 || got >= need) sysroot.clear();
-    }
-    if (sysroot.empty()) sysroot = L"C:\\Windows";
-
     std::vector<wchar_t> block;
     auto push_var = [&](std::wstring_view kv) {
         block.insert(block.end(), kv.begin(), kv.end());
@@ -251,19 +267,51 @@ std::vector<wchar_t> win_build_scrubbed_env() {
     return block;
 }
 
+std::wstring win_random_hex32() {
+    uint8_t raw[16] = {};
+    if (!SystemFunction036(raw, static_cast<ULONG>(sizeof(raw)))) {
+        static std::atomic<uint64_t> fallback_seq{0};
+        const uint64_t a = fallback_seq.fetch_add(1, std::memory_order_relaxed) ^ GetTickCount64();
+        const uint64_t b = static_cast<uint64_t>(GetCurrentProcessId()) ^
+                           static_cast<uint64_t>(GetCurrentThreadId()) * 0x9e3779b97f4a7c15ULL;
+        std::memcpy(raw, &a, 8);
+        std::memcpy(raw + 8, &b, 8);
+    }
+    static constexpr wchar_t kHex[] = L"0123456789abcdef";
+    std::wstring out;
+    out.reserve(32);
+    for (uint8_t byte : raw) {
+        out.push_back(kHex[(byte >> 4) & 0xFu]);
+        out.push_back(kHex[byte & 0xFu]);
+    }
+    return out;
+}
+
 bool win_create_overlapped_pipe_pair(bool parent_writes,
                                      HANDLE* out_parent,
                                      HANDLE* out_child,
                                      std::string* out_err) {
-    static std::atomic<uint64_t> g_pipe_seq{0};
     *out_parent = INVALID_HANDLE_VALUE;
     *out_child  = INVALID_HANDLE_VALUE;
 
-    const uint64_t seq = g_pipe_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    /* 128-bit cryptographic random pipe name prevents local pipe squatting DoS. */
     const DWORD pid = GetCurrentProcessId();
     const std::wstring name =
         L"\\\\.\\pipe\\rad-omni-lua-" + std::to_wstring(static_cast<unsigned long>(pid)) +
-        (parent_writes ? L"-in-" : L"-out-") + std::to_wstring(seq);
+        (parent_writes ? L"-in-" : L"-out-") + win_random_hex32();
+
+    /* Restrict pipe DACL strictly to Owner + LocalSystem (blocks Everyone/Anonymous read). */
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;;GA;;;OW)(A;;GA;;;SY)", SDDL_REVISION_1, &sd, nullptr)) {
+        *out_err = "ConvertStringSecurityDescriptorToSecurityDescriptorW failed: " +
+                   win_err_str(GetLastError());
+        return false;
+    }
+    SECURITY_ATTRIBUTES sa_srv{};
+    sa_srv.nLength = sizeof(sa_srv);
+    sa_srv.lpSecurityDescriptor = sd;
+    sa_srv.bInheritHandle = FALSE; /* parent end is NEVER inheritable */
 
     const DWORD open_mode =
         (parent_writes ? PIPE_ACCESS_OUTBOUND : PIPE_ACCESS_INBOUND) |
@@ -273,9 +321,11 @@ bool win_create_overlapped_pipe_pair(bool parent_writes,
 
     HANDLE server = CreateNamedPipeW(
         name.c_str(), open_mode, pipe_mode,
-        1 /* nMaxInstances */, 65536, 65536, 0, nullptr /* non-inheritable */);
+        1 /* nMaxInstances */, 65536, 65536, 0, &sa_srv);
+    const DWORD pipe_err = (server == INVALID_HANDLE_VALUE) ? GetLastError() : ERROR_SUCCESS;
+    LocalFree(sd);
     if (server == INVALID_HANDLE_VALUE) {
-        *out_err = "CreateNamedPipeW failed: " + win_err_str(GetLastError());
+        *out_err = "CreateNamedPipeW failed: " + win_err_str(pipe_err);
         return false;
     }
 
@@ -290,8 +340,10 @@ bool win_create_overlapped_pipe_pair(bool parent_writes,
     ov.hEvent = conn_ev;
     const BOOL conn_ok = ConnectNamedPipe(server, &ov);
     const DWORD conn_err = conn_ok ? ERROR_SUCCESS : GetLastError();
-    if (!conn_ok && conn_err != ERROR_IO_PENDING && conn_err != ERROR_PIPE_CONNECTED) {
-        *out_err = "ConnectNamedPipe failed: " + win_err_str(conn_err);
+    /* Before our own CreateFileW runs, only ERROR_IO_PENDING is legitimate; ERROR_PIPE_CONNECTED
+     * here would indicate an unexpected external client connected first. */
+    if (conn_ok || conn_err != ERROR_IO_PENDING) {
+        *out_err = "ConnectNamedPipe unexpected state before client connect: " + win_err_str(conn_err);
         CloseHandle(conn_ev);
         CloseHandle(server);
         return false;
@@ -312,27 +364,33 @@ bool win_create_overlapped_pipe_pair(bool parent_writes,
         nullptr);
     if (client == INVALID_HANDLE_VALUE) {
         const DWORD ce = GetLastError();
-        if (!conn_ok && conn_err == ERROR_IO_PENDING) {
-            (void)CancelIoEx(server, &ov);
-            DWORD dummy = 0;
-            (void)GetOverlappedResult(server, &ov, &dummy, TRUE);
-        }
+        (void)CancelIoEx(server, &ov);
+        DWORD dummy = 0;
+        (void)GetOverlappedResult(server, &ov, &dummy, TRUE);
         CloseHandle(conn_ev);
         CloseHandle(server);
         *out_err = "CreateFileW(named pipe client) failed: " + win_err_str(ce);
         return false;
     }
 
-    if (!conn_ok && conn_err == ERROR_IO_PENDING) {
-        DWORD dummy = 0;
-        if (!GetOverlappedResult(server, &ov, &dummy, TRUE)) {
-            const DWORD ge = GetLastError();
-            CloseHandle(client);
-            CloseHandle(conn_ev);
-            CloseHandle(server);
-            *out_err = "GetOverlappedResult(ConnectNamedPipe) failed: " + win_err_str(ge);
-            return false;
-        }
+    DWORD dummy = 0;
+    if (!GetOverlappedResult(server, &ov, &dummy, TRUE)) {
+        const DWORD ge = GetLastError();
+        CloseHandle(client);
+        CloseHandle(conn_ev);
+        CloseHandle(server);
+        *out_err = "GetOverlappedResult(ConnectNamedPipe) failed: " + win_err_str(ge);
+        return false;
+    }
+
+    /* Verify that our own process (not a racing local process) connected to the server pipe. */
+    ULONG client_pid = 0;
+    if (!GetNamedPipeClientProcessId(server, &client_pid) || client_pid != pid) {
+        CloseHandle(client);
+        CloseHandle(conn_ev);
+        CloseHandle(server);
+        *out_err = "GetNamedPipeClientProcessId mismatch (unexpected peer)";
+        return false;
     }
 
     CloseHandle(conn_ev);
@@ -440,17 +498,53 @@ int omni_lua_prelude_lines()         { static const int n = count_newlines(kOmni
 
 std::string discover_cos_exec_cli(const std::string& explicit_path) {
 #if defined(_WIN32)
-    constexpr const char* kBinName = "cos_exec_cli.exe";
-#else
-    constexpr const char* kBinName = "cos_exec_cli";
-#endif
+    auto is_exec_w = [](const std::filesystem::path& p) -> bool {
+        const std::wstring ws = p.wstring();
+        if (ws.empty()) return false;
+        const DWORD attrs = GetFileAttributesW(ws.c_str());
+        return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    };
+    constexpr const wchar_t* kBinNameW = L"cos_exec_cli.exe";
     if (!explicit_path.empty()) {
         if (is_executable_file(explicit_path)) return explicit_path;
-#if defined(_WIN32)
         const std::string with_exe = explicit_path + ".exe";
         if (is_executable_file(with_exe)) return with_exe;
-#endif
         return {};
+    }
+    if (const std::wstring env_cli = win_get_env_wide(L"RADIANCE_COS_EXEC_CLI"); !env_cli.empty()) {
+        const std::filesystem::path p(env_cli);
+        if (is_exec_w(p)) return win_wide_to_utf8(p.wstring());
+        const std::filesystem::path p_exe(env_cli + L".exe");
+        if (is_exec_w(p_exe)) return win_wide_to_utf8(p_exe.wstring());
+    }
+    {
+        std::wstring buf(32768, L'\0');
+        const DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (n > 0 && n < buf.size()) {
+            buf.resize(n);
+            const std::filesystem::path ed = std::filesystem::path(buf).parent_path();
+            const std::filesystem::path beside = ed / kBinNameW;
+            if (is_exec_w(beside)) return win_wide_to_utf8(beside.wstring());
+            const std::filesystem::path parent_bin = (ed / L".." / L"bin" / kBinNameW).lexically_normal();
+            if (is_exec_w(parent_bin)) return win_wide_to_utf8(parent_bin.wstring());
+        }
+    }
+    if (const std::wstring rad_home = win_get_env_wide(L"RADIANCE_HOME"); !rad_home.empty()) {
+        const std::filesystem::path rh(rad_home);
+        const std::filesystem::path cands[] = {
+            rh / L"bin" / kBinNameW,
+            (rh / L".." / L"bin" / kBinNameW).lexically_normal(),
+            (rh / L".." / L".." / L"bin" / kBinNameW).lexically_normal(),
+        };
+        for (const auto& c : cands) {
+            if (is_exec_w(c)) return win_wide_to_utf8(c.wstring());
+        }
+    }
+    return {};
+#else
+    constexpr const char* kBinName = "cos_exec_cli";
+    if (!explicit_path.empty()) {
+        return is_executable_file(explicit_path) ? explicit_path : std::string{};
     }
     if (const char* env_cli = std::getenv("RADIANCE_COS_EXEC_CLI"); env_cli && *env_cli) {
         if (is_executable_file(env_cli)) return std::string(env_cli);
@@ -468,7 +562,6 @@ std::string discover_cos_exec_cli(const std::string& explicit_path) {
         const std::string parent_home_cli = (std::filesystem::path(rad_home) / ".." / "bin" / kBinName).lexically_normal().string();
         if (is_executable_file(parent_home_cli)) return parent_home_cli;
     }
-#if !defined(_WIN32)
     static constexpr const char* kSystemPaths[] = {
         "/opt/radiance/bin/cos_exec_cli",
         "/usr/local/bin/cos_exec_cli",
@@ -476,8 +569,8 @@ std::string discover_cos_exec_cli(const std::string& explicit_path) {
     for (const char* p : kSystemPaths) {
         if (is_executable_file(p)) return std::string(p);
     }
-#endif
     return {};
+#endif
 }
 
 std::string utf8_safe_head_tail_cap(std::string_view s, size_t max_bytes,
@@ -666,6 +759,8 @@ void OmniLuaPool::kill_and_reap_locked(WorkerSlot& slot) {
         (void)TerminateJobObject(static_cast<HANDLE>(slot.job_handle), 137);
         CloseHandle(static_cast<HANDLE>(slot.job_handle));
         slot.job_handle = nullptr;
+    } else if (slot.proc_handle != nullptr) {
+        (void)TerminateProcess(static_cast<HANDLE>(slot.proc_handle), 137);
     }
     if (slot.proc_handle != nullptr) {
         (void)WaitForSingleObject(static_cast<HANDLE>(slot.proc_handle), 2000);
@@ -767,6 +862,12 @@ bool OmniLuaPool::spawn_child_on_manager(int exec_timeout_ms,
                                          std::string* out_err) {
     *out_handles = SpawnHandles{};
 #if defined(_WIN32)
+    const std::wstring wide_exe = win_utf8_to_wide(cfg_.cos_exec_cli_path);
+    if (wide_exe.empty()) {
+        *out_err = "invalid cos_exec_cli_path";
+        return false;
+    }
+
     /* 1. Create hardened Windows Job Object (512 MiB cap, active_process=1, UI limits,
      *    KILL_ON_JOB_CLOSE so parent crash atomically kills every worker). */
     HANDLE job = CreateJobObjectW(nullptr, nullptr);
@@ -839,7 +940,6 @@ bool OmniLuaPool::spawn_child_on_manager(int exec_timeout_ms,
     }
 
     /* 3. Build argv and Unicode command line. */
-    const std::wstring wide_exe = win_utf8_to_wide(cfg_.cos_exec_cli_path);
     std::vector<std::wstring> wargs;
     wargs.push_back(wide_exe);
     if (!cfg_.extra_args_override.empty()) {
@@ -865,15 +965,30 @@ bool OmniLuaPool::spawn_child_on_manager(int exec_timeout_ms,
     HANDLE inherit_list[3] = { child_in, child_out, child_err };
     SIZE_T attr_size = 0;
     (void)InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
-    std::vector<uint8_t> attr_buf(attr_size);
-    auto* attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
-    if (!InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size) ||
-        !UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                                   inherit_list, sizeof(inherit_list), nullptr, nullptr)) {
-        *out_err = "PROC_THREAD_ATTRIBUTE_HANDLE_LIST setup failed: " + win_err_str(GetLastError());
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || attr_size == 0) {
+        *out_err = "InitializeProcThreadAttributeList(size) failed: " + win_err_str(GetLastError());
         CloseHandle(child_in); CloseHandle(child_out); CloseHandle(child_err);
         CloseHandle(parent_in); CloseHandle(parent_out);
         CloseHandle(job);
+        return false;
+    }
+    std::vector<uintptr_t> attr_buf((attr_size + sizeof(uintptr_t) - 1) / sizeof(uintptr_t));
+    auto* attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+    if (!InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size)) {
+        *out_err = "InitializeProcThreadAttributeList failed: " + win_err_str(GetLastError());
+        CloseHandle(child_in); CloseHandle(child_out); CloseHandle(child_err);
+        CloseHandle(parent_in); CloseHandle(parent_out);
+        CloseHandle(job);
+        return false;
+    }
+    if (!UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                   inherit_list, sizeof(inherit_list), nullptr, nullptr)) {
+        const DWORD ue = GetLastError();
+        DeleteProcThreadAttributeList(attr_list);
+        CloseHandle(child_in); CloseHandle(child_out); CloseHandle(child_err);
+        CloseHandle(parent_in); CloseHandle(parent_out);
+        CloseHandle(job);
+        *out_err = "UpdateProcThreadAttribute(HANDLE_LIST) failed: " + win_err_str(ue);
         return false;
     }
 
@@ -885,7 +1000,8 @@ bool OmniLuaPool::spawn_child_on_manager(int exec_timeout_ms,
     siex.StartupInfo.hStdError  = child_err;
     siex.lpAttributeList = attr_list;
 
-    std::vector<wchar_t> env_block = win_build_scrubbed_env();
+    const std::wstring sysroot = win_system_root_wide();
+    std::vector<wchar_t> env_block = win_build_scrubbed_env(sysroot);
     PROCESS_INFORMATION pi{};
     const DWORD create_flags =
         CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
@@ -898,7 +1014,7 @@ bool OmniLuaPool::spawn_child_on_manager(int exec_timeout_ms,
         TRUE /* bInheritHandles: strictly filtered by PROC_THREAD_ATTRIBUTE_HANDLE_LIST */,
         create_flags,
         env_block.data(),
-        nullptr,
+        sysroot.c_str() /* detach CWD before DLL resolution */,
         &siex.StartupInfo,
         &pi);
     const DWORD create_err = created ? ERROR_SUCCESS : GetLastError();
@@ -1269,18 +1385,23 @@ OmniLuaPool::IoStatus OmniLuaPool::roundtrip_locked(
             return wrote_any ? IoStatus::EofAfterWrite : IoStatus::EofBeforeWrite;
         }
 
-        /* Issue overlapped write chunk if request bytes remain. */
+        /* Issue overlapped write chunk if request bytes remain (lpNumberOfBytesWritten=nullptr per MSDN). */
         if (written < wire_line.size() && !wr_pending) {
             ResetEvent(wr_ev);
             wr_ov = OVERLAPPED{};
             wr_ov.hEvent = wr_ev;
             const DWORD chunk = static_cast<DWORD>(
                 std::min<size_t>(wire_line.size() - written, 65536u));
-            DWORD got = 0;
-            if (WriteFile(in_pipe, wire_line.data() + written, chunk, &got, &wr_ov)) {
-                written += static_cast<size_t>(got);
-                if (got > 0) wrote_any = true;
-                continue;
+            if (WriteFile(in_pipe, wire_line.data() + written, chunk, nullptr, &wr_ov)) {
+                DWORD got = 0;
+                if (GetOverlappedResult(in_pipe, &wr_ov, &got, FALSE)) {
+                    written += static_cast<size_t>(got);
+                    if (got > 0) wrote_any = true;
+                    continue;
+                }
+                const DWORD we = GetLastError();
+                *out_err = "write completion to omni_lua worker failed: " + win_err_str(we);
+                return wrote_any ? IoStatus::EofAfterWrite : IoStatus::EofBeforeWrite;
             }
             const DWORD we = GetLastError();
             if (we == ERROR_IO_PENDING) {
@@ -1291,15 +1412,29 @@ OmniLuaPool::IoStatus OmniLuaPool::roundtrip_locked(
             }
         }
 
-        /* Issue overlapped read if none is currently pending. */
+        /* Issue overlapped read if none is currently pending (lpNumberOfBytesRead=nullptr per MSDN). */
         if (!rd_pending) {
             ResetEvent(rd_ev);
             rd_ov = OVERLAPPED{};
             rd_ov.hEvent = rd_ev;
-            DWORD got = 0;
-            if (ReadFile(out_pipe, rbuf, static_cast<DWORD>(sizeof(rbuf)), &got, &rd_ov)) {
+            if (ReadFile(out_pipe, rbuf, static_cast<DWORD>(sizeof(rbuf)), nullptr, &rd_ov)) {
+                DWORD got = 0;
+                if (!GetOverlappedResult(out_pipe, &rd_ov, &got, FALSE)) {
+                    const DWORD re = GetLastError();
+                    if (re == ERROR_BROKEN_PIPE || re == ERROR_PIPE_NOT_CONNECTED || re == ERROR_NO_DATA) {
+                        return consume_read_bytes(0);
+                    }
+                    *out_err = "read completion from omni_lua worker failed: " + win_err_str(re);
+                    return wrote_any ? IoStatus::EofAfterWrite : IoStatus::EofBeforeWrite;
+                }
                 const IoStatus cs = consume_read_bytes(got);
-                if (cs != IoStatus::Error) return cs;
+                if (cs != IoStatus::Error) {
+                    if (cs == IoStatus::Ok && written < wire_line.size()) {
+                        *out_err = "omni_lua worker replied before request write completed";
+                        return IoStatus::Error;
+                    }
+                    return cs;
+                }
                 continue;
             }
             const DWORD re = GetLastError();
@@ -1323,7 +1458,7 @@ OmniLuaPool::IoStatus OmniLuaPool::roundtrip_locked(
 
         const auto eff_dl = proc_exited ? std::min(deadline, proc_exit_deadline) : deadline;
         const int64_t rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(eff_dl - now).count();
-        const int64_t cap_ms = proc_exited ? 50 : (poll_wake ? 2000 : 20);
+        const int64_t cap_ms = proc_exited ? 50 : (poll_wake ? 50 : 20);
         const DWORD wait_ms = static_cast<DWORD>(std::clamp<int64_t>(rem_ms, 1, cap_ms));
 
         const DWORD wr = WaitForMultipleObjects(nwaits, waits, FALSE, wait_ms);
@@ -1345,9 +1480,10 @@ OmniLuaPool::IoStatus OmniLuaPool::roundtrip_locked(
         }
 
         if (hit == idx_wr) {
-            wr_pending = false;
             DWORD got = 0;
-            if (GetOverlappedResult(in_pipe, &wr_ov, &got, FALSE)) {
+            const BOOL ok = GetOverlappedResult(in_pipe, &wr_ov, &got, TRUE);
+            wr_pending = false;
+            if (ok) {
                 written += static_cast<size_t>(got);
                 if (got > 0) wrote_any = true;
             } else {
@@ -1359,11 +1495,18 @@ OmniLuaPool::IoStatus OmniLuaPool::roundtrip_locked(
         }
 
         if (hit == idx_rd) {
-            rd_pending = false;
             DWORD got = 0;
-            if (GetOverlappedResult(out_pipe, &rd_ov, &got, FALSE)) {
+            const BOOL ok = GetOverlappedResult(out_pipe, &rd_ov, &got, TRUE);
+            rd_pending = false;
+            if (ok) {
                 const IoStatus cs = consume_read_bytes(got);
-                if (cs != IoStatus::Error) return cs;
+                if (cs != IoStatus::Error) {
+                    if (cs == IoStatus::Ok && written < wire_line.size()) {
+                        *out_err = "omni_lua worker replied before request write completed";
+                        return IoStatus::Error;
+                    }
+                    return cs;
+                }
             } else {
                 const DWORD re = GetLastError();
                 if (re == ERROR_BROKEN_PIPE || re == ERROR_PIPE_NOT_CONNECTED || re == ERROR_NO_DATA) {

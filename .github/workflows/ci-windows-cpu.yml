@@ -126,32 +126,65 @@ jobs:
               throw "PowerShell syntax error in ${ps}: $($errors[0].Message)"
             }
           }
-          # 2. Verify hfget.ps1 rejects bad args with exit code 2 (zero network)
+          # 2. Verify hfget.ps1 rejects bad args with exit code 2 (zero network) and rejects backslash traversal
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File build\libexec\radiance\hfget.ps1 "bad..repo" 2>&1 | Out-Null
           if ($LASTEXITCODE -ne 2) {
             throw "hfget.ps1 invalid repo-id expected exit 2, got $LASTEXITCODE"
           }
-          # 3. Verify .cmd wrappers execute Python CLI scripts cleanly on Windows
+          # Verify Test-SafeRepoFilePath rejects backslash traversal, reserved device names, and manifest shadowing
+          $hfSrc = Get-Content -Raw "win\libexec\hfget.ps1"
+          $fnMatch = [regex]::Match($hfSrc, '(?s)function Test-SafeRepoFilePath\(.*?\n\}')
+          if (-not $fnMatch.Success) { throw "Could not locate Test-SafeRepoFilePath in hfget.ps1" }
+          Invoke-Expression $fnMatch.Value
+          foreach ($bad in @("..\..\evil.bat", "foo\bar.json", "CON", "NUL.json", ".HFGET-MANIFEST", ".hfget-manifest ", "a/b.", "a/../b")) {
+            if (Test-SafeRepoFilePath $bad) {
+              throw "Test-SafeRepoFilePath failed to reject hostile path: '$bad'"
+            }
+          }
+          if (-not (Test-SafeRepoFilePath "weights/model-00001-of-00002.safetensors")) {
+            throw "Test-SafeRepoFilePath falsely rejected valid repo path"
+          }
+          # 3. Verify .cmd wrappers execute Python CLI scripts cleanly AND propagate non-zero exit codes!
           cmd.exe /c "win\bin\radiance-omni.cmd --help" > $null
           if ($LASTEXITCODE -ne 0) {
             throw "win\bin\radiance-omni.cmd --help failed with exit $LASTEXITCODE"
           }
-          cmd.exe /c "win\bin\radiance-omni.cmd doctor --json" > $null
+          cmd.exe /c "win\bin\radiance-omni.cmd --nonexistent-flag-pr4-check" 2>&1 | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            throw "win\bin\radiance-omni.cmd swallowed non-zero exit code on invalid flag!"
+          }
+          $docOut = cmd.exe /c "win\bin\radiance-omni.cmd doctor --json"
           if ($LASTEXITCODE -ne 0) {
             throw "win\bin\radiance-omni.cmd doctor --json failed with exit $LASTEXITCODE"
+          }
+          $docJson = ($docOut -join "`n") | ConvertFrom-Json
+          if (-not $docJson.cli_version) {
+            throw "radiance-omni.cmd doctor --json missing cli_version"
           }
           cmd.exe /c "win\bin\radiance-omni-proxy.cmd --help" > $null
           if ($LASTEXITCODE -ne 0) {
             throw "win\bin\radiance-omni-proxy.cmd --help failed with exit $LASTEXITCODE"
           }
-          # 4. Smoke-test reusable Windows zip packager on the CPU build
+          cmd.exe /c "win\bin\radiance-omni-proxy.cmd --nonexistent-flag-pr4-check" 2>&1 | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            throw "win\bin\radiance-omni-proxy.cmd swallowed non-zero exit code on invalid flag!"
+          }
+          # 4. Smoke-test reusable Windows zip packager on CPU build, extract, and run bundled binaries
           $testZip = Join-Path $env:RUNNER_TEMP "radiance-omni-win64-cpu-test.zip"
+          $extractDir = Join-Path $env:RUNNER_TEMP "radiance-omni-win64-cpu-extract"
           & pwsh -NoProfile -File scripts\package_windows_zip.ps1 -BuildDir build -OutputZip $testZip -Variant cpu
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $testZip) -or -not (Test-Path -LiteralPath "$testZip.sha256")) {
             throw "package_windows_zip.ps1 failed to produce CPU zip + sha256"
           }
-          Remove-Item -LiteralPath $testZip, "$testZip.sha256" -Force -ErrorAction SilentlyContinue
-          Write-Host "Windows PowerShell / .cmd helpers and zip packager verified!"
+          if (Test-Path -LiteralPath $extractDir) { Remove-Item -LiteralPath $extractDir -Recurse -Force }
+          Expand-Archive -LiteralPath $testZip -DestinationPath $extractDir -Force
+          $pkgRoot = Join-Path $extractDir "radiance-omni-win64-cpu-test"
+          & (Join-Path $pkgRoot "bin\radiance.exe") --help > $null
+          if ($LASTEXITCODE -ne 0) { throw "Extracted zip bin\radiance.exe --help failed (exit $LASTEXITCODE)" }
+          cmd.exe /c "`"$pkgRoot\bin\radiance-omni.cmd`" --help" > $null
+          if ($LASTEXITCODE -ne 0) { throw "Extracted zip bin\radiance-omni.cmd --help failed (exit $LASTEXITCODE)" }
+          Remove-Item -LiteralPath $testZip, "$testZip.sha256", $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host "Windows PowerShell / .cmd helpers and extracted CPU zip verified!"
 
       - name: Verify libavx vs libref ISA parity (scalar/AVX/AVX2 + 4-thread determinism)
         shell: pwsh

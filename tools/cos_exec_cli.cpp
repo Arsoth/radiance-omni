@@ -305,6 +305,10 @@ public:
         return inst;
     }
 
+    ~WinExecWatchdog() {
+        stop();
+    }
+
     void start() {
         std::lock_guard<std::mutex> lk(mu_);
         if (started_) return;
@@ -316,6 +320,7 @@ public:
     void arm(int timeout_ms) {
         std::lock_guard<std::mutex> lk(mu_);
         if (!started_) return;
+        ++gen_;
         if (timeout_ms > 0) {
             armed_ = true;
             deadline_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
@@ -332,6 +337,7 @@ public:
             if (!started_) return;
             stop_ = true;
             armed_ = false;
+            ++gen_;
             cv_.notify_one();
             to_join = std::move(th_);
             started_ = false;
@@ -346,9 +352,10 @@ private:
             cv_.wait(lk, [&] { return stop_ || armed_; });
             if (stop_) break;
             const auto dl = deadline_;
-            cv_.wait_until(lk, dl, [&] { return stop_ || !armed_ || deadline_ != dl; });
+            const uint64_t g = gen_;
+            cv_.wait_until(lk, dl, [&] { return stop_ || !armed_ || gen_ != g; });
             if (stop_) break;
-            if (armed_ && deadline_ == dl && std::chrono::steady_clock::now() >= dl) {
+            if (armed_ && gen_ == g && std::chrono::steady_clock::now() >= dl) {
                 /* Hard wall-clock kill matching POSIX SIGALRM/ITIMER_REAL (cannot be caught by Lua
                  * pcall or blocked by pathological C regex/pattern backtracking). */
                 TerminateProcess(GetCurrentProcess(), 124);
@@ -361,6 +368,7 @@ private:
     bool started_ = false;
     bool stop_ = false;
     bool armed_ = false;
+    uint64_t gen_ = 0;
     std::chrono::steady_clock::time_point deadline_{};
     std::thread th_;
 };
@@ -415,6 +423,12 @@ std::string first_nonempty_env(const char* a, const char* b) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#if defined(_WIN32)
+    /* Always force binary stdio on Windows (both sandbox and normal coprocessor modes) so
+     * Ctrl-Z (0x1A) never triggers bogus EOF and '\n' is never rewritten to '\r\n'. */
+    (void)_setmode(_fileno(stdin), _O_BINARY);
+    (void)_setmode(_fileno(stdout), _O_BINARY);
+#endif
     std::string kb_path;
     std::string skillpacks_dir;
     bool no_kb = env_is_falsy("COS_KB_ENABLED") || env_is_falsy("RADIANCE_KB_ENABLED");
@@ -460,8 +474,8 @@ int main(int argc, char** argv) {
             }
             char* endp = nullptr;
             const long long v = std::strtoll(argv[++i], &endp, 10);
-            if (!endp || *endp != '\0' || v < 1) {
-                std::cerr << "cos_exec_cli: --expected-ppid must be >= 1\n";
+            if (!endp || *endp != '\0' || v < 1 || v > 4294967295LL) {
+                std::cerr << "cos_exec_cli: --expected-ppid must be in [1, 4294967295]\n";
                 return 1;
             }
             expected_ppid = v;
@@ -502,12 +516,17 @@ int main(int argc, char** argv) {
     (void)disable_packs_set;
 
 #ifdef RAD_OMNI_ONLY
+    struct WatchdogGuard {
+        bool active = false;
+        ~WatchdogGuard() { if (active) stop_exec_watchdog(); }
+    } watchdog_guard;
     if (sandbox_worker) {
 #if defined(__linux__)
         apply_sandbox_worker_hardening(static_cast<pid_t>(expected_ppid));
 #else
         apply_sandbox_worker_hardening(expected_ppid);
 #endif
+        watchdog_guard.active = true;
     }
 #endif
 
