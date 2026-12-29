@@ -120,6 +120,37 @@ endfunction()
 rad_win_find_openmp()
 rad_win_find_builtins()
 
+# Enable CUDA (nvcc -ccbin cl.exe) without letting CMake's Platform/Windows-MSVC.cmake
+# clobber Clang GNU driver link variables (CMAKE_LINK_LIBRARY_FLAG, CMAKE_LIBRARY_PATH_FLAG,
+# CMAKE_LINK_DEF_FILE_FLAG).
+macro(rad_win_enable_cuda)
+  if(WIN32)
+    if(NOT DEFINED CMAKE_CUDA_HOST_COMPILER OR NOT CMAKE_CUDA_HOST_COMPILER)
+      find_program(_rad_win_msvc_cl cl)
+      if(_rad_win_msvc_cl)
+        set(CMAKE_CUDA_HOST_COMPILER "${_rad_win_msvc_cl}" CACHE FILEPATH
+            "CUDA host compiler (MSVC cl.exe)" FORCE)
+        message(STATUS "radiance(win): using CUDA host compiler ${CMAKE_CUDA_HOST_COMPILER}")
+      endif()
+    endif()
+    set(_rad_saved_lib_path_flag "${CMAKE_LIBRARY_PATH_FLAG}")
+    set(_rad_saved_link_lib_flag "${CMAKE_LINK_LIBRARY_FLAG}")
+    set(_rad_saved_link_def_flag "${CMAKE_LINK_DEF_FILE_FLAG}")
+  endif()
+  enable_language(CUDA)
+  if(WIN32)
+    if(NOT "${_rad_saved_lib_path_flag}" STREQUAL "")
+      set(CMAKE_LIBRARY_PATH_FLAG "${_rad_saved_lib_path_flag}")
+    endif()
+    if(NOT "${_rad_saved_link_lib_flag}" STREQUAL "")
+      set(CMAKE_LINK_LIBRARY_FLAG "${_rad_saved_link_lib_flag}")
+    endif()
+    if(NOT "${_rad_saved_link_def_flag}" STREQUAL "")
+      set(CMAKE_LINK_DEF_FILE_FLAG "${_rad_saved_link_def_flag}")
+    endif()
+  endif()
+endmacro()
+
 # Apply Windows plugin DLL configuration:
 #   - Export all plugin entry points cleanly without modifying abi/ headers.
 #   - Delay-load virtual `radiance_host.dll` redirected to the host `.exe` by rad_delayload_hook.cpp.
@@ -144,7 +175,7 @@ function(rad_win_plugin tgt kind)
     ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/plugin_implibs/${kind}")
 
   if(TARGET radiance::host_imports)
-    target_link_libraries(${tgt} PRIVATE radiance::host_imports delayimp.lib)
+    target_link_libraries(${tgt} PRIVATE radiance::host_imports delayimp)
     target_link_options(${tgt} PRIVATE "-Wl,/DELAYLOAD:radiance_host.dll")
   endif()
   if(TARGET radiance::win_compat)
