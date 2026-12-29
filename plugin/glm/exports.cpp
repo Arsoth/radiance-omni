@@ -17,6 +17,12 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#if defined(_WIN32) && defined(RAD_GLM_WITH_DEVICE)
+#include <hip/hip_runtime_api.h>
+#ifdef __noinline__
+#undef __noinline__
+#endif
+#endif
 
 #ifdef RAD_GLM_WITH_DEVICE
 #include "../../libr4d/r4d_emit.h"   /* only for the three globals it declares */
@@ -83,7 +89,24 @@ extern "C" int rad_glm_machine_check(const char* root) {
 }
 
 extern "C" int rad_plugin_open(void) {
+#ifdef _WIN32
+#ifdef RAD_GLM_WITH_DEVICE
+    int n = 0;
+    if (hipGetDeviceCount(&n) != hipSuccess || n <= 0) return RAD_OK;
+    for (int i = 0; i < n; ++i) {
+        hipDeviceProp_t p{};
+        if (hipGetDeviceProperties(&p, i) == hipSuccess &&
+            std::strncmp(p.gcnArchName, "gfx12", 5) == 0) {
+            return RAD_OK;
+        }
+    }
+    return RAD_E_UNSUPPORTED;
+#else
+    return RAD_OK;
+#endif
+#else
     return rad_glm_machine_check("/sys/class/kfd/kfd/topology/nodes");
+#endif
 }
 
 extern "C" int rad_kernel_reference(int i) {

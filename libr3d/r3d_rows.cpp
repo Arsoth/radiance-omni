@@ -43,6 +43,12 @@
 
 #include "r3d_plugin.h"
 #include "rad_op_schemas.h"
+#if defined(_WIN32) && defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+#include <hip/hip_runtime_api.h>
+#ifdef __noinline__
+#undef __noinline__
+#endif
+#endif
 #include "r3d_i8_gemm_rows.h"
 #include "rad_abi_layout.h"
 #include "rad_row_macros.h"
@@ -5913,6 +5919,20 @@ extern "C" int rad_plugin_uses_generic(void) { return 1; }
  * open, so a container without /dev/kfd sees the CPU node alone; with no topology at all there is
  * no card, and the library declines too. */
 extern "C" int rad_plugin_open(void) {
+#ifdef _WIN32
+#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+    int n = 0;
+    if (hipGetDeviceCount(&n) != hipSuccess || n <= 0) return RAD_E_UNSUPPORTED;
+    for (int i = 0; i < n; ++i) {
+        hipDeviceProp_t p{};
+        if (hipGetDeviceProperties(&p, i) == hipSuccess &&
+            std::strncmp(p.gcnArchName, "gfx11", 5) == 0) {
+            return RAD_OK;
+        }
+    }
+#endif
+    return RAD_E_UNSUPPORTED;
+#else
     if (::access("/dev/kfd", R_OK | W_OK) != 0) return RAD_E_UNSUPPORTED;
     const char* root = "/sys/class/kfd/kfd/topology/nodes";
     DIR* d = opendir(root);
@@ -5932,4 +5952,5 @@ extern "C" int rad_plugin_open(void) {
     }
     closedir(d);
     return gfx11 ? RAD_OK : RAD_E_UNSUPPORTED;
+#endif
 }

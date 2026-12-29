@@ -329,6 +329,38 @@ function(rad_windows_finalize)
     endforeach()
     install(FILES "${RAD_WIN_LIBOMP_DLL}" DESTINATION "${CMAKE_INSTALL_BINDIR}")
   endif()
+
+  # Stage AMD ROCm runtime DLLs beside radiance.exe so Windows loads the exact SDK runtime
+  # instead of a stale System32\amdhip64_7.dll from an older Adrenalin driver package.
+  # Never stage into radiance_home/kernels/ (the plugin loader scans that directory).
+  if(RAD_HIP_FOUND AND RAD_ROCM_ROOT)
+    set(_rad_rocm_dlls
+      amdhip64_7.dll
+      amdhip64.dll
+      amd_comgr.dll
+      rocm_kpack.dll)
+    foreach(_dll IN LISTS _rad_rocm_dlls)
+      set(_src_dll "${RAD_ROCM_ROOT}/bin/${_dll}")
+      if(EXISTS "${_src_dll}")
+        foreach(_stage_dir "${CMAKE_BINARY_DIR}/bin" "${CMAKE_BINARY_DIR}/tests")
+          file(MAKE_DIRECTORY "${_stage_dir}")
+          configure_file("${_src_dll}" "${_stage_dir}/${_dll}" COPYONLY)
+        endforeach()
+        install(FILES "${_src_dll}" DESTINATION "${CMAKE_INSTALL_BINDIR}")
+        message(STATUS "radiance(win): staging ROCm runtime DLL ${_dll}")
+      endif()
+    endforeach()
+    if(EXISTS "${RAD_ROCM_ROOT}/share/doc/amd_comgr/LICENSE.txt")
+      install(FILES "${RAD_ROCM_ROOT}/share/doc/amd_comgr/LICENSE.txt"
+              DESTINATION "${CMAKE_INSTALL_DOCDIR}/third_party"
+              RENAME amd_comgr.LICENSE.txt)
+    endif()
+    if(EXISTS "${RAD_ROCM_ROOT}/share/doc/hipcc/LICENSE.txt")
+      install(FILES "${RAD_ROCM_ROOT}/share/doc/hipcc/LICENSE.txt"
+              DESTINATION "${CMAKE_INSTALL_DOCDIR}/third_party"
+              RENAME rocm_hipcc.LICENSE.txt)
+    endif()
+  endif()
 endfunction()
 
 # Install SDK pieces for Windows out-of-tree plugins (`find_package(radiance)`).

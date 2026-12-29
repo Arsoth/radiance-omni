@@ -129,18 +129,26 @@ endif()
 
 if(RAD_HIP_FOUND)
   target_compile_definitions(rad_core PUBLIC RAD_HAVE_HIP=1)
-  target_link_libraries(rad_core PUBLIC ${RAD_HIP_RUNTIME} ${RAD_HSA_RUNTIME})
-  if(RAD_HIP_RPATH)
-    # Run the ROCm the tree was built against. The HIP driver reports the runtime's directory as an
-    # implicit link directory, so CMake writes no RPATH for it and the loader cache would pick the
-    # system's libamdhip64.so.7. A linker flag instead of CMake's RPATH, because install rewrites the
-    # latter and, next to ROCm 10 clang's entry, leaves an empty element (the current directory).
-    get_filename_component(RAD_HIP_LIBDIR "${RAD_HIP_RUNTIME}" DIRECTORY)
-    target_link_options(rad_core INTERFACE "LINKER:-rpath,${RAD_HIP_LIBDIR}")
+  if(WIN32)
+    target_link_libraries(rad_core PUBLIC ${RAD_HIP_RUNTIME} dxgi)
+    # Windows HIP backend uses pure HIP compute-queue copy/fill kernels (device/hip_copy.hip)
+    # instead of Linux HSA/AQL (device/aql.cpp + device/aql_blit.hip).
+    target_sources(rad_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/device/hip_copy.hip)
+    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/device/hip_copy.hip PROPERTIES LANGUAGE HIP)
+  else()
+    target_link_libraries(rad_core PUBLIC ${RAD_HIP_RUNTIME} ${RAD_HSA_RUNTIME})
+    if(RAD_HIP_RPATH)
+      # Run the ROCm the tree was built against. The HIP driver reports the runtime's directory as an
+      # implicit link directory, so CMake writes no RPATH for it and the loader cache would pick the
+      # system's libamdhip64.so.7. A linker flag instead of CMake's RPATH, because install rewrites the
+      # latter and, next to ROCm 10 clang's entry, leaves an empty element (the current directory).
+      get_filename_component(RAD_HIP_LIBDIR "${RAD_HIP_RUNTIME}" DIRECTORY)
+      target_link_options(rad_core INTERFACE "LINKER:-rpath,${RAD_HIP_LIBDIR}")
+    endif()
+    # AQL backend kernels: the copies and fills behind rad_memcpy_async and rad_memset_async.
+    target_sources(rad_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/device/aql_blit.hip)
+    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/device/aql_blit.hip PROPERTIES LANGUAGE HIP)
   endif()
-  # AQL backend kernels: the copies and fills behind rad_memcpy_async and rad_memset_async.
-  target_sources(rad_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/device/aql_blit.hip)
-  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/device/aql_blit.hip PROPERTIES LANGUAGE HIP)
   # Step bookkeeping on the card: acceptance and the next pass's positions (sched/advance.h).
   target_sources(rad_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/sched/advance.hip)
   set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/sched/advance.hip PROPERTIES LANGUAGE HIP)
@@ -153,26 +161,34 @@ if(RAD_HIP_FOUND)
   # The CPU tail's post and merge kernels (runtime/cputail.h).
   target_sources(rad_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime/cputail.hip)
   set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/runtime/cputail.hip PROPERTIES LANGUAGE HIP)
-  # Core kernels are built for every AMD GPU family, not only RAD_GPU_TARGETS: every copy and fill
-  # runs them, so without a code object the engine cannot start on a card even when a third-party
-  # kernel plugin supports it. The loader prefers the exact chip when both exist
-  # (core/device/aql_code.cpp).
-  set(RAD_CORE_GPU_TARGETS ${RAD_GPU_TARGETS}
-      gfx9-generic gfx9-4-generic gfx10-1-generic gfx10-3-generic gfx11-generic gfx12-generic)
-  list(FILTER RAD_CORE_GPU_TARGETS EXCLUDE REGEX "^gfx115[0-9]$")
-  list(REMOVE_DUPLICATES RAD_CORE_GPU_TARGETS)
+  if(WIN32)
+    # Windows ships exact target code objects matching RAD_GPU_TARGETS (e.g. gfx1201;gfx1151).
+    set(RAD_CORE_GPU_TARGETS ${RAD_GPU_TARGETS})
+    list(REMOVE_DUPLICATES RAD_CORE_GPU_TARGETS)
+  else()
+    # Core kernels are built for every AMD GPU family, not only RAD_GPU_TARGETS: every copy and fill
+    # runs them, so without a code object the engine cannot start on a card even when a third-party
+    # kernel plugin supports it. The loader prefers the exact chip when both exist
+    # (core/device/aql_code.cpp).
+    set(RAD_CORE_GPU_TARGETS ${RAD_GPU_TARGETS}
+        gfx9-generic gfx9-4-generic gfx10-1-generic gfx10-3-generic gfx11-generic gfx12-generic)
+    list(FILTER RAD_CORE_GPU_TARGETS EXCLUDE REGEX "^gfx115[0-9]$")
+    list(REMOVE_DUPLICATES RAD_CORE_GPU_TARGETS)
+  endif()
   set_target_properties(rad_core PROPERTIES HIP_ARCHITECTURES "${RAD_CORE_GPU_TARGETS}")
   rad_hip_repeatable(rad_core)
   rad_hip_uncompressed(rad_core)
-  # Executables linking the core export the HIP entry points the backend defines, so a dlopen'ed
-  # kernel plugin binds to them instead of real HIP (which does not own the queues). aql.cpp checks
-  # this at startup and refuses to run without it.
-  foreach(sym hipLaunchKernel hipMemcpy2DAsync hipMemcpyAsync hipMemsetAsync hipMemset hipStreamSynchronize
-              hipEventRecord hipStreamWaitEvent hipGetLastError hipPeekAtLastError
-              __hipRegisterFatBinary __hipRegisterFunction __hipUnregisterFatBinary
-              __hipRegisterVar __hipRegisterManagedVar __hipRegisterSurface __hipRegisterTexture)
-    target_link_options(rad_core INTERFACE "LINKER:--export-dynamic-symbol=${sym}")
-  endforeach()
+  if(NOT WIN32)
+    # Executables linking the core export the HIP entry points the backend defines, so a dlopen'ed
+    # kernel plugin binds to them instead of real HIP (which does not own the queues). aql.cpp checks
+    # this at startup and refuses to run without it.
+    foreach(sym hipLaunchKernel hipMemcpy2DAsync hipMemcpyAsync hipMemsetAsync hipMemset hipStreamSynchronize
+                hipEventRecord hipStreamWaitEvent hipGetLastError hipPeekAtLastError
+                __hipRegisterFatBinary __hipRegisterFunction __hipUnregisterFatBinary
+                __hipRegisterVar __hipRegisterManagedVar __hipRegisterSurface __hipRegisterTexture)
+      target_link_options(rad_core INTERFACE "LINKER:--export-dynamic-symbol=${sym}")
+    endforeach()
+  endif()
 endif()
 
 if(RAD_CUDA_FOUND)

@@ -43,6 +43,12 @@ int r4d_rad_ar_mhc_wide_host_init(const RadParam*, int, int rank, int world, voi
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#if defined(_WIN32) && defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+#include <hip/hip_runtime_api.h>
+#ifdef __noinline__
+#undef __noinline__
+#endif
+#endif
 #include <vector>
 
 /* libr4d's R4D_AR_TWOSHOT_WIDE_MAX_ELEMS, restated because this file must not include r4d.h.
@@ -6920,6 +6926,24 @@ extern "C" int rad_plugin_open(void) {
         return RAD_E_INVAL;
     }
 
+#ifdef _WIN32
+#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+    int n = 0;
+    if (hipGetDeviceCount(&n) != hipSuccess || n <= 0) return RAD_OK;
+    bool gfx12 = false;
+    for (int i = 0; i < n; ++i) {
+        hipDeviceProp_t p{};
+        if (hipGetDeviceProperties(&p, i) == hipSuccess &&
+            std::strncmp(p.gcnArchName, "gfx12", 5) == 0) {
+            gfx12 = true;
+            break;
+        }
+    }
+    return gfx12 ? RAD_OK : RAD_E_UNSUPPORTED;
+#else
+    return RAD_OK;
+#endif
+#else
     if (::access("/dev/kfd", R_OK | W_OK) != 0) return RAD_OK;
     const char* root = "/sys/class/kfd/kfd/topology/nodes";
     DIR* d = opendir(root);
@@ -6941,6 +6965,7 @@ extern "C" int rad_plugin_open(void) {
     }
     closedir(d);
     return card && !gfx12 ? RAD_E_UNSUPPORTED : RAD_OK;
+#endif
 }
 
 static const MguardKernelSchemaSubset& plugin_schemas(void) {

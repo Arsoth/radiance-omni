@@ -42,7 +42,26 @@ function(rad_win_find_openmp)
 
   find_path(_rad_omp_inc omp.h
     HINTS "${_res_dir}/include" "${_cc_root}/include"
+          "$ENV{llvmX64}/../include"
+          "C:/Program Files/Microsoft Visual Studio/18/Enterprise/VC/Tools/Llvm/x64/include"
+          "C:/Program Files/Microsoft Visual Studio/18/Professional/VC/Tools/Llvm/x64/include"
+          "C:/Program Files/Microsoft Visual Studio/18/Community/VC/Tools/Llvm/x64/include"
+          "C:/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/Llvm/x64/include"
+          "C:/Program Files/Microsoft Visual Studio/2022/Professional/VC/Tools/Llvm/x64/include"
+          "C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/Llvm/x64/include"
+          "C:/Program Files/LLVM/include"
     NO_DEFAULT_PATH)
+  if(NOT _rad_omp_inc)
+    file(GLOB _rad_vs_omp_headers
+      "C:/Program Files/Microsoft Visual Studio/*/Enterprise/VC/Tools/Llvm/x64/lib/clang/*/include/omp.h"
+      "C:/Program Files/Microsoft Visual Studio/*/Professional/VC/Tools/Llvm/x64/lib/clang/*/include/omp.h"
+      "C:/Program Files/Microsoft Visual Studio/*/Community/VC/Tools/Llvm/x64/lib/clang/*/include/omp.h"
+      "C:/Program Files/LLVM/lib/clang/*/include/omp.h")
+    if(_rad_vs_omp_headers)
+      list(GET _rad_vs_omp_headers 0 _rad_omp_hdr)
+      get_filename_component(_rad_omp_inc "${_rad_omp_hdr}" DIRECTORY)
+    endif()
+  endif()
 
   if(TARGET OpenMP::OpenMP_CXX)
     # Strip any MSVC OpenMP 2.0 include dir that FindOpenMP may have attached, and use LLVM's.
@@ -55,6 +74,9 @@ function(rad_win_find_openmp)
       find_file(_rad_omp_dll NAMES libomp.dll
         HINTS "${_cc_dir}" "${_cc_root}/bin"
               "$ENV{llvmX64}"
+              "C:/Program Files/Microsoft Visual Studio/18/Enterprise/VC/Tools/Llvm/x64/bin"
+              "C:/Program Files/Microsoft Visual Studio/18/Professional/VC/Tools/Llvm/x64/bin"
+              "C:/Program Files/Microsoft Visual Studio/18/Community/VC/Tools/Llvm/x64/bin"
               "C:/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/Llvm/x64/bin"
               "C:/Program Files/Microsoft Visual Studio/2022/Professional/VC/Tools/Llvm/x64/bin"
               "C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/Llvm/x64/bin"
@@ -68,6 +90,10 @@ function(rad_win_find_openmp)
 
   find_library(_rad_omp_lib NAMES libomp omp
     HINTS "${_cc_root}/lib" "${_cc_dir}/../lib"
+          "$ENV{llvmX64}/../lib"
+          "C:/Program Files/Microsoft Visual Studio/18/Enterprise/VC/Tools/Llvm/x64/lib"
+          "C:/Program Files/Microsoft Visual Studio/18/Professional/VC/Tools/Llvm/x64/lib"
+          "C:/Program Files/Microsoft Visual Studio/18/Community/VC/Tools/Llvm/x64/lib"
           "C:/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/Llvm/x64/lib"
           "C:/Program Files/Microsoft Visual Studio/2022/Professional/VC/Tools/Llvm/x64/lib"
           "C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/Llvm/x64/lib"
@@ -75,6 +101,9 @@ function(rad_win_find_openmp)
   find_file(_rad_omp_dll NAMES libomp.dll
     HINTS "${_cc_dir}" "${_cc_root}/bin"
           "$ENV{llvmX64}"
+          "C:/Program Files/Microsoft Visual Studio/18/Enterprise/VC/Tools/Llvm/x64/bin"
+          "C:/Program Files/Microsoft Visual Studio/18/Professional/VC/Tools/Llvm/x64/bin"
+          "C:/Program Files/Microsoft Visual Studio/18/Community/VC/Tools/Llvm/x64/bin"
           "C:/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/Llvm/x64/bin"
           "C:/Program Files/Microsoft Visual Studio/2022/Professional/VC/Tools/Llvm/x64/bin"
           "C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/Llvm/x64/bin"

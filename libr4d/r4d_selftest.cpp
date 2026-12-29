@@ -25002,8 +25002,13 @@ static bool x12_real(const RadKernelInfo* r, const char* file, long long woff, i
     x.w.resize((size_t)(N * K));
     std::FILE* f = std::fopen(file, "rb");
     if (!f) { ok("x12 real weight", false, std::string("cannot open ") + file); return false; }
-    const bool okread = std::fseek(f, (long)woff, SEEK_SET) == 0 &&
+#ifdef _WIN32
+    const bool okread = _fseeki64(f, (long long)woff, SEEK_SET) == 0 &&
                         std::fread(x.w.data(), 2, x.w.size(), f) == x.w.size();
+#else
+    const bool okread = fseeko(f, (off_t)woff, SEEK_SET) == 0 &&
+                        std::fread(x.w.data(), 2, x.w.size(), f) == x.w.size();
+#endif
     std::fclose(f);
     if (!okread) { ok("x12 real weight", false, "short read"); return false; }
     /* A weight read at the wrong offset shows here: a real one has no zero, inf or NaN exponent
@@ -32356,11 +32361,11 @@ static void ar8_perf(const Plugin& pl, int64_t numel, int iters, const char* dty
         const int64_t n16 = n * esz / 16;
         std::printf("  numel %lld (%.0f KiB, %lld 16-byte words)\n", (long long)n, bytes / 1024.0,
                     (long long)n16);
-        long off[W + 1];
+        int64_t off[W + 1];
         const bool wtd = weighted && n >= ScopedAr8::cur.weights_min;
-        const int64_t sh_max = r4d_ar_shard_table((long)n16, W, wtd ? wts : nullptr, off);
+        const int64_t sh_max = r4d_ar_shard_table(n16, W, wtd ? wts : nullptr, off);
         std::string shards;
-        for (int r = 0; r < W; ++r) shards += fmt(" %ld", off[r + 1] - off[r]);
+        for (int r = 0; r < W; ++r) shards += fmt(" %lld", (long long)(off[r + 1] - off[r]));
         std::printf("    two-shot shard words by rank:%s\n", shards.c_str());
         for (size_t j = 0; j < rows.size(); ++j) {
             const bool two = ks[j] != 0;
@@ -40521,7 +40526,9 @@ static std::string signame(int sig) {
     switch (sig) {
         case SIGABRT: n = "SIGABRT"; break;
         case SIGSEGV: n = "SIGSEGV"; break;
+#ifdef SIGBUS
         case SIGBUS:  n = "SIGBUS";  break;
+#endif
         case SIGILL:  n = "SIGILL";  break;
         case SIGFPE:  n = "SIGFPE";  break;
         case SIGKILL: n = "SIGKILL"; break;
