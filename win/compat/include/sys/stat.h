@@ -2,6 +2,8 @@
 #pragma once
 #ifdef _WIN32
 
+#include "../rad_win_prelude.h"
+
 #include <corecrt.h>
 #pragma push_macro("_CRT_INTERNAL_NONSTDC_NAMES")
 #undef _CRT_INTERNAL_NONSTDC_NAMES

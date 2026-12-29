@@ -4,6 +4,8 @@
 #pragma once
 #ifdef _WIN32
 
+#include "rad_win_prelude.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
