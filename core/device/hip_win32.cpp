@@ -1015,7 +1015,7 @@ int d_memcpy_2d_cvt_async(void* dst, int64_t dpitch, int dst_dtype, const void* 
     }
     if (n == 0 || height == 0) return RAD_OK;
     if (!dst || !src) return RAD_E_INVAL;
-    if (!rad_cvt::pair_ok(src_dtype, dst_dtype)) {
+    if (!rad_cvt::pair_ok(dst_dtype, src_dtype)) {
         device_set_error("rad_memcpy_2d_cvt_async: unsupported dtype pair %d -> %d",
                          src_dtype, dst_dtype);
         return RAD_E_UNSUPPORTED;
@@ -1060,8 +1060,25 @@ int d_memcpy_2d_cvt_async(void* dst, int64_t dpitch, int dst_dtype, const void* 
         HIP_TRY(hipStreamSynchronize(hs));
     }
     for (int64_t r = 0; r < height; ++r) {
-        rad_cvt::row(dbuf.data() + (size_t)(r * dw), dst_dtype,
-                     sbuf.data() + (size_t)(r * sw), src_dtype, n);
+        unsigned char* dr = dbuf.data() + (size_t)(r * dw);
+        const unsigned char* sr = sbuf.data() + (size_t)(r * sw);
+        if (src_dtype == RAD_F32 && dst_dtype == RAD_BF16) {
+            const auto* s32 = reinterpret_cast<const float*>(sr);
+            auto* d16 = reinterpret_cast<uint16_t*>(dr);
+            for (int64_t c = 0; c < n; ++c) d16[c] = rad_cvt::f32_to_bf16(s32[c]);
+        } else if (src_dtype == RAD_F32 && dst_dtype == RAD_F16) {
+            const auto* s32 = reinterpret_cast<const float*>(sr);
+            auto* d16 = reinterpret_cast<uint16_t*>(dr);
+            for (int64_t c = 0; c < n; ++c) d16[c] = rad_cvt::f32_to_f16_sat(s32[c]);
+        } else if (src_dtype == RAD_BF16 && dst_dtype == RAD_F32) {
+            const auto* s16 = reinterpret_cast<const uint16_t*>(sr);
+            auto* d32 = reinterpret_cast<float*>(dr);
+            for (int64_t c = 0; c < n; ++c) d32[c] = rad_cvt::bf16_to_f32(s16[c]);
+        } else {
+            const auto* s16 = reinterpret_cast<const uint16_t*>(sr);
+            auto* d32 = reinterpret_cast<float*>(dr);
+            for (int64_t c = 0; c < n; ++c) d32[c] = rad_cvt::f16_to_f32(s16[c]);
+        }
     }
     if (dl == PtrLoc::PageableHost) {
         for (int64_t r = 0; r < height; ++r)
@@ -1091,7 +1108,7 @@ int d_tape_begin(void) {
              * initializes modules and queue scratch outside stream capture. Ctx::record_pass
              * retries recording on the next pass without blacklisting the pass key. */
             device_set_error("hip-win32: first-pass stream warmup before HIP Graph capture");
-            return RAD_E_AGAIN;
+            return RAD_E_STATE;
         }
     }
     return eng.tape_begin();
