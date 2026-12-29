@@ -24,15 +24,21 @@ from __future__ import annotations
 import collections
 import json
 import os
+import queue
 import re
-import resource
 import select
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+if sys.platform != "win32":
+    import resource
+else:
+    resource = None  # type: ignore[assignment]
 
 __all__ = [
     "CORE_TOOL_NAMES",
@@ -90,6 +96,7 @@ def discover_cli_bin(*, pkg_dir: Optional[Path] = None, env: Optional[Dict[str, 
     """Zero-flag auto-discovery for `cos_exec_cli` across env, installed prefix, PATH, and repo."""
     e = os.environ if env is None else env
     pdir = _PKG_DIR if pkg_dir is None else Path(pkg_dir).resolve()
+    bin_names = ("cos_exec_cli.exe", "cos_exec_cli") if sys.platform == "win32" else ("cos_exec_cli",)
 
     explicit = (e.get("RADIANCE_COS_EXEC_CLI") or "").strip()
     if explicit:
@@ -99,31 +106,35 @@ def discover_cli_bin(*, pkg_dir: Optional[Path] = None, env: Optional[Dict[str, 
     rad_home = (e.get("RADIANCE_HOME") or "").strip()
     if rad_home:
         rh = Path(rad_home)
-        candidates.extend([
-            rh / "bin" / "cos_exec_cli",
-            rh.parent / "bin" / "cos_exec_cli",
-            rh.parent.parent / "bin" / "cos_exec_cli",
-        ])
+        for bn in bin_names:
+            candidates.extend([
+                rh / "bin" / bn,
+                rh.parent / "bin" / bn,
+                rh.parent.parent / "bin" / bn,
+            ])
 
     # Installed layout: <prefix>/share/radiance/radiance_coproc_mcp -> <prefix>/bin/cos_exec_cli
     # Dev layout: <root>/radiance_coproc_mcp -> <root>/bin/cos_exec_cli
     # Source repo layout: <repo>/tools/radiance_coproc_mcp -> <repo>/build/bin/cos_exec_cli
-    candidates.extend([
-        pdir.parent / "bin" / "cos_exec_cli",
-        pdir.parent.parent / "bin" / "cos_exec_cli",
-        pdir.parent.parent.parent / "bin" / "cos_exec_cli",
-        pdir.parent.parent / "build" / "bin" / "cos_exec_cli",
-    ])
+    for bn in bin_names:
+        candidates.extend([
+            pdir.parent / "bin" / bn,
+            pdir.parent.parent / "bin" / bn,
+            pdir.parent.parent.parent / "bin" / bn,
+            pdir.parent.parent / "build" / "bin" / bn,
+        ])
 
-    which_cli = shutil.which("cos_exec_cli")
-    if which_cli:
-        candidates.append(Path(which_cli))
+    for bn in bin_names:
+        which_cli = shutil.which(bn)
+        if which_cli:
+            candidates.append(Path(which_cli))
 
-    candidates.extend([
-        Path("/opt/radiance/bin/cos_exec_cli"),
-        Path("/usr/local/bin/cos_exec_cli"),
-        Path("/usr/bin/cos_exec_cli"),
-    ])
+    if sys.platform != "win32":
+        candidates.extend([
+            Path("/opt/radiance/bin/cos_exec_cli"),
+            Path("/usr/local/bin/cos_exec_cli"),
+            Path("/usr/bin/cos_exec_cli"),
+        ])
 
     for cand in candidates:
         try:
@@ -131,7 +142,7 @@ def discover_cli_bin(*, pkg_dir: Optional[Path] = None, env: Optional[Dict[str, 
                 return cand
         except OSError:
             continue
-    return pdir.parent / "bin" / "cos_exec_cli"
+    return pdir.parent / "bin" / bin_names[0]
 
 
 def discover_kb_path(
@@ -714,6 +725,8 @@ class CoprocTimeoutError(CoprocBackendError):
 
 def _disable_coredumps() -> None:
     """POSIX preexec_fn to guarantee child `cos_exec_cli` never dumps core files."""
+    if resource is None:
+        return
     try:
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     except Exception:
@@ -1029,10 +1042,28 @@ class CoprocBackend:
         assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
         self._proc = proc
         self._read_buf.clear()
+        self._win_line_q: Optional["queue.Queue[Optional[bytes]]"] = None
 
         t = threading.Thread(target=self._drain_stderr, args=(proc.stderr,), daemon=True)
         t.start()
         self._stderr_thread = t
+
+        if sys.platform == "win32":
+            q: "queue.Queue[Optional[bytes]]" = queue.Queue()
+            self._win_line_q = q
+            def _win_read_stdout(stream: Any, out_q: "queue.Queue[Optional[bytes]]") -> None:
+                try:
+                    while True:
+                        ln = stream.readline()
+                        if not ln:
+                            break
+                        out_q.put(ln)
+                except Exception:
+                    pass
+                finally:
+                    out_q.put(None)
+            rt = threading.Thread(target=_win_read_stdout, args=(proc.stdout, q), daemon=True)
+            rt.start()
 
         # Verify warm startup (loads KB index on first read loop).
         resp = self._roundtrip_raw_locked("RESET", timeout_s=self.startup_timeout_s)
@@ -1051,6 +1082,15 @@ class CoprocBackend:
         proc = self._proc
         if proc is None or proc.stdout is None:
             raise CoprocBackendError("cos_exec_cli process is not running")
+        if sys.platform == "win32" and self._win_line_q is not None:
+            try:
+                line = self._win_line_q.get(timeout=max(0.05, timeout_s))
+            except queue.Empty:
+                raise CoprocTimeoutError(f"cos_exec_cli timed out after {timeout_s:.2f}s")
+            if line is None:
+                err_ctx = " | ".join(self._stderr_tail)
+                raise EOFError(f"cos_exec_cli EOF (rc={proc.poll()}){': ' + err_ctx if err_ctx else ''}")
+            return line
         fd = proc.stdout.fileno()
         deadline = time.monotonic() + max(0.05, timeout_s)
         while True:

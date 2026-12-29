@@ -24,7 +24,15 @@
 #include <sstream>
 #include <thread>
 
-#if defined(__linux__)
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__linux__)
 #include <sys/eventfd.h>
 #include <unistd.h>
 #endif
@@ -63,7 +71,26 @@ bool file_or_dir_exists(const std::string& p) {
 }
 
 std::string self_exe_dir() {
-#if defined(__linux__)
+#if defined(_WIN32)
+    std::wstring buf(32768, L'\0');
+    const DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+    if (n > 0 && n < buf.size()) {
+        buf.resize(n);
+        const std::wstring parent = std::filesystem::path(buf).parent_path().wstring();
+        if (!parent.empty()) {
+            const int need = WideCharToMultiByte(CP_UTF8, 0, parent.c_str(),
+                                                 static_cast<int>(parent.size()),
+                                                 nullptr, 0, nullptr, nullptr);
+            if (need > 0) {
+                std::string out(static_cast<size_t>(need), '\0');
+                WideCharToMultiByte(CP_UTF8, 0, parent.c_str(),
+                                    static_cast<int>(parent.size()),
+                                    out.data(), need, nullptr, nullptr);
+                return out;
+            }
+        }
+    }
+#elif defined(__linux__)
     char buf[4096];
     const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
     if (n > 0) {
@@ -1511,7 +1538,7 @@ OmniToolCallResult OmniToolRuntime::exec_math_or_sym(std::string_view tool_name,
 OmniToolCallResult OmniToolRuntime::execute(std::string_view tool_name,
                                             std::string_view arguments_json,
                                             std::atomic<bool>* cancel,
-                                            int wake_eventfd,
+                                            intptr_t wake_eventfd,
                                             int timeout_ms,
                                             const std::unordered_set<std::string>* active_filter) const {
     OmniToolCallResult res;
@@ -2226,13 +2253,20 @@ std::string canonical_tool_memo_key(std::string_view tool_name, std::string_view
 /* ================================================================== OmniStreamControl */
 
 OmniStreamControl::OmniStreamControl() {
-#if defined(__linux__)
+#if defined(_WIN32)
+    wake_handle = static_cast<void*>(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+#elif defined(__linux__)
     wake_eventfd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 #endif
 }
 
 OmniStreamControl::~OmniStreamControl() {
-#if defined(__linux__)
+#if defined(_WIN32)
+    if (wake_handle != nullptr) {
+        CloseHandle(static_cast<HANDLE>(wake_handle));
+        wake_handle = nullptr;
+    }
+#elif defined(__linux__)
     if (wake_eventfd >= 0) {
         ::close(wake_eventfd);
         wake_eventfd = -1;
@@ -2264,7 +2298,11 @@ void OmniStreamControl::clear_active_ids() {
 void OmniStreamControl::signal_cancel() noexcept {
     peer_closed.store(true, std::memory_order_release);
     coproc_cancel.store(true, std::memory_order_release);
-#if defined(__linux__)
+#if defined(_WIN32)
+    if (wake_handle != nullptr) {
+        (void)SetEvent(static_cast<HANDLE>(wake_handle));
+    }
+#elif defined(__linux__)
     if (wake_eventfd >= 0) {
         const uint64_t one = 1;
         const ssize_t r = ::write(wake_eventfd, &one, sizeof(one));

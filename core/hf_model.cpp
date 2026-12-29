@@ -82,16 +82,21 @@ bool repo_part(const std::string& p) {
     return true;
 }
 
-/* <exe>/../libexec/radiance/hfget.sh, which is where the install puts it and where the build
+/* <exe>/../libexec/radiance/hfget.{ps1,sh}, which is where the install puts it and where the build
  * copies it. */
 std::string hfget_path() {
     char buf[4096];
     const ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
     if (n <= 0) return std::string();
     buf[n] = '\0';
-    const fs::path p = fs::path(buf).parent_path() / ".." / "libexec" / "radiance" / "hfget.sh";
+    const fs::path base = fs::path(buf).parent_path() / ".." / "libexec" / "radiance";
     std::error_code ec;
-    return fs::is_regular_file(p, ec) ? p.lexically_normal().string() : std::string();
+#ifdef _WIN32
+    const fs::path ps1 = base / "hfget.ps1";
+    if (fs::is_regular_file(ps1, ec)) return ps1.lexically_normal().string();
+#endif
+    const fs::path sh = base / "hfget.sh";
+    return fs::is_regular_file(sh, ec) ? sh.lexically_normal().string() : std::string();
 }
 
 /* The script's exit status, or -1 when it could not be run. `rev` empty leaves the script's own

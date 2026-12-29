@@ -39,7 +39,6 @@ import math
 import os
 import queue
 import re
-import resource
 import socketserver
 import sys
 import threading
@@ -50,6 +49,11 @@ import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
+
+if sys.platform != "win32":
+    import resource
+else:
+    resource = None  # type: ignore[assignment]
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -1560,10 +1564,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    try:
-        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    except Exception:
-        pass
+    if resource is not None:
+        try:
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+        except Exception:
+            pass
 
     ap = build_arg_parser()
     args = ap.parse_args(argv)

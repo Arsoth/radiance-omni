@@ -90,6 +90,7 @@ jobs:
             hats_omni_test `
             omni_patch_test `
             omni_tools_test `
+            omni_lua_pool_test `
             kernel_table_selftest `
             rad_suite_core `
             rad_suite_format
@@ -108,7 +109,49 @@ jobs:
         shell: pwsh
         run: |
           ctest --test-dir build --output-on-failure -j 4 `
-            -R "^(win_compat_test|coproc_test|hats_omni_test|omni_patch_test|omni_tools_test|format_test|plugin_test|plugin_options_test|abi_layout_test|cputail_test|kernel_table_selftest)$"
+            -R "^(win_compat_test|coproc_test|hats_omni_test|omni_patch_test|omni_tools_test|omni_lua_pool_test|format_test|plugin_test|plugin_options_test|abi_layout_test|cputail_test|kernel_table_selftest)$"
+
+      - name: Verify Windows PowerShell / .cmd CLI helpers and CPU zip packager
+        shell: pwsh
+        run: |
+          # 1. Strict PowerShell AST parse check on hfget.ps1 and package_windows_zip.ps1
+          foreach ($ps in @("win\libexec\hfget.ps1", "build\libexec\radiance\hfget.ps1", "scripts\package_windows_zip.ps1")) {
+            if (-not (Test-Path -LiteralPath $ps -PathType Leaf)) {
+              throw "Missing required PowerShell script: $ps"
+            }
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $ps).Path, [ref]$tokens, [ref]$errors)
+            if ($errors -and $errors.Count -gt 0) {
+              throw "PowerShell syntax error in ${ps}: $($errors[0].Message)"
+            }
+          }
+          # 2. Verify hfget.ps1 rejects bad args with exit code 2 (zero network)
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File build\libexec\radiance\hfget.ps1 "bad..repo" 2>&1 | Out-Null
+          if ($LASTEXITCODE -ne 2) {
+            throw "hfget.ps1 invalid repo-id expected exit 2, got $LASTEXITCODE"
+          }
+          # 3. Verify .cmd wrappers execute Python CLI scripts cleanly on Windows
+          cmd.exe /c "win\bin\radiance-omni.cmd --help" > $null
+          if ($LASTEXITCODE -ne 0) {
+            throw "win\bin\radiance-omni.cmd --help failed with exit $LASTEXITCODE"
+          }
+          cmd.exe /c "win\bin\radiance-omni.cmd doctor --json" > $null
+          if ($LASTEXITCODE -ne 0) {
+            throw "win\bin\radiance-omni.cmd doctor --json failed with exit $LASTEXITCODE"
+          }
+          cmd.exe /c "win\bin\radiance-omni-proxy.cmd --help" > $null
+          if ($LASTEXITCODE -ne 0) {
+            throw "win\bin\radiance-omni-proxy.cmd --help failed with exit $LASTEXITCODE"
+          }
+          # 4. Smoke-test reusable Windows zip packager on the CPU build
+          $testZip = Join-Path $env:RUNNER_TEMP "radiance-omni-win64-cpu-test.zip"
+          & pwsh -NoProfile -File scripts\package_windows_zip.ps1 -BuildDir build -OutputZip $testZip -Variant cpu
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $testZip) -or -not (Test-Path -LiteralPath "$testZip.sha256")) {
+            throw "package_windows_zip.ps1 failed to produce CPU zip + sha256"
+          }
+          Remove-Item -LiteralPath $testZip, "$testZip.sha256" -Force -ErrorAction SilentlyContinue
+          Write-Host "Windows PowerShell / .cmd helpers and zip packager verified!"
 
       - name: Verify libavx vs libref ISA parity (scalar/AVX/AVX2 + 4-thread determinism)
         shell: pwsh

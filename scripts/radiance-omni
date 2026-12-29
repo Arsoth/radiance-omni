@@ -15,16 +15,14 @@ Pure Python 3 standard library (zero pip dependencies). Provides:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import dataclasses
-import grp
 import hashlib
 import http.client
 import json
 import math
 import os
-import pwd
 import re
-import resource
 import shlex
 import shutil
 import struct
@@ -37,6 +35,15 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
+
+if sys.platform != "win32":
+    import grp
+    import pwd
+    import resource
+else:
+    grp = None  # type: ignore[assignment]
+    pwd = None  # type: ignore[assignment]
+    resource = None  # type: ignore[assignment]
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -1123,7 +1130,7 @@ class SystemProbe:
                 text=True,
                 timeout=timeout,
                 env=env,
-                preexec_fn=preexec_fn,
+                preexec_fn=(None if sys.platform == "win32" else preexec_fn),
                 check=False,
             )
             return CmdResult(proc.returncode, proc.stdout, proc.stderr)
@@ -1141,10 +1148,17 @@ class SystemProbe:
             return 1000
 
     def current_user(self) -> str:
-        try:
-            return pwd.getpwuid(self.current_euid()).pw_name
-        except (KeyError, AttributeError, OSError):
-            return os.environ.get("USER") or os.environ.get("LOGNAME") or "user"
+        if pwd is not None:
+            try:
+                return pwd.getpwuid(self.current_euid()).pw_name
+            except (KeyError, AttributeError, OSError):
+                pass
+        return (
+            os.environ.get("USER")
+            or os.environ.get("USERNAME")
+            or os.environ.get("LOGNAME")
+            or "user"
+        )
 
     def current_euid(self) -> int:
         try:
@@ -1153,6 +1167,8 @@ class SystemProbe:
             return 1000
 
     def session_groups(self) -> List[str]:
+        if grp is None:
+            return []
         names: List[str] = []
         try:
             gids = set(os.getgroups())
@@ -1162,18 +1178,20 @@ class SystemProbe:
                     names.append(grp.getgrgid(gid).gr_name)
                 except KeyError:
                     pass
-        except OSError:
+        except (AttributeError, OSError):
             pass
         return sorted(set(names))
 
     def configured_groups(self) -> List[str]:
+        if grp is None:
+            return []
         user = self.current_user()
         names: set[str] = set(self.session_groups())
         try:
             for entry in grp.getgrall():
                 if user in entry.gr_mem:
                     names.add(entry.gr_name)
-        except OSError:
+        except (AttributeError, OSError):
             pass
         return sorted(names)
 
@@ -2486,22 +2504,35 @@ def _find_managed_data_dir(prefix: Path, probe: SystemProbe) -> Optional[Path]:
 
 def _discover_native_engine(probe: SystemProbe, data_dir_override: Optional[Path] = None) -> Optional[Dict[str, Any]]:
     """Discover an installed relocatable native Radiance Omni bundle (via os.path.realpath)."""
+    is_win = sys.platform == "win32"
+    bin_names = ("radiance.exe", "radiance") if is_win else ("radiance",)
     candidates: List[Path] = []
     if data_dir_override is not None:
-        candidates.append(data_dir_override / "current" / "bin" / "radiance")
+        for bn in bin_names:
+            candidates.append(data_dir_override / "current" / "bin" / bn)
     env_data = (os.environ.get("RADIANCE_OMNI_DATA_DIR") or "").strip()
     if env_data:
-        candidates.append(Path(env_data).expanduser() / "current" / "bin" / "radiance")
+        for bn in bin_names:
+            candidates.append(Path(env_data).expanduser() / "current" / "bin" / bn)
     try:
         self_real = Path(probe.realpath(__file__))
-        candidates.append(self_real.parent / "radiance")
+        for bn in bin_names:
+            candidates.append(self_real.parent / bn)
     except Exception:
         pass
+    if is_win:
+        local_app = (os.environ.get("LOCALAPPDATA") or "").strip()
+        if local_app:
+            for bn in bin_names:
+                candidates.append(Path(local_app) / "radiance-omni" / "current" / "bin" / bn)
+                candidates.append(Path(local_app) / "radiance-omni" / "bin" / bn)
     xdg_data = (os.environ.get("XDG_DATA_HOME") or "").strip()
     data_root = Path(xdg_data).expanduser() if xdg_data else (Path.home() / ".local" / "share")
-    candidates.append(data_root / "radiance-omni" / "current" / "bin" / "radiance")
-    candidates.append(Path.home() / ".local" / "opt" / "radiance-omni" / "current" / "bin" / "radiance")
-    candidates.append(Path("/opt/radiance-omni/bin/radiance"))
+    for bn in bin_names:
+        candidates.append(data_root / "radiance-omni" / "current" / "bin" / bn)
+        candidates.append(Path.home() / ".local" / "opt" / "radiance-omni" / "current" / "bin" / bn)
+    if not is_win:
+        candidates.append(Path("/opt/radiance-omni/bin/radiance"))
 
     seen: set[str] = set()
     for cand in candidates:
@@ -2515,19 +2546,29 @@ def _discover_native_engine(probe: SystemProbe, data_dir_override: Optional[Path
         seen.add(real_s)
         prefix = real_rad.parent.parent
         kdir = prefix / "share" / "radiance" / "kernels"
-        has_cuda = probe.path_exists(str(kdir / "libbw.so"))
-        has_rocm = probe.path_exists(str(kdir / "libr4d.so")) or probe.path_exists(str(kdir / "libr3d.so"))
-        if not (has_cuda or has_rocm):
+        ext = ".dll" if is_win else ".so"
+        has_cuda = probe.path_exists(str(kdir / f"libbw{ext}"))
+        has_rocm = (
+            probe.path_exists(str(kdir / f"libr4d{ext}"))
+            or probe.path_exists(str(kdir / f"libr3d{ext}"))
+        )
+        has_cpu = is_win and (
+            probe.path_exists(str(kdir / "libavx.dll"))
+            or probe.path_exists(str(kdir / "libref.dll"))
+        )
+        if not (has_cuda or has_rocm or has_cpu):
             continue
-        cvec = real_rad.parent / "omni-cvec"
+        cvec_name = "omni-cvec.exe" if is_win else "omni-cvec"
+        cvec = real_rad.parent / cvec_name
         managed_root = _find_managed_data_dir(prefix, probe)
+        backend = "nvidia" if has_cuda else ("amd" if has_rocm else "cpu")
         return {
             "radiance": real_rad,
             "omni_cvec": cvec if probe.path_exists(str(cvec)) else None,
             "prefix": prefix,
             "data_dir": managed_root,
             "version": _detect_native_bundle_version(prefix, probe),
-            "backend": "nvidia" if has_cuda else "amd",
+            "backend": backend,
         }
     return None
 
@@ -2564,6 +2605,8 @@ def _build_native_env(
 
 def _apply_amd_uaccess_wrap(cmd: List[str], probe: SystemProbe, *, dry_run: bool = False) -> List[str]:
     """Probe /dev/kfd and /dev/dri/renderD* uaccess-first; use `sg render -c shlex.join(cmd)` ONLY if needed & TTY."""
+    if sys.platform == "win32":
+        return cmd
     if probe.current_euid() == 0:
         return cmd
     kfd_ok = probe.path_access("/dev/kfd", os.R_OK | os.W_OK)
@@ -3520,6 +3563,8 @@ def run_background_update_check(
 
 
 def _native_preexec_limits() -> None:
+    if resource is None:
+        return
     try:
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     except (ValueError, OSError):
@@ -3555,13 +3600,32 @@ def parse_os_release(text: Optional[str]) -> Dict[str, str]:
 
 def detect_ram_gib(probe: SystemProbe) -> Optional[float]:
     txt = probe.read_text("/proc/meminfo")
-    if not txt:
-        return None
-    for line in txt.splitlines():
-        if line.startswith("MemTotal:"):
-            parts = line.split()
-            if len(parts) >= 2 and parts[1].isdigit():
-                return round(int(parts[1]) / (1024 * 1024), 1)
+    if txt:
+        for line in txt.splitlines():
+            if line.startswith("MemTotal:"):
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    return round(int(parts[1]) / (1024 * 1024), 1)
+    if sys.platform == "win32":
+        try:
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_uint32),
+                    ("dwMemoryLoad", ctypes.c_uint32),
+                    ("ullTotalPhys", ctypes.c_uint64),
+                    ("ullAvailPhys", ctypes.c_uint64),
+                    ("ullTotalPageFile", ctypes.c_uint64),
+                    ("ullAvailPageFile", ctypes.c_uint64),
+                    ("ullTotalVirtual", ctypes.c_uint64),
+                    ("ullAvailVirtual", ctypes.c_uint64),
+                    ("ullAvailExtendedVirtual", ctypes.c_uint64),
+                ]
+            st = _MemoryStatusEx()
+            st.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return round(st.ullTotalPhys / (1024.0 ** 3), 1)
+        except Exception:
+            pass
     return None
 
 
@@ -4063,47 +4127,48 @@ def run_doctor_probe(probe: SystemProbe, models_dir: Path, *, check_registry: bo
         )
         add_check("gpu_amd", "PASS", gpu_desc)
 
-        kfd_exists = probe.path_exists("/dev/kfd")
-        kfd_rw = kfd_exists and probe.path_access("/dev/kfd", os.R_OK | os.W_OK)
-        sess_groups = set(probe.session_groups())
-        conf_groups = set(probe.configured_groups())
-        is_root = probe.current_euid() == 0
+        if sys.platform != "win32":
+            kfd_exists = probe.path_exists("/dev/kfd")
+            kfd_rw = kfd_exists and probe.path_access("/dev/kfd", os.R_OK | os.W_OK)
+            sess_groups = set(probe.session_groups())
+            conf_groups = set(probe.configured_groups())
+            is_root = probe.current_euid() == 0
 
-        missing_conf = [g for g in ("render", "video") if g not in conf_groups]
-        missing_sess = [g for g in ("render", "video") if g not in sess_groups]
+            missing_conf = [g for g in ("render", "video") if g not in conf_groups]
+            missing_sess = [g for g in ("render", "video") if g not in sess_groups]
 
-        if not kfd_exists:
-            add_check(
-                "amd_kfd",
-                "FIX",
-                "/dev/kfd not found (amdgpu ROCm kernel driver not loaded)",
-                "Ensure Linux kernel >= 6.12 with amdgpu loaded, then reboot.",
-            )
-        elif kfd_rw or is_root:
-            if missing_sess and not is_root:
-                add_check(
-                    "amd_kfd",
-                    "WARN",
-                    f"/dev/kfd accessible, but current session lacks group(s): {', '.join(missing_sess)}",
-                    "sudo usermod -aG render,video \"$USER\" && sg render -c 'radiance-omni doctor'",
-                )
-            else:
-                add_check("amd_kfd", "PASS", "/dev/kfd accessible and user is in render/video groups")
-        else:
-            if missing_conf:
+            if not kfd_exists:
                 add_check(
                     "amd_kfd",
                     "FIX",
-                    f"/dev/kfd exists but user lacks {', '.join(missing_conf)} group membership",
-                    "sudo usermod -aG render,video \"$USER\" && sg render -c 'radiance-omni doctor'",
+                    "/dev/kfd not found (amdgpu ROCm kernel driver not loaded)",
+                    "Ensure Linux kernel >= 6.12 with amdgpu loaded, then reboot.",
                 )
+            elif kfd_rw or is_root:
+                if missing_sess and not is_root:
+                    add_check(
+                        "amd_kfd",
+                        "WARN",
+                        f"/dev/kfd accessible, but current session lacks group(s): {', '.join(missing_sess)}",
+                        "sudo usermod -aG render,video \"$USER\" && sg render -c 'radiance-omni doctor'",
+                    )
+                else:
+                    add_check("amd_kfd", "PASS", "/dev/kfd accessible and user is in render/video groups")
             else:
-                add_check(
-                    "amd_kfd",
-                    "FIX",
-                    "User is in render/video in /etc/group, but current login session needs refresh",
-                    "sg render -c 'radiance-omni run <model>'  # (or log out and back in)",
-                )
+                if missing_conf:
+                    add_check(
+                        "amd_kfd",
+                        "FIX",
+                        f"/dev/kfd exists but user lacks {', '.join(missing_conf)} group membership",
+                        "sudo usermod -aG render,video \"$USER\" && sg render -c 'radiance-omni doctor'",
+                    )
+                else:
+                    add_check(
+                        "amd_kfd",
+                        "FIX",
+                        "User is in render/video in /etc/group, but current login session needs refresh",
+                        "sg render -c 'radiance-omni run <model>'  # (or log out and back in)",
+                    )
 
     if not has_nvidia and not has_amd:
         add_check(

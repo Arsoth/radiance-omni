@@ -1153,7 +1153,7 @@ HttpResponse Server::serve_omni_tool_loop(const HttpRequest& req,
                             const int call_to = std::min(deps_.omni_tools->config().lua_timeout_ms, rem_wall);
                             const OmniToolCallResult tr = deps_.omni_tools->execute(
                                 tc.name, tc.arguments,
-                                &st->ctrl->coproc_cancel, st->ctrl->wake_eventfd, call_to,
+                                &st->ctrl->coproc_cancel, st->ctrl->wake_token(), call_to,
                                 &st->routing.active_omni_names);
                             st->cum_tool_wall_ms += (int64_t)std::max(0.0, tr.latency_ms);
                             result_text = tr.text;

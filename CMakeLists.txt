@@ -456,6 +456,12 @@ if(RAD_OMNI_ONLY)
     install(PROGRAMS ${CMAKE_CURRENT_SOURCE_DIR}/tools/radiance-coproc-mcp
                      ${CMAKE_CURRENT_SOURCE_DIR}/tools/radiance-omni-proxy
             DESTINATION ${CMAKE_INSTALL_BINDIR})
+    if(WIN32)
+      install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/scripts/radiance-omni
+                    ${CMAKE_CURRENT_SOURCE_DIR}/win/bin/radiance-omni.cmd
+                    ${CMAKE_CURRENT_SOURCE_DIR}/win/bin/radiance-omni-proxy.cmd
+              DESTINATION ${CMAKE_INSTALL_BINDIR})
+    endif()
   endif()
 endif()
 
@@ -465,6 +471,12 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/scripts/hfget.sh
                ${CMAKE_BINARY_DIR}/libexec/radiance/hfget.sh COPYONLY)
 install(PROGRAMS ${CMAKE_CURRENT_SOURCE_DIR}/scripts/hfget.sh
         DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/radiance)
+if(WIN32)
+  configure_file(${CMAKE_CURRENT_SOURCE_DIR}/win/libexec/hfget.ps1
+                 ${CMAKE_BINARY_DIR}/libexec/radiance/hfget.ps1 COPYONLY)
+  install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/win/libexec/hfget.ps1
+          DESTINATION ${CMAKE_INSTALL_LIBEXECDIR}/radiance)
+endif()
 
 # rad-export (a finetune to a .rad with the stock model's recipe) runs on the host, beside the
 # trainer. It is installed with the tools so the image hands it out
