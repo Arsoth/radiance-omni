@@ -232,7 +232,9 @@ inline unsigned blocks_for(uint64_t n, uint64_t per_block, uint64_t cap = kMaxBl
 
 inline bool aligned16(uint64_t v) { return (v & 15u) == 0; }
 
-inline int launched() { return hipGetLastError() == hipSuccess ? 0 : -1; }
+inline int launched() { return (int)hipGetLastError(); }
+
+inline void clear_sticky() { (void)hipGetLastError(); }
 
 template <bool NARROW, bool F16>
 void launch_cvt2d(void* dst, uint64_t dpitch, const void* src, uint64_t spitch, uint64_t n,
@@ -262,6 +264,7 @@ void launch_cvt2d(void* dst, uint64_t dpitch, const void* src, uint64_t spitch, 
 extern "C" int rad_win_hip_copy(void* dst, const void* src, uint64_t bytes, void* stream,
                                 bool link) {
     if (bytes == 0) return 0;
+    clear_sticky();
     const hipStream_t s = (hipStream_t)stream;
     if (aligned16((uint64_t)(uintptr_t)dst | (uint64_t)(uintptr_t)src | bytes)) {
         const uint64_t n = bytes / 16;
@@ -283,6 +286,7 @@ extern "C" int rad_win_hip_copy(void* dst, const void* src, uint64_t bytes, void
 extern "C" int rad_win_hip_copy2d(void* dst, uint64_t dpitch, const void* src, uint64_t spitch,
                                   uint64_t width, uint64_t height, void* stream) {
     if (width == 0 || height == 0) return 0;
+    clear_sticky();
     const hipStream_t s = (hipStream_t)stream;
     const unsigned by = (unsigned)(height < 65535 ? height : 65535);
     if (aligned16((uint64_t)(uintptr_t)dst | (uint64_t)(uintptr_t)src | dpitch | spitch | width)) {
@@ -300,6 +304,7 @@ extern "C" int rad_win_hip_copy2d(void* dst, uint64_t dpitch, const void* src, u
 
 extern "C" int rad_win_hip_fill(void* dst, int value, uint64_t bytes, void* stream) {
     if (bytes == 0) return 0;
+    clear_sticky();
     const hipStream_t s = (hipStream_t)stream;
     const unsigned char b = (unsigned char)value;
     if (aligned16((uint64_t)(uintptr_t)dst | bytes)) {
@@ -318,6 +323,7 @@ extern "C" int rad_win_hip_cvt2d(void* dst, uint64_t dpitch, int dst_dtype, cons
                                  uint64_t spitch, int src_dtype, uint64_t n, uint64_t height,
                                  void* stream) {
     if (n == 0 || height == 0) return 0;
+    clear_sticky();
     const hipStream_t s = (hipStream_t)stream;
     const bool narrow = src_dtype == RAD_F32;
     const bool f16 = (narrow ? dst_dtype : src_dtype) == RAD_F16;
@@ -333,6 +339,7 @@ extern "C" int rad_win_hip_ranges(void* dst, const void* src, uint64_t prefix,
     const uint64_t n16 = prefix / 16;
     const unsigned pb = n16 ? blocks_for(n16, 4 * kThreads) : 0;
     if (pb == 0 && n == 0) return 0;
+    clear_sticky();
     hipLaunchKernelGGL(win_hip_copy_ranges, dim3(pb + (unsigned)n), dim3(kThreads), 0,
                        (hipStream_t)stream, (const u32x4*)src, (u32x4*)dst, n16, pb, ranges);
     return launched();

@@ -164,7 +164,9 @@ if(KTQ_BUILD_TESTS)
     set_target_properties(ktqi_schema_probe PROPERTIES
       WINDOWS_EXPORT_ALL_SYMBOLS ON
       RUNTIME_OUTPUT_DIRECTORY ${RAD_PLUGIN_OUT}/testkernels/ktqiprobe)
-    target_link_libraries(ktqi_schema_probe PRIVATE radiance::win_compat)
+    if(TARGET radiance::win_compat)
+      target_link_libraries(ktqi_schema_probe PRIVATE radiance::win_compat)
+    endif()
   else()
     add_library(ktqi_schema_probe MODULE
       tests/ktqi_schema_probe.c
@@ -225,9 +227,13 @@ if(KTQ_OOT_HIP)
     set(_ktqi_id "nogit")
   endif()
   target_compile_definitions(ktqi PRIVATE
+    RAD_HAVE_HIP=1
     "KTQI_BUILD_TARGET=\"${_ktqi_bt}\""
     "KTQI_BUILD_ID=\"${_ktqi_id}\""
   )
+  if(WIN32 AND RAD_HIP_RUNTIME)
+    target_link_libraries(ktqi PRIVATE ${RAD_HIP_RUNTIME})
+  endif()
   if(KTQI_LIBM)
     target_link_libraries(ktqi PRIVATE ${KTQI_LIBM})
   endif()

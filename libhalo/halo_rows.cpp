@@ -35,7 +35,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
-#if defined(_WIN32) && defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+#ifdef _WIN32
 #include <hip/hip_runtime_api.h>
 #ifdef __noinline__
 #undef __noinline__
@@ -5163,17 +5163,19 @@ extern "C" int rad_plugin_uses_generic(void) { return 1; }
  * choose the stored form of every weight it has a row for. */
 extern "C" int rad_plugin_open(void) {
 #ifdef _WIN32
-#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
     int n = 0;
-    if (hipGetDeviceCount(&n) != hipSuccess || n <= 0) return RAD_E_UNSUPPORTED;
+    if (hipGetDeviceCount(&n) != hipSuccess || n <= 0) {
+        (void)hipGetLastError();
+        return RAD_E_UNSUPPORTED;
+    }
     for (int i = 0; i < n; ++i) {
         hipDeviceProp_t p{};
-        if (hipGetDeviceProperties(&p, i) == hipSuccess &&
-            std::strncmp(p.gcnArchName, "gfx115", 6) == 0) {
-            return RAD_OK;
+        if (hipGetDeviceProperties(&p, i) == hipSuccess) {
+            if (std::strncmp(p.gcnArchName, "gfx115", 6) == 0) return RAD_OK;
+        } else {
+            (void)hipGetLastError();
         }
     }
-#endif
     return RAD_E_UNSUPPORTED;
 #else
     if (::access("/dev/kfd", R_OK | W_OK) != 0) return RAD_E_UNSUPPORTED;

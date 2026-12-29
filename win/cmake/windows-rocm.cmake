@@ -63,6 +63,7 @@ endif()
 set(CMAKE_HIP_PLATFORM "amd" CACHE STRING "HIP platform" FORCE)
 set(CMAKE_HIP_ROCM_ROOT "${ROCM_PATH}" CACHE PATH "ROCm root for CMake HIP language" FORCE)
 set(CMAKE_HIP_COMPILER_ROCM_ROOT "${ROCM_PATH}" CACHE PATH "ROCm root for CMake HIP compiler" FORCE)
+set(RAD_ROCM_ROOT "${ROCM_PATH}" CACHE PATH "ROCm root for radiance runtime DLL staging" FORCE)
 set(ENV{ROCM_PATH} "${ROCM_PATH}")
 set(ENV{HIP_PATH}  "${ROCM_PATH}")
 
@@ -112,6 +113,8 @@ endif()
 ")
   set(CMAKE_HIP_COMPILER_ROCM_LIB "${_rad_synth_rocm_lib}" CACHE PATH
       "Synthesized hip-lang CMake package root for standalone rocm_sdk_core" FORCE)
+  set(hip-lang_DIR "${_rad_synth_rocm_lib}/cmake/hip-lang" CACHE PATH
+      "Synthesized hip-lang CMake config directory" FORCE)
 endif()
 
 # Default target architectures: RDNA4 (R9700 / RX 9070) + Strix Halo (RDNA 3.5).
@@ -128,11 +131,11 @@ endif()
 set(RAD_HIP_OFFLOAD_JOBS "2" CACHE STRING
     "Value for clang --offload-jobs when compiling multi-target HIP translation units (0 disables)")
 
-set(_rad_hip_init "--rocm-path=${ROCM_PATH}")
+set(_rad_hip_init "\"--rocm-path=${ROCM_PATH}\"")
 if(EXISTS "${ROCM_PATH}/lib/llvm/amdgcn/bitcode")
-  string(APPEND _rad_hip_init " --rocm-device-lib-path=${ROCM_PATH}/lib/llvm/amdgcn/bitcode")
+  string(APPEND _rad_hip_init " \"--rocm-device-lib-path=${ROCM_PATH}/lib/llvm/amdgcn/bitcode\"")
 elseif(EXISTS "${ROCM_PATH}/amdgcn/bitcode")
-  string(APPEND _rad_hip_init " --rocm-device-lib-path=${ROCM_PATH}/amdgcn/bitcode")
+  string(APPEND _rad_hip_init " \"--rocm-device-lib-path=${ROCM_PATH}/amdgcn/bitcode\"")
 endif()
 if(RAD_HIP_OFFLOAD_JOBS AND NOT "${RAD_HIP_OFFLOAD_JOBS}" STREQUAL "0")
   string(APPEND _rad_hip_init " --offload-jobs=${RAD_HIP_OFFLOAD_JOBS}")

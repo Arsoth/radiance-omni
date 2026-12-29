@@ -32,7 +32,7 @@ struct Json {
     double num = 0;
     std::string str;
     std::vector<Json> arr;
-    std::deque<std::pair<std::string, Json>> obj;
+    std::vector<std::pair<std::string, Json>> obj;
     std::unordered_map<std::string, size_t> obj_idx;   /* O(1) lookup into obj */
     const Json* get(const char* key) const;   /* an object's member, or null */
 };

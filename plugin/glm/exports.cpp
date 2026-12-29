@@ -92,12 +92,16 @@ extern "C" int rad_plugin_open(void) {
 #ifdef _WIN32
 #ifdef RAD_GLM_WITH_DEVICE
     int n = 0;
-    if (hipGetDeviceCount(&n) != hipSuccess || n <= 0) return RAD_OK;
+    if (hipGetDeviceCount(&n) != hipSuccess || n <= 0) {
+        (void)hipGetLastError();
+        return RAD_OK;
+    }
     for (int i = 0; i < n; ++i) {
         hipDeviceProp_t p{};
-        if (hipGetDeviceProperties(&p, i) == hipSuccess &&
-            std::strncmp(p.gcnArchName, "gfx12", 5) == 0) {
-            return RAD_OK;
+        if (hipGetDeviceProperties(&p, i) == hipSuccess) {
+            if (std::strncmp(p.gcnArchName, "gfx12", 5) == 0) return RAD_OK;
+        } else {
+            (void)hipGetLastError();
         }
     }
     return RAD_E_UNSUPPORTED;

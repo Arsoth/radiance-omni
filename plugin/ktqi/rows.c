@@ -37,7 +37,7 @@
 #include <dirent.h>
 #include <stdio.h>
 #include <string.h>
-#if defined(_WIN32) && defined(RAD_HAVE_HIP) && RAD_HAVE_HIP && !defined(KTQI_NO_LIBR4D)
+#if defined(_WIN32) && !defined(KTQI_NO_LIBR4D)
 #include <hip/hip_runtime_api.h>
 #ifdef __noinline__
 #undef __noinline__
@@ -527,15 +527,19 @@ int rad_plugin_open(void) {
     ktqi_ks_env_init();
     ktqi_moe_env_init();
 #ifdef _WIN32
-#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP && !defined(KTQI_NO_LIBR4D)
+#ifndef KTQI_NO_LIBR4D
     int n = 0;
-    if (hipGetDeviceCount(&n) != hipSuccess || n <= 0) return RAD_OK;
+    if (hipGetDeviceCount(&n) != hipSuccess || n <= 0) {
+        (void)hipGetLastError();
+        return RAD_E_UNSUPPORTED;
+    }
     for (int i = 0; i < n; ++i) {
         hipDeviceProp_t p;
         memset(&p, 0, sizeof p);
-        if (hipGetDeviceProperties(&p, i) == hipSuccess &&
-            strncmp(p.gcnArchName, "gfx12", 5) == 0) {
-            return RAD_OK;
+        if (hipGetDeviceProperties(&p, i) == hipSuccess) {
+            if (strncmp(p.gcnArchName, "gfx12", 5) == 0) return RAD_OK;
+        } else {
+            (void)hipGetLastError();
         }
     }
     return RAD_E_UNSUPPORTED;

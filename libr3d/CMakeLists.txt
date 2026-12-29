@@ -311,6 +311,10 @@ rad_add_plugin(libr3d kernels
   GPU_TARGETS ${R3D_GPU_TARGETS}
   INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(libr3d PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../kernelcommon)
+target_compile_definitions(libr3d PRIVATE RAD_HAVE_HIP=1)
+if(WIN32 AND RAD_HIP_RUNTIME)
+  target_link_libraries(libr3d PRIVATE ${RAD_HIP_RUNTIME})
+endif()
 
 # rad_plugin_info's build_target is this build's own target list, spelled as the device reports its
 # arch, because the loader warns when a plugin claims a card the running device is not

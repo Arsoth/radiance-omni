@@ -4,7 +4,7 @@
  * without using core/device/directio.cpp's explicit Win32 FILE_FLAG_NO_BUFFERING implementation.
  */
 #pragma once
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(__HIP_DEVICE_COMPILE__)
 
 #include "rad_win_prelude.h"
 

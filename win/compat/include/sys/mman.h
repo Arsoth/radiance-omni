@@ -4,7 +4,7 @@
  * via 64 KiB floor alignment + base-address view tracking in compat_mman.cpp.
  */
 #pragma once
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(__HIP_DEVICE_COMPILE__)
 
 #include "../rad_win_prelude.h"
 

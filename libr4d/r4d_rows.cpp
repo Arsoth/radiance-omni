@@ -43,7 +43,7 @@ int r4d_rad_ar_mhc_wide_host_init(const RadParam*, int, int rank, int world, voi
 #include <cstdlib>
 #include <cstring>
 #include <string>
-#if defined(_WIN32) && defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+#ifdef _WIN32
 #include <hip/hip_runtime_api.h>
 #ifdef __noinline__
 #undef __noinline__
@@ -6927,22 +6927,24 @@ extern "C" int rad_plugin_open(void) {
     }
 
 #ifdef _WIN32
-#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
     int n = 0;
-    if (hipGetDeviceCount(&n) != hipSuccess || n <= 0) return RAD_OK;
+    if (hipGetDeviceCount(&n) != hipSuccess || n <= 0) {
+        (void)hipGetLastError();
+        return RAD_E_UNSUPPORTED;
+    }
     bool gfx12 = false;
     for (int i = 0; i < n; ++i) {
         hipDeviceProp_t p{};
-        if (hipGetDeviceProperties(&p, i) == hipSuccess &&
-            std::strncmp(p.gcnArchName, "gfx12", 5) == 0) {
-            gfx12 = true;
-            break;
+        if (hipGetDeviceProperties(&p, i) == hipSuccess) {
+            if (std::strncmp(p.gcnArchName, "gfx12", 5) == 0) {
+                gfx12 = true;
+                break;
+            }
+        } else {
+            (void)hipGetLastError();
         }
     }
     return gfx12 ? RAD_OK : RAD_E_UNSUPPORTED;
-#else
-    return RAD_OK;
-#endif
 #else
     if (::access("/dev/kfd", R_OK | W_OK) != 0) return RAD_OK;
     const char* root = "/sys/class/kfd/kfd/topology/nodes";

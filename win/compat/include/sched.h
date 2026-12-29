@@ -1,6 +1,6 @@
 /* sched.h -- Win32 CPU set & sched_yield shim (strictly #ifdef _WIN32). */
 #pragma once
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(__HIP_DEVICE_COMPILE__)
 
 #include "rad_win_prelude.h"
 
