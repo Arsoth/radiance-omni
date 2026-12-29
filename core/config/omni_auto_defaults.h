@@ -158,6 +158,7 @@ struct AutoPolicyContext {
     int64_t      embed_bytes_per_card         = 0;  /* estimated RAM-placed token embedding bytes per card (0 => VRAM / tied / none) */
     int64_t      ple_ngram_bytes              = 0;  /* exact probed unsharded PLE n-gram table bytes from container/checkpoint (0 => conservative 40 GiB fallback) */
     int64_t      kv_bytes_per_tok_bf16        = 0;  /* estimated per-card paged KV bytes/tok at bf16 (scaled by resolved kv_cache_dtype; 0 => unknown) */
+    int64_t      kv_draft_bytes_per_tok       = 0;  /* estimated per-card unbounded drafter KV bytes/tok (unscaled by target kv_cache_dtype; 0 => bounded/none) */
     int64_t      kv_fixed_bytes_per_seq       = 0;  /* estimated per-card fixed linear/conv state bytes per seq (0 => none/unknown) */
     int64_t      kv_window_bytes_per_seq_bf16 = 0;  /* estimated per-card sliding-window KV bytes per seq at bf16 (scaled by resolved kv_cache_dtype; 0 => none) */
     int64_t      kv_window_tokens             = 0;  /* sliding-window length in tokens (0 => unknown/none; mirrors KVManager::window_blocks_for_tokens) */
@@ -166,16 +167,19 @@ struct AutoPolicyContext {
     bool         has_kv_i6r_ops               = false; /* backend supports rotated i6r across active KV groups */
     bool         has_kv_i64r_ops              = false; /* backend supports rotated asymmetric i6-4r across active KV groups (OMNI-ONLY) */
     bool         has_kv_i4r_ops               = false; /* backend supports rotated i4r across active KV groups */
+    bool         has_gemma4_prokv_ops         = false; /* device backend + dense h512 v_from_k=1 model geometry support Gemma-4 PRO-KV i6-4r (OMNI-ONLY) */
     std::string  kv_i8_probe_fail_reason;              /* exact missing op/group reason when !has_kv_i8_ops (zero paths) */
     std::string  kv_i6r_probe_fail_reason;             /* exact missing op/group reason when !has_kv_i6r_ops (zero paths) */
     std::string  kv_i64r_probe_fail_reason;            /* exact missing op/group reason when !has_kv_i64r_ops (zero paths) */
     std::string  kv_i4r_probe_fail_reason;             /* exact missing op/group reason when !has_kv_i4r_ops (zero paths) */
+    std::string  gemma4_prokv_probe_fail_reason;       /* exact missing op/geometry reason when !has_gemma4_prokv_ops (zero paths) */
     bool         is_embedding_model           = false; /* true for non-causal embedding/reranker/classifier models (never cap max_tok) */
     std::string  container_kind;       /* "rad", "omni", "checkpoint", "unknown" (never a path) */
     bool         is_omni_container     = false;
     bool         omni_has_default_hats = false;
     bool         has_dflash2           = false;
     bool         dflash2_is_causal     = false; /* DFlash2 drafter attention is causal (is_causal=1) */
+    bool         dflash2_arch_allows_couple = true; /* false when arch plugin declares no coupled MTP planes for this DFlash2 variant (e.g. mistrallarge5 non-tlwu TensorFold) */
     bool         has_dflash2_act_i8    = false; /* rotated-int8 DFlash2 + gated_had_quant_i8g kernel available */
     int          dflash2_kv_heads      = 0;
     bool         has_hc                = false; /* model uses multi-stream HyperConn (n_hc > 1) */

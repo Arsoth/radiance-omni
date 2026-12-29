@@ -2616,6 +2616,122 @@ int Engine::declare() {
                 has_kv_dtype_ops_all("i6-4r", RAD_DOMAIN_DEVICE, &actx.kv_i64r_probe_fail_reason);
             actx.has_kv_i4r_ops =
                 has_kv_dtype_ops_all("i4r", RAD_DOMAIN_DEVICE, &actx.kv_i4r_probe_fail_reason);
+
+            /* OMNI-ONLY v3.4.0: Probe Gemma-4 dense global h512 v_from_k=1 PRO-KV
+             * geometry + device kernel readiness (mirrors arch/gemma4_bf16/gemma4_bf16.cpp:1646).
+             * Probes the effective rotated kv_dtype and sink count (default i6-4r, n_sink=4) so
+             * explicit CLI overrides like --kv-cache-dtype i6r|i4r or --kv-sink-tokens N are
+             * verified against the actual kernel registry. Stays false on Gemma-4 MoE, E2B/E4B
+             * (kv_shared>0), serial assistant heads, non-h512/YaRN/M-RoPE checkpoints, and
+             * backends lacking PRO-KV kernels (e.g. libbw). */
+            if (actx.model_arch == "gemma4") {
+                const int64_t g4_kv_shared = meta_text_geti("num_kv_shared_layers", 0);
+                const int64_t g4_k_eq_v    = meta_text_geti("attention_k_eq_v", -1);
+                const int64_t ghd          = global_hd > 0 ? global_hd : (actx.model_head_dim > 0 ? actx.model_head_dim : 0);
+                const int64_t gnkv_all     = global_nkv > 0 ? global_nkv : meta_.n_head_kv;
+                const int64_t ggq          = rad::omni::effective_model_gqa(meta_.n_head, gnkv_all, actx.tp);
+                double prf = rad_meta_getf(&meta_, "text_config.rope_parameters.full_attention.partial_rotary_factor", -1.0);
+                if (!(prf > 0.0))
+                    prf = rad_meta_getf(&meta_, "rope_parameters.full_attention.partial_rotary_factor", -1.0);
+                if (!(prf > 0.0 && prf <= 1.0)) prf = 1.0;
+                const int64_t n_rot_g = (ghd > 0) ? (int64_t)(ghd * prf + 0.5) : 0;
+                const char* mrope_sec = rad_meta_gets(&meta_, "mrope_section",
+                                                      rad_meta_gets(&meta_, "text_config.rope_scaling.mrope_section",
+                                                                    rad_meta_gets(&meta_, "text_config.rope_parameters.mrope_section", "")));
+                const bool has_mrope = (mrope_sec && mrope_sec[0] != '\0');
+                const char* rs_type = rad_meta_gets(&meta_, "text_config.rope_parameters.full_attention.rope_type",
+                                                    rad_meta_gets(&meta_, "rope_parameters.full_attention.rope_type",
+                                                                  rad_meta_gets(&meta_, "rope.scaling.type",
+                                                                                rad_meta_gets(&meta_, "text_config.rope_scaling.type",
+                                                                                              rad_meta_gets(&meta_, "text_config.rope_scaling.rope_type",
+                                                                                                            rad_meta_gets(&meta_, "rope_scaling.rope_type", ""))))));
+                const bool has_yarn = (rs_type && std::strcmp(rs_type, "yarn") == 0);
+                const bool has_g4_asst =
+                    draft_ar && (std::strstr(draft_ar, "Gemma4Assistant") != nullptr ||
+                                 std::strstr(draft_ar, "Gemma4UnifiedAssistant") != nullptr);
+                const bool asst_active = (eff_n_spec_probe > 0 && !draft_head_off && has_g4_asst);
+
+                const char* probe_kv_dt = "i6-4r";
+                if (cfg_.kv_cache_dtype == "i6r")       probe_kv_dt = "i6r";
+                else if (cfg_.kv_cache_dtype == "i4r")  probe_kv_dt = "i4r";
+                const int64_t probe_sink = (cfg_.kv_sink_tokens > 0) ? cfg_.kv_sink_tokens : 4;
+
+                if (!reg_) {
+                    actx.gemma4_prokv_probe_fail_reason = "kernel registry unavailable";
+                } else if (meta_.n_expert > 0) {
+                    actx.gemma4_prokv_probe_fail_reason = "Gemma-4 MoE plugin does not implement PRO-KV";
+                } else if (g4_kv_shared > 0 || g4_k_eq_v != 1 || ghd != 512 ||
+                           n_rot_g <= 0 || n_rot_g > 128 || (n_rot_g & 1) != 0 ||
+                           has_mrope || has_yarn || asst_active || need_streamed || ggq <= 0 ||
+                           probe_sink > RAD_PROKV_MAX_SINK) {
+                    actx.gemma4_prokv_probe_fail_reason =
+                        "Gemma-4 model geometry/mode outside dense h512 v_from_k=1 PRO-KV bounds";
+                } else {
+                    Geometry gupd;
+                    gupd.set_i("head_dim", 512);
+                    gupd.set_s("dtype", "bf16");
+                    gupd.set_i("n_sink", probe_sink);
+                    gupd.set_i("prokv", 1);
+                    Geometry gqnr;
+                    gqnr.set_i("head_dim", 512);
+                    gqnr.set_s("dtype", "bf16");
+                    gqnr.set_i("v_from_k", 1);
+                    gqnr.set_i("block_size", 16);
+                    gqnr.set_s("kv_dtype", probe_kv_dt);
+                    gqnr.set_i("n_sink", probe_sink);
+                    gqnr.set_i("rotary_dim", n_rot_g);
+                    gqnr.set_s("ladder", "head");
+                    gqnr.set_i("prokv", 1);
+                    Geometry gatt;
+                    gatt.set_i("head_dim", 512);
+                    gatt.set_i("gqa", ggq);
+                    gatt.set_i("block_size", 16);
+                    gatt.set_i("causal", 1);
+                    gatt.set_i("window", 0);
+                    gatt.set_s("q_dtype", "bf16");
+                    gatt.set_s("kv_dtype", probe_kv_dt);
+                    gatt.set_i("n_sink", probe_sink);
+                    gatt.set_i("rotary_dim", n_rot_g);
+                    gatt.set_s("ladder", "head");
+                    gatt.set_i("prokv", 1);
+
+                    bool ok = true;
+                    if (!reg_->select("gemma4_prokv_update", gupd, RAD_DOMAIN_DEVICE, nullptr, /*record=*/false)) {
+                        actx.gemma4_prokv_probe_fail_reason = "missing device op 'gemma4_prokv_update'";
+                        ok = false;
+                    } else if (!reg_->select("gemma4_prokv_qnr_store", gqnr, RAD_DOMAIN_DEVICE, nullptr, /*record=*/false)) {
+                        actx.gemma4_prokv_probe_fail_reason =
+                            std::string("missing device op 'gemma4_prokv_qnr_store' (") + probe_kv_dt + ")";
+                        ok = false;
+                    } else {
+                        for (int64_t ql : { (int64_t)1, (int64_t)8, (int64_t)16, (int64_t)128 }) {
+                            gatt.set_i("q_len", ql);
+                            if (!reg_->select("attn_paged_prokv", gatt, RAD_DOMAIN_DEVICE, nullptr, /*record=*/false)) {
+                                actx.gemma4_prokv_probe_fail_reason =
+                                    "missing device op 'attn_paged_prokv' (h512, gqa=" +
+                                    std::to_string(ggq) + ", " + probe_kv_dt +
+                                    ", q_len=" + std::to_string(ql) + ")";
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (ok && tree_want) {
+                            for (int64_t ql : { (int64_t)1, (int64_t)8, (int64_t)16 }) {
+                                gatt.set_i("q_len", ql);
+                                if (!reg_->select("attn_paged_prokv_tree", gatt, RAD_DOMAIN_DEVICE, nullptr, /*record=*/false)) {
+                                    actx.gemma4_prokv_probe_fail_reason =
+                                        "missing device op 'attn_paged_prokv_tree' (h512, gqa=" +
+                                        std::to_string(ggq) + ", " + probe_kv_dt +
+                                        ", q_len=" + std::to_string(ql) + ")";
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    actx.has_gemma4_prokv_ops = ok;
+                }
+            }
         }
         /* Estimate resident static (non-expert) GPU weights, routed MoE expert weights, active
          * unsharded encoder tower bytes, and RAM-placed embedding bytes per card (excluding
@@ -2934,6 +3050,29 @@ int Engine::declare() {
                     const __int128 bpt = (__int128)n_full * kv_g_rank * 2 * head_g * 2;
                     actx.kv_bytes_per_tok_bf16 = bpt > (__int128)INT64_MAX ? INT64_MAX : (int64_t)bpt;
                 }
+                /* Track unbounded (window <= 0) DFlash draft KV separately so it is NOT compressed
+                 * by target kv_cache_dtype scaling (DFlash1 kv_draft uses i8: 2*hd + 4 B/head/layer,
+                 * i.e. 10,400 B/tok = 162.50 KiB/16-tok block on Gemma-4-31B-it). */
+                const char* da_g4 = rad_meta_gets(&meta_, "draft.architectures", "");
+                const bool has_g4_dflash = (da_g4 && std::strstr(da_g4, "DFlash") != nullptr);
+                const bool g4_draft_off = (cfg_.spec_ngram > 0 || cfg_.grammar_jump_only);
+                if (has_g4_dflash && !g4_draft_off && arch_probe_.draft_depth > 0 && cfg_.n_spec != 0) {
+                    const int64_t d_win = meta_first({ "draft.sliding_window",
+                                                       "draft.dflash_config.sliding_window",
+                                                       "draft.text_config.sliding_window" }, 0);
+                    const int64_t d_layers = meta_first({ "draft.num_hidden_layers",
+                                                          "draft.text_config.num_hidden_layers" }, 0);
+                    const int64_t d_kvh = meta_first({ "draft.num_key_value_heads",
+                                                       "draft.text_config.num_key_value_heads" }, 0);
+                    const int64_t d_hd = meta_first({ "draft.head_dim",
+                                                      "draft.text_config.head_dim" }, 128);
+                    if (d_win <= 0 && d_layers > 0 && d_kvh > 0 && d_hd > 0) {
+                        const int64_t d_kvh_rank = std::max<int64_t>(1, ceil_div_pos(d_kvh, tp_i));
+                        const __int128 dbpt = (__int128)d_layers * d_kvh_rank * (2 * d_hd + 4);
+                        actx.kv_draft_bytes_per_tok =
+                            dbpt > (__int128)INT64_MAX ? INT64_MAX : (int64_t)dbpt;
+                    }
+                }
             } else {
                 const int64_t kv_lora = rad_meta_geti(&meta_, "kv_lora_rank", 0);
                 if (kv_lora > 0) {
@@ -3093,6 +3232,42 @@ int Engine::declare() {
         const char* da = rad_meta_gets(&meta_, "draft.architectures", "");
         actx.has_dflash2 = (da && std::strstr(da, "DFlash2") != nullptr);
         actx.dflash2_is_causal = actx.has_dflash2 && meta_dflash2_is_causal();
+        actx.dflash2_arch_allows_couple = true;
+        if (actx.has_dflash2 &&
+            (actx.model_arch == "mistrallarge5" || actx.model_arch == "nemochonk_ktq")) {
+            /* Mirror arch/mistrallarge5/mistrallarge5.cpp::dflash2_is_tlwu(): only tlwu
+             * causal checkpoints set o.allow_couple=true; non-causal block_readout /
+             * mixed-KV / no_rope_layers grafts (e.g. TensorFold, sh0wie) declare NO
+             * coupled MTP planes and crash if --draft-coupling on is auto-enabled. */
+            const char* tm = rad_meta_gets(&meta_, "draft.dflash_config.tap_mode",
+                                           rad_meta_gets(&meta_, "draft.tap_mode", nullptr));
+            const char* lt = rad_meta_gets(&meta_, "draft.layer_types",
+                                           rad_meta_gets(&meta_, "draft.dflash_config.layer_types", nullptr));
+            const char* nr = rad_meta_gets(&meta_, "draft.no_rope_layers",
+                                           rad_meta_gets(&meta_, "draft.dflash_config.no_rope_layers", nullptr));
+            const bool is_block_readout = (tm && std::strcmp(tm, "block_readout") == 0);
+            const bool is_mixed_kv =
+                (lt && std::strstr(lt, "full_attention") != nullptr &&
+                 std::strstr(lt, "sliding_attention") != nullptr);
+            /* Treat empty JSON arrays ("[]"), "null"/"none", or all-zero masks as no-op so
+             * genuine causal tlwu checkpoints with serialized empty no_rope_layers stay coupled. */
+            bool has_no_rope = false;
+            if (nr && nr[0] != '\0') {
+                std::string s(nr);
+                std::string trimmed;
+                for (unsigned char ch : s) {
+                    if (!std::isspace(ch)) trimmed.push_back((char)std::tolower(ch));
+                }
+                if (!trimmed.empty() && trimmed != "[]" && trimmed != "null" && trimmed != "none") {
+                    for (char ch : trimmed) {
+                        if (ch >= '1' && ch <= '9') { has_no_rope = true; break; }
+                    }
+                }
+            }
+            if (!actx.dflash2_is_causal || is_block_readout || is_mixed_kv || has_no_rope) {
+                actx.dflash2_arch_allows_couple = false;
+            }
+        }
         if (actx.has_dflash2) {
             int64_t dkvh = rad_meta_geti(&meta_, "draft.num_key_value_heads", 0);
             if (dkvh <= 0)

@@ -1207,9 +1207,15 @@ size_t ReplyParser::hold_bound() const {
 }
 
 /* Multi-control-token channel-transition closers (e.g. Muse Glimmer's
- * `<|eom|><|start|>assistant to=user<|message|>`) cannot appear as ordinary code/quote literals
- * and must never be deferred through Layer 2 (which could also trip `tool_handoff_at()`). */
+ * `<|eom|><|start|>assistant to=user<|message|>`) and dedicated single-token protocol channel
+ * closers (e.g. Gemma 4's `<channel|>`) cannot appear as ordinary code/quote literals when
+ * emitted as control tokens and must never be deferred through Layer 2 (which could falsely
+ * classify tight ` ```<channel|>```json ` transitions as inline code spans or trip
+ * `tool_handoff_at()`). Note: in live serving, Layer 1 token-ID gating (`think_close_token_allowed`)
+ * runs BEFORE this check so ordinary BPE sub-tokens literally spelling `<channel|>` stay reasoning;
+ * ungated text-only callers (`token_gate_on == false`) treat `<channel|>` as an immediate close. */
 static bool is_protocol_channel_close(std::string_view close_core) {
+    if (close_core == "<channel|>") return true;
     const size_t a = close_core.find("<|");
     if (a == std::string_view::npos) return false;
     const size_t b = close_core.find("|>", a + 2);

@@ -2378,7 +2378,7 @@ struct Config {
     bool        state_edit_route_gate   = false;
     std::string state_edit_routes       = "reason,agentic,coding_math_reason,agentic_tools,code_tech,math_general,code_review";
     float       state_edit_min_margin   = 0.0f;
-    bool        state_edit_skip_nothink = false;
+    bool        state_edit_skip_nothink = true;
 
     /* OMNI-ONLY — DO NOT UPSTREAM (Omni-Only: true (do not upstream)):
      * Native C++ in-runtime `omni_5` tool loop settings (core/server/omni_tools.h).
