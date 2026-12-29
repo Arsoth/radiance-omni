@@ -42,6 +42,12 @@ typedef void* cudaStream_t;
 #endif
 
 #include <dlfcn.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -9571,20 +9577,30 @@ void test_cuda_vmm_live(cudaStream_t s) {
         return;
     }
 #if defined(RAD_HAVE_CUDA) && RAD_HAVE_CUDA
+#ifdef _WIN32
+    HMODULE lib = LoadLibraryExA("nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    auto get_sym = [&](const char* name) -> void* {
+        return lib ? reinterpret_cast<void*>(GetProcAddress(lib, name)) : nullptr;
+    };
+#else
     void* lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
     if (!lib) lib = dlopen("libcuda.so", RTLD_LAZY | RTLD_LOCAL);
+    auto get_sym = [&](const char* name) -> void* {
+        return lib ? dlsym(lib, name) : nullptr;
+    };
+#endif
     bool ok = (lib != nullptr);
-    auto fn_init    = lib ? reinterpret_cast<CUresult(*)(unsigned int)>(dlsym(lib, "cuInit")) : nullptr;
-    auto fn_dget    = lib ? reinterpret_cast<CUresult(*)(CUdevice*, int)>(dlsym(lib, "cuDeviceGet")) : nullptr;
-    auto fn_dattr   = lib ? reinterpret_cast<CUresult(*)(int*, CUdevice_attribute, CUdevice)>(dlsym(lib, "cuDeviceGetAttribute")) : nullptr;
-    auto fn_gran    = lib ? reinterpret_cast<CUresult(*)(size_t*, const CUmemAllocationProp*, CUmemAllocationGranularity_flags)>(dlsym(lib, "cuMemGetAllocationGranularity")) : nullptr;
-    auto fn_res     = lib ? reinterpret_cast<CUresult(*)(CUdeviceptr*, size_t, size_t, CUdeviceptr, unsigned long long)>(dlsym(lib, "cuMemAddressReserve")) : nullptr;
-    auto fn_free    = lib ? reinterpret_cast<CUresult(*)(CUdeviceptr, size_t)>(dlsym(lib, "cuMemAddressFree")) : nullptr;
-    auto fn_create  = lib ? reinterpret_cast<CUresult(*)(CUmemGenericAllocationHandle*, size_t, const CUmemAllocationProp*, unsigned long long)>(dlsym(lib, "cuMemCreate")) : nullptr;
-    auto fn_map     = lib ? reinterpret_cast<CUresult(*)(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long)>(dlsym(lib, "cuMemMap")) : nullptr;
-    auto fn_unmap   = lib ? reinterpret_cast<CUresult(*)(CUdeviceptr, size_t)>(dlsym(lib, "cuMemUnmap")) : nullptr;
-    auto fn_rel     = lib ? reinterpret_cast<CUresult(*)(CUmemGenericAllocationHandle)>(dlsym(lib, "cuMemRelease")) : nullptr;
-    auto fn_acc     = lib ? reinterpret_cast<CUresult(*)(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t)>(dlsym(lib, "cuMemSetAccess")) : nullptr;
+    auto fn_init    = reinterpret_cast<CUresult (CUDAAPI *)(unsigned int)>(get_sym("cuInit"));
+    auto fn_dget    = reinterpret_cast<CUresult (CUDAAPI *)(CUdevice*, int)>(get_sym("cuDeviceGet"));
+    auto fn_dattr   = reinterpret_cast<CUresult (CUDAAPI *)(int*, CUdevice_attribute, CUdevice)>(get_sym("cuDeviceGetAttribute"));
+    auto fn_gran    = reinterpret_cast<CUresult (CUDAAPI *)(size_t*, const CUmemAllocationProp*, CUmemAllocationGranularity_flags)>(get_sym("cuMemGetAllocationGranularity"));
+    auto fn_res     = reinterpret_cast<CUresult (CUDAAPI *)(CUdeviceptr*, size_t, size_t, CUdeviceptr, unsigned long long)>(get_sym("cuMemAddressReserve"));
+    auto fn_free    = reinterpret_cast<CUresult (CUDAAPI *)(CUdeviceptr, size_t)>(get_sym("cuMemAddressFree"));
+    auto fn_create  = reinterpret_cast<CUresult (CUDAAPI *)(CUmemGenericAllocationHandle*, size_t, const CUmemAllocationProp*, unsigned long long)>(get_sym("cuMemCreate"));
+    auto fn_map     = reinterpret_cast<CUresult (CUDAAPI *)(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long)>(get_sym("cuMemMap"));
+    auto fn_unmap   = reinterpret_cast<CUresult (CUDAAPI *)(CUdeviceptr, size_t)>(get_sym("cuMemUnmap"));
+    auto fn_rel     = reinterpret_cast<CUresult (CUDAAPI *)(CUmemGenericAllocationHandle)>(get_sym("cuMemRelease"));
+    auto fn_acc     = reinterpret_cast<CUresult (CUDAAPI *)(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t)>(get_sym("cuMemSetAccess"));
     ok = ok && fn_init && fn_dget && fn_dattr && fn_gran && fn_res && fn_free
             && fn_create && fn_map && fn_unmap && fn_rel && fn_acc;
     if (ok) {
@@ -9641,7 +9657,11 @@ void test_cuda_vmm_live(cudaStream_t s) {
             }
         }
     }
+#ifdef _WIN32
+    if (lib) FreeLibrary(lib);
+#else
     if (lib) dlclose(lib);
+#endif
     report("cuda_driver_vmm_live", nullptr, ok, ok ? 0.0 : 1.0, 0.0);
 #else
     (void)s;

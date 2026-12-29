@@ -7,15 +7,21 @@
  */
 #include "bw_plugin.h"
 
-extern "C" __attribute__((weak)) const char* bw_build_target(void) {
+#ifdef _WIN32
+#define BW_WEAK
+#else
+#define BW_WEAK __attribute__((weak))
+#endif
+
+extern "C" BW_WEAK const char* bw_build_target(void) {
     return "host";
 }
-extern "C" __attribute__((weak)) int bw_arch_supported(int /*major*/, int /*minor*/) {
+extern "C" BW_WEAK int bw_arch_supported(int /*major*/, int /*minor*/) {
     return 0;
 }
 
 #define BW_WEAK_STUB(fn) \
-    extern "C" __attribute__((weak)) int fn(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
+    extern "C" BW_WEAK int fn(const RadArgs*, RadStream) { return RAD_E_UNSUPPORTED; }
 
 BW_WEAK_STUB(bw_rad_rmsnorm)
 BW_WEAK_STUB(bw_rad_rmsnorm_add)
@@ -250,51 +256,51 @@ BW_WEAK_STUB(bw_rad_rel_sinusoid)
 BW_WEAK_STUB(bw_rad_conv2d)
 BW_WEAK_STUB(bw_rad_attn_local_rel)
 
-extern "C" __attribute__((weak)) int bw_rad_ar_init(const RadParam*, int, int, int, void** state) {
+extern "C" BW_WEAK int bw_rad_ar_init(const RadParam*, int, int, int, void** state) {
     if (state) *state = nullptr;
     return RAD_E_UNSUPPORTED;
 }
-extern "C" __attribute__((weak)) int bw_rad_ar_host_init(const RadParam*, int, int, int, void** state) {
+extern "C" BW_WEAK int bw_rad_ar_host_init(const RadParam*, int, int, int, void** state) {
     if (state) *state = nullptr;
     return RAD_E_UNSUPPORTED;
 }
-extern "C" __attribute__((weak)) int bw_rad_ar_gather_init(const RadParam*, int, int, int, void** state) {
+extern "C" BW_WEAK int bw_rad_ar_gather_init(const RadParam*, int, int, int, void** state) {
     if (state) *state = nullptr;
     return RAD_E_UNSUPPORTED;
 }
-extern "C" __attribute__((weak)) int bw_rad_ar_gather_host_init(const RadParam*, int, int, int, void** state) {
+extern "C" BW_WEAK int bw_rad_ar_gather_host_init(const RadParam*, int, int, int, void** state) {
     if (state) *state = nullptr;
     return RAD_E_UNSUPPORTED;
 }
-extern "C" __attribute__((weak)) int bw_rad_ar_rmsnorm_init(const RadParam*, int, int, int, void** state) {
+extern "C" BW_WEAK int bw_rad_ar_rmsnorm_init(const RadParam*, int, int, int, void** state) {
     if (state) *state = nullptr;
     return RAD_E_UNSUPPORTED;
 }
-extern "C" __attribute__((weak)) int bw_rad_ar_rmsnorm_host_init(const RadParam*, int, int, int, void** state) {
+extern "C" BW_WEAK int bw_rad_ar_rmsnorm_host_init(const RadParam*, int, int, int, void** state) {
     if (state) *state = nullptr;
     return RAD_E_UNSUPPORTED;
 }
-extern "C" __attribute__((weak)) void bw_rad_ar_fini(void*) {}
-extern "C" __attribute__((weak)) void bw_ar_shutdown(void) {}
+extern "C" BW_WEAK void bw_rad_ar_fini(void*) {}
+extern "C" BW_WEAK void bw_ar_shutdown(void) {}
 
-extern "C" __attribute__((weak)) int bw_rad_gemm_init(const RadParam*, int, int, int, void** state) {
+extern "C" BW_WEAK int bw_rad_gemm_init(const RadParam*, int, int, int, void** state) {
     if (state) *state = nullptr;
     return RAD_OK;
 }
-extern "C" __attribute__((weak)) void bw_rad_gemm_fini(void*) {}
-extern "C" __attribute__((weak)) int64_t bw_rad_gemm_scratch(const RadArgs*) { return 0; }
-extern "C" __attribute__((weak)) int64_t bw_rad_gemm_iqr_scratch(const RadArgs*) { return 0; }
-extern "C" __attribute__((weak)) int64_t bw_rad_hc_read_scratch(const RadArgs*) { return 0; }
-extern "C" __attribute__((weak)) int64_t bw_rad_mtp_enter_scratch(const RadArgs*) { return 0; }
-extern "C" __attribute__((weak)) int64_t bw_rad_row_topk_scratch(const RadArgs*) { return 0; }
-extern "C" __attribute__((weak)) int64_t bw_rad_moe_gather_scratch(const RadArgs*) { return 0; }
-extern "C" __attribute__((weak)) int64_t bw_rad_attn_paged_scratch(const RadArgs*) { return 0; }
-extern "C" __attribute__((weak)) int64_t bw_rad_mla_attn_scratch(const RadArgs*) { return 0; }
-extern "C" __attribute__((weak)) int64_t bw_rad_mla_attn_sparse_scratch(const RadArgs*) { return 0; }
-extern "C" __attribute__((weak)) int64_t bw_rad_kv_resolve_scratch(const RadArgs*) { return 0; }
-extern "C" __attribute__((weak)) uint64_t bw_gemm_lt_hits(void) { return 0; }
-extern "C" __attribute__((weak)) uint64_t bw_gemm_fallback_hits(void) { return 0; }
-extern "C" __attribute__((weak)) void*    bw_shared_lt_handle(int, int) { return nullptr; }
-extern "C" __attribute__((weak)) uint64_t bw_mla_lt_hits(void) { return 0; }
-extern "C" __attribute__((weak)) void     bw_mla_lt_cache_clear(void) {}
-extern "C" __attribute__((weak)) void     bw_gemm_shutdown(void) {}
+extern "C" BW_WEAK void bw_rad_gemm_fini(void*) {}
+extern "C" BW_WEAK int64_t bw_rad_gemm_scratch(const RadArgs*) { return 0; }
+extern "C" BW_WEAK int64_t bw_rad_gemm_iqr_scratch(const RadArgs*) { return 0; }
+extern "C" BW_WEAK int64_t bw_rad_hc_read_scratch(const RadArgs*) { return 0; }
+extern "C" BW_WEAK int64_t bw_rad_mtp_enter_scratch(const RadArgs*) { return 0; }
+extern "C" BW_WEAK int64_t bw_rad_row_topk_scratch(const RadArgs*) { return 0; }
+extern "C" BW_WEAK int64_t bw_rad_moe_gather_scratch(const RadArgs*) { return 0; }
+extern "C" BW_WEAK int64_t bw_rad_attn_paged_scratch(const RadArgs*) { return 0; }
+extern "C" BW_WEAK int64_t bw_rad_mla_attn_scratch(const RadArgs*) { return 0; }
+extern "C" BW_WEAK int64_t bw_rad_mla_attn_sparse_scratch(const RadArgs*) { return 0; }
+extern "C" BW_WEAK int64_t bw_rad_kv_resolve_scratch(const RadArgs*) { return 0; }
+extern "C" BW_WEAK uint64_t bw_gemm_lt_hits(void) { return 0; }
+extern "C" BW_WEAK uint64_t bw_gemm_fallback_hits(void) { return 0; }
+extern "C" BW_WEAK void*    bw_shared_lt_handle(int, int) { return nullptr; }
+extern "C" BW_WEAK uint64_t bw_mla_lt_hits(void) { return 0; }
+extern "C" BW_WEAK void     bw_mla_lt_cache_clear(void) {}
+extern "C" BW_WEAK void     bw_gemm_shutdown(void) {}

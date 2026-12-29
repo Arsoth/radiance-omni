@@ -937,6 +937,10 @@ const DeviceBackend* cuda_backend_if_present(void);
 /* Both backends write here; rad_dev_last_error() drains it. Thread-local because spec §1 gives each
  * tensor-parallel rank and the mover their own thread, and an error must be reported on the thread
  * that caused it. */
+#if defined(__GNUC__) || defined(__clang__)
 void device_set_error(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+#else
+void device_set_error(const char* fmt, ...);
+#endif
 
 }  /* namespace rad */

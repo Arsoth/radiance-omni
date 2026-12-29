@@ -121,8 +121,18 @@ endif()
 # falling back cleanly to "89;120" on older CMake.
 set(RAD_CUDA_FOUND OFF)
 if(NOT RAD_WITH_CUDA STREQUAL "OFF")
-  find_program(RAD_NVCC nvcc HINTS /usr/local/cuda/bin ENV CUDA_HOME ENV CUDA_PATH)
+  find_program(RAD_NVCC nvcc HINTS /usr/local/cuda/bin ENV CUDA_HOME ENV CUDA_PATH PATH_SUFFIXES bin)
   if(RAD_NVCC)
+    if(WIN32 AND (NOT DEFINED CMAKE_CUDA_HOST_COMPILER OR NOT CMAKE_CUDA_HOST_COMPILER))
+      # On Windows, nvcc requires MSVC cl.exe as its host compiler; Clang targeting
+      # x86_64-pc-windows-msvc shares the exact same MSVC C++ ABI and /MD UCRT runtime.
+      find_program(_rad_msvc_cl cl)
+      if(_rad_msvc_cl)
+        set(CMAKE_CUDA_HOST_COMPILER "${_rad_msvc_cl}" CACHE FILEPATH
+            "CUDA host compiler (MSVC cl.exe)" FORCE)
+        message(STATUS "radiance(win): using CUDA host compiler ${CMAKE_CUDA_HOST_COMPILER}")
+      endif()
+    endif()
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR NOT CMAKE_CUDA_ARCHITECTURES)
       set(_rad_cmp0104 "")
       if(POLICY CMP0104)
@@ -139,7 +149,11 @@ if(NOT RAD_WITH_CUDA STREQUAL "OFF")
     include(CheckLanguage)
     check_language(CUDA)
     if(CMAKE_CUDA_COMPILER)
-      enable_language(CUDA)
+      if(WIN32)
+        rad_win_enable_cuda()
+      else()
+        enable_language(CUDA)
+      endif()
       if(RAD_WITH_CUDA STREQUAL "ON")
         find_package(CUDAToolkit REQUIRED)
       else()
@@ -598,9 +612,8 @@ if(RAD_HIP_FOUND AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libcdna/CMakeLists.txt)
   add_subdirectory(libcdna)
 endif()
 # libbw: NVIDIA Ada (sm_89) + Blackwell (sm_120) CUDA kernel plugin.
-# On CUDA builds produces radiance_home/kernels/libbw.so + bw_selftest; on CPU test builds
-# produces testkernels/bw_schema_probe.so so schema sync is verified on every host.
-# On Windows, libbw is built in PR 2 (CUDA Windows); skip in CPU-only PR 1 builds.
+# On CUDA builds produces radiance_home/kernels/libbw.{so,dll} + bw_selftest; on Linux CPU test
+# builds produces testkernels/bw_schema_probe.so so schema sync is verified on every host.
 if((NOT WIN32 OR RAD_CUDA_FOUND) AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/libbw/CMakeLists.txt)
   add_subdirectory(libbw)
 endif()

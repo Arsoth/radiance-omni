@@ -33,7 +33,15 @@
 
 #include <cuda.h>
 #include <cuda_runtime.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <malloc.h>
+#else
 #include <dlfcn.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -367,8 +375,16 @@ void* d_alloc(int64_t bytes, int kind) {
                               cudaHostAllocMapped | cudaHostAllocPortable);
             break;
         case RAD_MEM_HOST: {
+            if (bytes > INT64_MAX - 4095) {
+                e = cudaErrorMemoryAllocation;
+                break;
+            }
             const size_t aligned = static_cast<size_t>((bytes + 4095) / 4096 * 4096);
+#ifdef _WIN32
+            p = _aligned_malloc(aligned, 4096);
+#else
             if (posix_memalign(&p, 4096, aligned) != 0) p = nullptr;
+#endif
             if (!p) e = cudaErrorMemoryAllocation;
             break;
         }
@@ -398,7 +414,11 @@ void d_free(void* p, int kind) {
             CUDA_NOTE(cudaFreeHost(p));
             break;
         case RAD_MEM_HOST:
+#ifdef _WIN32
+            _aligned_free(p);
+#else
             std::free(p);
+#endif
             break;
         default:
             RAD_WARN("device(cuda): rad_dev_free(%p): unknown kind %d", p, kind);
@@ -811,12 +831,15 @@ int d_memcpy_2d_cvt_async(void* dst, int64_t dpitch, int dst_dtype, const void* 
         device_set_error("rad_memcpy_2d_cvt_async: invalid pitch/width");
         return RAD_E_INVAL;
     }
-    size_t src_total = 0, dst_total = 0;
-    if (__builtin_mul_overflow((size_t)sb, (size_t)height, &src_total) ||
-        __builtin_mul_overflow((size_t)db, (size_t)height, &dst_total)) {
+    const size_t sb_u = static_cast<size_t>(sb);
+    const size_t db_u = static_cast<size_t>(db);
+    const size_t h_u  = static_cast<size_t>(height);
+    if (sb_u == 0 || db_u == 0 || h_u > SIZE_MAX / sb_u || h_u > SIZE_MAX / db_u) {
         device_set_error("rad_memcpy_2d_cvt_async: byte size overflow");
         return RAD_E_INVAL;
     }
+    const size_t src_total = sb_u * h_u;
+    const size_t dst_total = db_u * h_u;
     const cudaStream_t cs = reinterpret_cast<cudaStream_t>(s);
     if (cuda_tape_is_capturing_stream(cs)) {
         const int unc = cuda_tape_note_uncapturable(
@@ -874,30 +897,49 @@ int d_memcpy_2d_cvt_async(void* dst, int64_t dpitch, int dst_dtype, const void* 
 
 /* ------------------------------------------------------------------ Elastic VMem (CUDA Driver VMM)
  *
- * Loaded dynamically from libcuda.so.1 so build containers without an NVIDIA driver link cleanly
- * while runtime environments (RTX PRO 6000 96 GB & RTX 5070 Ti 16 GB) get full cuMemCreate /
+ * Loaded dynamically from libcuda.so.1 (Linux) or nvcuda.dll (Windows) so build environments
+ * without an NVIDIA driver link cleanly while runtime environments get full cuMemCreate /
  * cuMemAddressReserve / cuMemMap / cuMemSetAccess slab lending. */
 
 struct CudaVmmApi {
-    CUresult (*init)(unsigned int) = nullptr;
-    CUresult (*device_get)(CUdevice*, int) = nullptr;
-    CUresult (*device_get_attr)(int*, CUdevice_attribute, CUdevice) = nullptr;
-    CUresult (*mem_get_granularity)(size_t*, const CUmemAllocationProp*, CUmemAllocationGranularity_flags) = nullptr;
-    CUresult (*mem_addr_reserve)(CUdeviceptr*, size_t, size_t, CUdeviceptr, unsigned long long) = nullptr;
-    CUresult (*mem_addr_free)(CUdeviceptr, size_t) = nullptr;
-    CUresult (*mem_create)(CUmemGenericAllocationHandle*, size_t, const CUmemAllocationProp*, unsigned long long) = nullptr;
-    CUresult (*mem_map)(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long) = nullptr;
-    CUresult (*mem_unmap)(CUdeviceptr, size_t) = nullptr;
-    CUresult (*mem_release)(CUmemGenericAllocationHandle) = nullptr;
-    CUresult (*mem_set_access)(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t) = nullptr;
-    CUresult (*primary_ctx_retain)(CUcontext*, CUdevice) = nullptr;
-    CUresult (*get_error_string)(CUresult, const char**) = nullptr;
+    CUresult (CUDAAPI *init)(unsigned int) = nullptr;
+    CUresult (CUDAAPI *device_get)(CUdevice*, int) = nullptr;
+    CUresult (CUDAAPI *device_get_attr)(int*, CUdevice_attribute, CUdevice) = nullptr;
+    CUresult (CUDAAPI *mem_get_granularity)(size_t*, const CUmemAllocationProp*, CUmemAllocationGranularity_flags) = nullptr;
+    CUresult (CUDAAPI *mem_addr_reserve)(CUdeviceptr*, size_t, size_t, CUdeviceptr, unsigned long long) = nullptr;
+    CUresult (CUDAAPI *mem_addr_free)(CUdeviceptr, size_t) = nullptr;
+    CUresult (CUDAAPI *mem_create)(CUmemGenericAllocationHandle*, size_t, const CUmemAllocationProp*, unsigned long long) = nullptr;
+    CUresult (CUDAAPI *mem_map)(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long) = nullptr;
+    CUresult (CUDAAPI *mem_unmap)(CUdeviceptr, size_t) = nullptr;
+    CUresult (CUDAAPI *mem_release)(CUmemGenericAllocationHandle) = nullptr;
+    CUresult (CUDAAPI *mem_set_access)(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t) = nullptr;
+    CUresult (CUDAAPI *primary_ctx_retain)(CUcontext*, CUdevice) = nullptr;
+    CUresult (CUDAAPI *get_error_string)(CUresult, const char**) = nullptr;
     /* Optional CUDA 12.x driver hooks for exact kernel-argument byte extraction & Driver-API
      * (e.g. cuBLASLt) kernel node inspection in tape_diff. */
-    CUresult (*graph_kernel_node_get_params)(CUgraphNode, CUDA_KERNEL_NODE_PARAMS*) = nullptr;
-    CUresult (*func_get_param_info)(CUfunction, size_t, size_t*, size_t*) = nullptr;
-    CUresult (*kernel_get_function)(CUfunction*, CUkernel) = nullptr;
+    CUresult (CUDAAPI *graph_kernel_node_get_params)(CUgraphNode, CUDA_KERNEL_NODE_PARAMS*) = nullptr;
+    CUresult (CUDAAPI *func_get_param_info)(CUfunction, size_t, size_t*, size_t*) = nullptr;
+    CUresult (CUDAAPI *kernel_get_function)(CUfunction*, CUkernel) = nullptr;
     std::atomic<bool> ready { false };
+
+    void clear_ptrs() noexcept {
+        init = nullptr;
+        device_get = nullptr;
+        device_get_attr = nullptr;
+        mem_get_granularity = nullptr;
+        mem_addr_reserve = nullptr;
+        mem_addr_free = nullptr;
+        mem_create = nullptr;
+        mem_map = nullptr;
+        mem_unmap = nullptr;
+        mem_release = nullptr;
+        mem_set_access = nullptr;
+        primary_ctx_retain = nullptr;
+        get_error_string = nullptr;
+        graph_kernel_node_get_params = nullptr;
+        func_get_param_info = nullptr;
+        kernel_get_function = nullptr;
+    }
 };
 
 CudaVmmApi     g_vmm;
@@ -940,6 +982,16 @@ VmmState& vmm_state() {
 
 bool ensure_cuda_vmm() {
     std::call_once(g_vmm_once, [] {
+#ifdef _WIN32
+        HMODULE lib = LoadLibraryExA("nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!lib) return;
+        auto load = [&](auto& fn, const char* name) -> bool {
+            void* raw = reinterpret_cast<void*>(GetProcAddress(lib, name));
+            fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(raw);
+            return fn != nullptr;
+        };
+        auto close_lib = [&] { FreeLibrary(lib); };
+#else
         void* lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
         if (!lib) lib = dlopen("libcuda.so", RTLD_LAZY | RTLD_LOCAL);
         if (!lib) return;
@@ -947,6 +999,8 @@ bool ensure_cuda_vmm() {
             fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(dlsym(lib, name));
             return fn != nullptr;
         };
+        auto close_lib = [&] { dlclose(lib); };
+#endif
         const bool ok =
             load(g_vmm.init,                "cuInit") &&
             load(g_vmm.device_get,          "cuDeviceGet") &&
@@ -964,8 +1018,11 @@ bool ensure_cuda_vmm() {
         (void)load(g_vmm.graph_kernel_node_get_params, "cuGraphKernelNodeGetParams_v2");
         (void)load(g_vmm.func_get_param_info,          "cuFuncGetParamInfo");
         (void)load(g_vmm.kernel_get_function,          "cuKernelGetFunction");
-        if (!ok) return;
-        if (g_vmm.init(0) != CUDA_SUCCESS) return;
+        if (!ok || g_vmm.init(0) != CUDA_SUCCESS) {
+            g_vmm.clear_ptrs();
+            close_lib();
+            return;
+        }
         g_vmm.ready.store(true, std::memory_order_release);
     });
     return g_vmm.ready.load(std::memory_order_acquire);
