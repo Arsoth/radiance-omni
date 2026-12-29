@@ -46,9 +46,10 @@ function(rad_win_find_openmp)
 
   if(TARGET OpenMP::OpenMP_CXX)
     # Strip any MSVC OpenMP 2.0 include dir that FindOpenMP may have attached, and use LLVM's.
+    # Language-gate to C/CXX/HIP so nvcc (-ccbin cl.exe) never sees Clang's resource dir (vadefs.h #include_next).
     if(_rad_omp_inc)
       set_target_properties(OpenMP::OpenMP_CXX PROPERTIES
-        INTERFACE_INCLUDE_DIRECTORIES "${_rad_omp_inc}")
+        INTERFACE_INCLUDE_DIRECTORIES "$<$<COMPILE_LANGUAGE:C,CXX,HIP>:${_rad_omp_inc}>")
     endif()
     # Try to find libomp.dll beside the found libomp.lib for runtime staging.
     if(NOT RAD_WIN_LIBOMP_DLL)
@@ -84,9 +85,10 @@ function(rad_win_find_openmp)
     set_target_properties(OpenMP::OpenMP_CXX PROPERTIES
       IMPORTED_LOCATION "${_rad_omp_lib}"
       INTERFACE_COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CXX>:-fopenmp>")
+    # Language-gate to C/CXX/HIP so nvcc (-ccbin cl.exe) never sees Clang's resource dir (vadefs.h #include_next).
     if(_rad_omp_inc)
       set_target_properties(OpenMP::OpenMP_CXX PROPERTIES
-        INTERFACE_INCLUDE_DIRECTORIES "${_rad_omp_inc}")
+        INTERFACE_INCLUDE_DIRECTORIES "$<$<COMPILE_LANGUAGE:C,CXX,HIP>:${_rad_omp_inc}>")
     endif()
     set(OpenMP_CXX_FOUND TRUE CACHE BOOL "Found VS LLVM OpenMP" FORCE)
     if(_rad_omp_dll)
