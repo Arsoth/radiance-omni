@@ -151,8 +151,8 @@ __global__ __launch_bounds__(kThreads) void logits_gemm_cols_kernel(
 //   a  [M][K]       bf16, `a_ld` elements a row (0 = K)
 //   w  [N][K]       bf16, tight
 //   c  [M][N]       f32,  `c_ld` elements a row (0 = N)
-extern "C" int r3dh_logits_gemm_bf16(long a, long w, long c, int M, int K, int N,
-                                    int a_ld, int c_ld, long stream) {
+extern "C" int r3dh_logits_gemm_bf16(int64_t a, int64_t w, int64_t c, int M, int K, int N,
+                                    int a_ld, int c_ld, int64_t stream) {
     if (!a || !w || !c) return -1;
     if (M <= 0 || K <= 0 || N <= 0) return -2;
     if (K % (int)kLgVec) return -3;      // a thread owns eight columns; see the kernel
@@ -165,8 +165,8 @@ extern "C" int r3dh_logits_gemm_bf16(long a, long w, long c, int M, int K, int N
 }
 
 // The column form; n_embd must be 4096 and an activation row whole 16 bytes.
-extern "C" int r3dh_logits_gemm_bf16_cols(long a, long w, long c, int M, int K, int N, int a_ld,
-                                         int c_ld, long stream) {
+extern "C" int r3dh_logits_gemm_bf16_cols(int64_t a, int64_t w, int64_t c, int M, int K, int N, int a_ld,
+                                         int c_ld, int64_t stream) {
     if (!a || !w || !c) return -1;
     if (M <= 0 || N <= 0) return -2;
     if (!a_ld) a_ld = K;
@@ -213,7 +213,7 @@ extern "C" int r3dh_rad_logits_gemm(const RadArgs* a, RadStream s) {
 
     return r3dh_logits_gemm_bf16(r3dh_addr(x), r3dh_addr(w), r3dh_addr(y), (int)M, (int)n_embd,
                                 (int)n_vocab, (int)x_ld, (int)y_ld,
-                                (long)(uintptr_t)s) == 0 ? RAD_OK : RAD_E_DEVICE;
+                                (int64_t)(uintptr_t)s) == 0 ? RAD_OK : RAD_E_DEVICE;
 }
 
 /* logits_gemm_bf16_cols: the operands and checks above, then the column form at the n_embd of its
@@ -241,5 +241,5 @@ extern "C" int r3dh_rad_logits_gemm_cols(const RadArgs* a, RadStream s) {
         return R3DH_NO(RAD_E_ALIGN);
     return r3dh_logits_gemm_bf16_cols(r3dh_addr(x), r3dh_addr(w), r3dh_addr(y), (int)M, (int)n_embd,
                                       (int)n_vocab, (int)x_ld, (int)y_ld,
-                                      (long)(uintptr_t)s) == 0 ? RAD_OK : RAD_E_DEVICE;
+                                      (int64_t)(uintptr_t)s) == 0 ? RAD_OK : RAD_E_DEVICE;
 }

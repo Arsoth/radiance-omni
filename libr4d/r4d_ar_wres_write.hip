@@ -39,10 +39,10 @@ struct ArWresKargs {
   unsigned short* s_buf;
   long long*      gate;
   unsigned int*   gate_ctr;
-  long            sld;
-  long            wst;
-  long            rst;
-  long            stage;
+  int64_t            sld;
+  int64_t            wst;
+  int64_t            rst;
+  int64_t            stage;
   int             n16;
   int             n;
   int             ns;
@@ -352,7 +352,7 @@ __device__ __forceinline__ r4d_u32x4 ar_wres_update_stream(
 }
 
 __device__ __forceinline__ void ar_wres_word_lds(
-    unsigned short* __restrict__ s_buf, int row, int i0, int n, int ns, long sld,
+    unsigned short* __restrict__ s_buf, int row, int i0, int n, int ns, int64_t sld,
     const r4d_u32x4& u_word, const float s_cf[2][R4D_ARWRES_MAX]) {
   const float uv[8] = {
     bf16w_lo(u_word[0]), bf16w_hi(u_word[0]),
@@ -360,18 +360,18 @@ __device__ __forceinline__ void ar_wres_word_lds(
     bf16w_lo(u_word[2]), bf16w_hi(u_word[2]),
     bf16w_lo(u_word[3]), bf16w_hi(u_word[3])
   };
-  unsigned short* const srow = s_buf + (long)row * sld + i0;
+  unsigned short* const srow = s_buf + (int64_t)row * sld + i0;
   if (ns == 3) {
     r4d_u32x4* const p0 = reinterpret_cast<r4d_u32x4*>(srow);
-    r4d_u32x4* const p1 = reinterpret_cast<r4d_u32x4*>(srow + (long)n);
-    r4d_u32x4* const p2 = reinterpret_cast<r4d_u32x4*>(srow + 2L * (long)n);
+    r4d_u32x4* const p1 = reinterpret_cast<r4d_u32x4*>(srow + (int64_t)n);
+    r4d_u32x4* const p2 = reinterpret_cast<r4d_u32x4*>(srow + 2LL * (int64_t)n);
     const r4d_u32x4 s0 = *p0, s1 = *p1, s2 = *p2;
     *p0 = ar_wres_update_stream(uv, s0, s_cf[1][0], s_cf[0][0]);
     *p1 = ar_wres_update_stream(uv, s1, s_cf[1][1], s_cf[0][1]);
     *p2 = ar_wres_update_stream(uv, s2, s_cf[1][2], s_cf[0][2]);
   } else {
     for (int k = 0; k < ns; ++k) {
-      r4d_u32x4* const sp = reinterpret_cast<r4d_u32x4*>(srow + (long)k * n);
+      r4d_u32x4* const sp = reinterpret_cast<r4d_u32x4*>(srow + (int64_t)k * n);
       *sp = ar_wres_update_stream(uv, *sp, s_cf[1][k], s_cf[0][k]);
     }
   }
@@ -460,12 +460,12 @@ __global__ __launch_bounds__(1024) void r4d_ar_wres_write_reg_kernel(ArWresKargs
               atomicAdd(&par[j], 1u);
           }
           if (live && Kp->ns <= 3) {
-            const unsigned short* const srow = Kp->s_buf + (long)row * Kp->sld + i0;
-            const long stride_n = (long)Kp->n;
+            const unsigned short* const srow = Kp->s_buf + (int64_t)row * Kp->sld + i0;
+            const int64_t stride_n = (int64_t)Kp->n;
             const int ns = Kp->ns;
             if (ns > 0) sp0 = *reinterpret_cast<const r4d_u32x4*>(srow);
             if (ns > 1) sp1 = *reinterpret_cast<const r4d_u32x4*>(srow + stride_n);
-            if (ns > 2) sp2 = *reinterpret_cast<const r4d_u32x4*>(srow + 2L * stride_n);
+            if (ns > 2) sp2 = *reinterpret_cast<const r4d_u32x4*>(srow + 2LL * stride_n);
           }
         },
         [&](unsigned int& hh) {
@@ -489,8 +489,8 @@ __global__ __launch_bounds__(1024) void r4d_ar_wres_write_reg_kernel(ArWresKargs
         bf16w_lo(r[2]), bf16w_hi(r[2]),
         bf16w_lo(r[3]), bf16w_hi(r[3])
       };
-      unsigned short* const srow = Ke->s_buf + (long)row * Ke->sld + i0;
-      const long stride_n = (long)Ke->n;
+      unsigned short* const srow = Ke->s_buf + (int64_t)row * Ke->sld + i0;
+      const int64_t stride_n = (int64_t)Ke->n;
       if (ns > 0)
         *reinterpret_cast<r4d_u32x4*>(srow) =
             ar_wres_update_stream(uv, sp0, s_cf[1][0], s_cf[0][0]);
@@ -498,7 +498,7 @@ __global__ __launch_bounds__(1024) void r4d_ar_wres_write_reg_kernel(ArWresKargs
         *reinterpret_cast<r4d_u32x4*>(srow + stride_n) =
             ar_wres_update_stream(uv, sp1, s_cf[1][1], s_cf[0][1]);
       if (ns > 2)
-        *reinterpret_cast<r4d_u32x4*>(srow + 2L * stride_n) =
+        *reinterpret_cast<r4d_u32x4*>(srow + 2LL * stride_n) =
             ar_wres_update_stream(uv, sp2, s_cf[1][2], s_cf[0][2]);
     } else {
       ar_wres_word_lds(Ke->s_buf, row, i0, Ke->n, ns, Ke->sld, r, s_cf);
@@ -548,7 +548,7 @@ __global__ __launch_bounds__(1024) void r4d_ar_wres_write_kernel(ArWresKargs K_a
         reinterpret_cast<const r4d_u32x4*>(Kh->my_base + (size_t)slot * Kh->slot_stride16);
     const r4d_u32x4* const u4 = reinterpret_cast<const r4d_u32x4*>(Kh->u4);
     const r4d_u32x4* const u2_4 = reinterpret_cast<const r4d_u32x4*>(Kh->u2_4);
-    const long md = r4d_archk_md(Kh->stage, Kh->my_base);
+    const int64_t md = r4d_archk_md(Kh->stage, Kh->my_base);
     const int drain = Kh->drain;
     if (drain == 4) {
       if (tid == 0) store_sys_rel(&Kh->peer_flags[b], sq);
@@ -760,7 +760,7 @@ __global__ __launch_bounds__(1024) void r4d_ar_wres_write_coded_staged_kernel(Ar
 static int g_ar_stages_pin = -1;
 static int ar_coded_stages(int n16, int nb, unsigned nbw, bool gather = false) {
   constexpr int  kStages = 8, kStagesG = 6;
-  constexpr long kMin16 = 4096L * 1024L / 16L, kMin16G = 6144L * 1024L / 16L;
+  constexpr int64_t kMin16 = 4096LL * 1024LL / 16LL, kMin16G = 6144LL * 1024LL / 16LL;
   static_assert(kStages <= R4D_ARC_STAGES_MAX && kStagesG <= R4D_ARC_STAGES_MAX,
                 "the staged form's parts fit its flag layout");
   int s;
@@ -772,24 +772,24 @@ static int ar_coded_stages(int n16, int nb, unsigned nbw, bool gather = false) {
     s = n16 >= kMin16 ? kStages : 0;
   }
   int S = s;
-  while (S > 1 && (long)nb * S > (long)nbw) --S;
+  while (S > 1 && (int64_t)nb * S > (int64_t)nbw) --S;
   return S >= 2 ? S : 0;
 }
 
 static int g_ar_form = -1;
 static int g_ar_late_push = 0;
-static bool ar_reg_form(int n16, int nb, int nt, long hc, long stage) {
+static bool ar_reg_form(int n16, int nb, int nt, int64_t hc, int64_t stage) {
   return g_ar_form != 0 && (n16 + nb - 1) / nb <= nt && hc <= R4D_ARHC_MAX && !stage;
 }
 
 }  // namespace
 
-void r4d_ar_wres_write(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
-                       long seq_ctrs, long slot_stride16, long u, long u2, long wl, long rl,
-                       long s_buf, long M, long n, long ns, long sld, long wbf16, long wst,
-                       long rbf16, long rst, double mf, long stream_i, long nblocks, long nthreads,
-                       long drain, long acq, long gate, long gate_ctr, long stage, long chain,
-                       long coded) {
+void r4d_ar_wres_write(int64_t peer_scratch, int64_t my_scratch, int64_t peer_flags, int64_t my_flags,
+                       int64_t seq_ctrs, int64_t slot_stride16, int64_t u, int64_t u2, int64_t wl, int64_t rl,
+                       int64_t s_buf, int64_t M, int64_t n, int64_t ns, int64_t sld, int64_t wbf16, int64_t wst,
+                       int64_t rbf16, int64_t rst, double mf, int64_t stream_i, int64_t nblocks, int64_t nthreads,
+                       int64_t drain, int64_t acq, int64_t gate, int64_t gate_ctr, int64_t stage, int64_t chain,
+                       int64_t coded) {
   hipStream_t st = (hipStream_t)stream_i;
   if (n <= 0 || M <= 0 || n % 8)
     throw std::runtime_error("ar_wres_write: n must be a positive multiple of 8");

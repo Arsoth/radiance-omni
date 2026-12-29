@@ -44,16 +44,16 @@ typedef __fp16 mx_v2hf __attribute__((ext_vector_type(2)));
 typedef halo_u32x4 mx_g16 __attribute__((aligned(1)));
 
 struct MxMeta {
-    long wstep[2], sstep[2];
+    int64_t wstep[2], sstep[2];
     int wrow[2], srow[2], n[2], k[2];
-    long ar, asr, yr, qsr;
+    int64_t ar, asr, yr, qsr;
     int T, Arows, N, K, experts, topk, sorted_a, parts;
     float limit, inv_limit;
     int relu2_round, ue8m0;
 };
 
-__device__ __forceinline__ const uint8_t* mx_entry(const void* base, long step, int e) {
-    return step ? (const uint8_t*)base + (long)e * step : ((const uint8_t* const*)base)[e];
+__device__ __forceinline__ const uint8_t* mx_entry(const void* base, int64_t step, int e) {
+    return step ? (const uint8_t*)base + (int64_t)e * step : ((const uint8_t* const*)base)[e];
 }
 
 __device__ __forceinline__ halo_u32x4 mx_ldg16(const uint8_t* p) {
@@ -90,7 +90,7 @@ __device__ __forceinline__ float mx_relu2c_f32(float y_f32, float limit, float i
 
 /* Quantize 32 values held across the 32 lanes of one wave into 32 E4M3 bytes + 1 f32 scale. */
 __device__ __forceinline__ void mx_quant32_wave_store(float v, uint8_t* __restrict__ q_out,
-                                                      float* __restrict__ qs, long row, int col0,
+                                                      float* __restrict__ qs, int64_t row, int col0,
                                                       int lane, const MxMeta& m) {
     float am = fabsf(v);
     am = fmaxf(am, halo_xor_lane<16>(am));
@@ -114,15 +114,15 @@ __device__ __forceinline__ void mx_zero_tail_fp8(uint8_t* __restrict__ q_out,
                                                  const MxMeta& m) {
     const int r0 = off[m.experts];
     if (r0 >= m.T) return;
-    const long total = (long)(m.T - r0) * BN;
-    for (long i = tid; i < total; i += Threads) {
+    const int64_t total = (int64_t)(m.T - r0) * BN;
+    for (int64_t i = tid; i < total; i += Threads) {
         const int n = col0 + (int)(i % BN);
-        if (n < m.N) q_out[(long)(r0 + (int)(i / BN)) * m.yr + n] = 0;
+        if (n < m.N) q_out[(int64_t)(r0 + (int)(i / BN)) * m.yr + n] = 0;
     }
-    const long s_total = (long)(m.T - r0) * (BN / 32);
-    for (long i = tid; i < s_total; i += Threads) {
+    const int64_t s_total = (int64_t)(m.T - r0) * (BN / 32);
+    for (int64_t i = tid; i < s_total; i += Threads) {
         const int g = (col0 >> 5) + (int)(i % (BN / 32));
-        if (g * 32 < m.N) qs[(long)(r0 + (int)(i / (BN / 32))) * m.qsr + g] = 1.0f;
+        if (g * 32 < m.N) qs[(int64_t)(r0 + (int)(i / (BN / 32))) * m.qsr + g] = 1.0f;
     }
 }
 
@@ -292,10 +292,10 @@ __device__ __forceinline__ void mx_zero_tail(uint16_t* __restrict__ y,
                                              const MxMeta& m) {
     const int r0 = off[m.experts];
     if (r0 >= m.T) return;
-    const long total = (long)(m.T - r0) * BN;
-    for (long i = tid; i < total; i += Threads) {
+    const int64_t total = (int64_t)(m.T - r0) * BN;
+    for (int64_t i = tid; i < total; i += Threads) {
         const int n = col0 + (int)(i % BN);
-        if (n < m.N) y[(long)(r0 + (int)(i / BN)) * m.yr + n] = 0;
+        if (n < m.N) y[(int64_t)(r0 + (int)(i / BN)) * m.yr + n] = 0;
     }
 }
 
@@ -380,8 +380,8 @@ __global__ __launch_bounds__(NW * 32) void mx_moe_decode_kernel(
         const int within = col_in[ci] ? n % fy : 0;
         cok[ci] = col_in[ci] && within < fc;
         const int wn = cok[ci] ? (part * fc + within) : 0;
-        wrow[ci] = wbase + (long)wn * m.wrow[cls];
-        srow[ci] = sbase + (long)wn * m.srow[cls];
+        wrow[ci] = wbase + (int64_t)wn * m.wrow[cls];
+        srow[ci] = sbase + (int64_t)wn * m.srow[cls];
     }
 
     auto reduce_sub = [&](float v) __attribute__((always_inline)) -> float {
@@ -404,22 +404,22 @@ __global__ __launch_bounds__(NW * 32) void mx_moe_decode_kernel(
                 if (wave < kGroups32) {
                     const int g0 = col0 + wave * 32;
                     if (g0 < m.N) {
-                        q_out[(long)r * m.yr + g0 + lane] = 0;
-                        if (lane == 0) qs_out[(long)r * m.qsr + (g0 >> 5)] = 1.0f;
+                        q_out[(int64_t)r * m.yr + g0 + lane] = 0;
+                        if (lane == 0) qs_out[(int64_t)r * m.qsr + (g0 >> 5)] = 1.0f;
                     }
                 }
             } else {
                 if (kl == 0) {
 #pragma unroll
                     for (int ci = 0; ci < kCols; ++ci)
-                        if (col_in[ci]) y[(long)r * m.yr + col_n[ci]] = 0;
+                        if (col_in[ci]) y[(int64_t)r * m.yr + col_n[ci]] = 0;
                 }
             }
             if (CH::on) halo_chain_done();
             return;
         }
-        const uint8_t* const ap = aq + (long)ar * m.ar;
-        const float* const asp = as + (long)ar * m.asr;
+        const uint8_t* const ap = aq + (int64_t)ar * m.ar;
+        const float* const asp = as + (int64_t)ar * m.asr;
 
         float acc[kCols] = { 0.0f, 0.0f };
 
@@ -498,7 +498,7 @@ __global__ __launch_bounds__(NW * 32) void mx_moe_decode_kernel(
                 if (g0 < m.N) {
                     const float v = mx_relu2c_f32(s_rel[0][wave * 32 + lane], m.limit, m.inv_limit,
                                                   m.relu2_round);
-                    mx_quant32_wave_store(v, q_out, qs_out, (long)r, g0, lane, m);
+                    mx_quant32_wave_store(v, q_out, qs_out, (int64_t)r, g0, lane, m);
                 }
             }
         } else {
@@ -506,7 +506,7 @@ __global__ __launch_bounds__(NW * 32) void mx_moe_decode_kernel(
             for (int ci = 0; ci < kCols; ++ci) {
                 const float tot = reduce_sub(acc[ci]);
                 if (kl == 0 && col_in[ci]) {
-                    y[(long)r * m.yr + col_n[ci]] =
+                    y[(int64_t)r * m.yr + col_n[ci]] =
                         cok[ci] ? halo::f32_to_bf16(tot) : (uint16_t)0;
                 }
             }
@@ -535,8 +535,8 @@ __global__ __launch_bounds__(NW * 32) void mx_moe_decode_kernel(
                 }
             }
             ar[ri] = t;
-            ap[ri] = t >= 0 ? (aq + (long)t * m.ar) : nullptr;
-            asp[ri] = t >= 0 ? (as + (long)t * m.asr) : nullptr;
+            ap[ri] = t >= 0 ? (aq + (int64_t)t * m.ar) : nullptr;
+            asp[ri] = t >= 0 ? (as + (int64_t)t * m.asr) : nullptr;
             if (t >= 0) any_valid = true;
         }
         if (!any_valid) {
@@ -546,7 +546,7 @@ __global__ __launch_bounds__(NW * 32) void mx_moe_decode_kernel(
                     const int hg = idx - ri * kGroups32;
                     const int g0 = col0 + hg * 32;
                     if (g0 < m.N) {
-                        const long row = (long)(r0 + ri);
+                        const int64_t row = (int64_t)(r0 + ri);
                         q_out[row * m.yr + g0 + lane] = 0;
                         if (lane == 0) qs_out[row * m.qsr + (g0 >> 5)] = 1.0f;
                     }
@@ -556,7 +556,7 @@ __global__ __launch_bounds__(NW * 32) void mx_moe_decode_kernel(
                     for (int ri = 0; ri < nr; ++ri) {
 #pragma unroll
                         for (int ci = 0; ci < kCols; ++ci)
-                            if (col_in[ci]) y[(long)(r0 + ri) * m.yr + col_n[ci]] = 0;
+                            if (col_in[ci]) y[(int64_t)(r0 + ri) * m.yr + col_n[ci]] = 0;
                     }
                 }
             }
@@ -635,7 +635,7 @@ __global__ __launch_bounds__(NW * 32) void mx_moe_decode_kernel(
                 if (g0 < m.N) {
                     const float v = mx_relu2c_f32(s_rel[ri][hg * 32 + lane], m.limit, m.inv_limit,
                                                   m.relu2_round);
-                    mx_quant32_wave_store(v, q_out, qs_out, (long)(r0 + ri), g0, lane, m);
+                    mx_quant32_wave_store(v, q_out, qs_out, (int64_t)(r0 + ri), g0, lane, m);
                 }
             }
             if (r0 + MR < hi) lds_barrier();
@@ -646,7 +646,7 @@ __global__ __launch_bounds__(NW * 32) void mx_moe_decode_kernel(
                 for (int ri = 0; ri < MR; ++ri) {
                     const float tot = reduce_sub(acc[ci][ri]);
                     if (kl == 0 && ri < nr && col_in[ci]) {
-                        y[(long)(r0 + ri) * m.yr + col_n[ci]] =
+                        y[(int64_t)(r0 + ri) * m.yr + col_n[ci]] =
                             (cok[ci] && ar[ri] >= 0) ? halo::f32_to_bf16(tot) : (uint16_t)0;
                     }
                 }
@@ -749,8 +749,8 @@ __global__ __launch_bounds__(256) void mx_moe_decode_w1_lds_kernel(
         const int within = col_in[ci] ? n % fy : 0;
         cok[ci] = col_in[ci] && within < fc;
         const int wn = cok[ci] ? (part * fc + within) : 0;
-        wrow[ci] = wbase + (long)wn * m.wrow[cls];
-        srow[ci] = sbase + (long)wn * m.srow[cls];
+        wrow[ci] = wbase + (int64_t)wn * m.wrow[cls];
+        srow[ci] = sbase + (int64_t)wn * m.srow[cls];
     }
 
     for (int r0 = lo; r0 < hi; r0 += MR) {
@@ -778,7 +778,7 @@ __global__ __launch_bounds__(256) void mx_moe_decode_w1_lds_kernel(
                     const int hg = wave & 1;
                     const int g0 = col0 + hg * 32;
                     if (g0 < m.N) {
-                        const long row = (long)(r0 + ri);
+                        const int64_t row = (int64_t)(r0 + ri);
                         q_out[row * m.yr + g0 + lane] = 0;
                         if (lane == 0) qs_out[row * m.qsr + (g0 >> 5)] = 1.0f;
                     }
@@ -788,7 +788,7 @@ __global__ __launch_bounds__(256) void mx_moe_decode_w1_lds_kernel(
                     for (int ri = 0; ri < nr; ++ri) {
 #pragma unroll
                         for (int ci = 0; ci < kCols; ++ci)
-                            if (col_in[ci]) y[(long)(r0 + ri) * m.yr + col_n[ci]] = 0;
+                            if (col_in[ci]) y[(int64_t)(r0 + ri) * m.yr + col_n[ci]] = 0;
                     }
                 }
             }
@@ -801,7 +801,7 @@ __global__ __launch_bounds__(256) void mx_moe_decode_w1_lds_kernel(
             const int ri = tid / ng;
             const int g = tid - ri * ng;
             if (ar[ri] >= 0) {
-                const uint8_t* const ap = aq + (long)ar[ri] * m.ar + g * 32;
+                const uint8_t* const ap = aq + (int64_t)ar[ri] * m.ar + g * 32;
                 const halo_u32x4 a0 = mx_ldg16(ap);
                 const halo_u32x4 a1 = mx_ldg16(ap + 16);
                 uint4* const dst = &smem.act.ah[ri][g * kGrpVecs];
@@ -818,7 +818,7 @@ __global__ __launch_bounds__(256) void mx_moe_decode_w1_lds_kernel(
                 mx_e4m3x4_to_f16x4(a1[2], u0, u1);
                 mx_e4m3x4_to_f16x4(a1[3], u2, u3);
                 dst[3] = make_uint4(u0, u1, u2, u3);
-                smem.act.as[ri][g] = as[(long)ar[ri] * m.asr + (AGroup == 32 ? g : (g >> 2))];
+                smem.act.as[ri][g] = as[(int64_t)ar[ri] * m.asr + (AGroup == 32 ? g : (g >> 2))];
             }
         }
 
@@ -915,7 +915,7 @@ __global__ __launch_bounds__(256) void mx_moe_decode_w1_lds_kernel(
                     if (g0 < m.N) {
                         const float v = mx_relu2c_f32(smem.rel[0][wave * 32 + lane], m.limit,
                                                       m.inv_limit, m.relu2_round);
-                        mx_quant32_wave_store(v, q_out, qs_out, (long)r0, g0, lane, m);
+                        mx_quant32_wave_store(v, q_out, qs_out, (int64_t)r0, g0, lane, m);
                     }
                 }
             } else {
@@ -923,7 +923,7 @@ __global__ __launch_bounds__(256) void mx_moe_decode_w1_lds_kernel(
                 for (int ci = 0; ci < kCols; ++ci) {
                     const float tot = mx_sub8_sum(acc[ci]);
                     if (kl == 0 && col_in[ci]) {
-                        y[(long)r0 * m.yr + col_n[ci]] =
+                        y[(int64_t)r0 * m.yr + col_n[ci]] =
                             cok[ci] ? halo::f32_to_bf16(tot) : (uint16_t)0;
                     }
                 }
@@ -1031,7 +1031,7 @@ __global__ __launch_bounds__(256) void mx_moe_decode_w1_lds_kernel(
                 if (g0 < m.N) {
                     const float v = mx_relu2c_f32(smem.rel[ri][hg * 32 + lane], m.limit,
                                                   m.inv_limit, m.relu2_round);
-                    mx_quant32_wave_store(v, q_out, qs_out, (long)(r0 + ri), g0, lane, m);
+                    mx_quant32_wave_store(v, q_out, qs_out, (int64_t)(r0 + ri), g0, lane, m);
                 }
             }
         } else {
@@ -1041,7 +1041,7 @@ __global__ __launch_bounds__(256) void mx_moe_decode_w1_lds_kernel(
                 for (int ri = 0; ri < MR; ++ri) {
                     const float tot = mx_sub8_sum(acc[ci][ri]);
                     if (kl == 0 && ri < nr && col_in[ci]) {
-                        y[(long)(r0 + ri) * m.yr + col_n[ci]] =
+                        y[(int64_t)(r0 + ri) * m.yr + col_n[ci]] =
                             (cok[ci] && ar[ri] >= 0) ? halo::f32_to_bf16(tot) : (uint16_t)0;
                     }
                 }
@@ -1144,14 +1144,14 @@ __global__ __launch_bounds__((BM == 64 ? 256 : 128), (BM == 64 ? 2 : 4)) void mx
         const int nc = col0 + i * 32 + w_r0;
         const bool ok_c = (nc < m.N) && ((nc % fy) < fc);
         const int wn_c = ok_c ? ((nc / fy) * fc + (nc % fy)) : 0;
-        wrow_ld[i] = wbase + (long)wn_c * m.wrow[cls] + w_g * 16;
+        wrow_ld[i] = wbase + (int64_t)wn_c * m.wrow[cls] + w_g * 16;
     }
     const uint8_t* srow_ld = nullptr;
     if (tid < MX_WMMA_BN) {
         const int nc = col0 + tid;
         const bool ok_c = (nc < m.N) && ((nc % fy) < fc);
         const int wn_c = ok_c ? ((nc / fy) * fc + (nc % fy)) : 0;
-        srow_ld = sbase + (long)wn_c * m.srow[cls];
+        srow_ld = sbase + (int64_t)wn_c * m.srow[cls];
     }
 
     /* Cooperative A loader indices: 8 lanes/row read 128 contiguous bytes along K. */
@@ -1191,8 +1191,8 @@ __global__ __launch_bounds__((BM == 64 ? 256 : 128), (BM == 64 ? 2 : 4)) void mx
 
         const int ar_a0 = s_ar[a_r0];
         const int ar_a1 = has_hi ? s_ar[kAHalf + a_r0] : -1;
-        const uint8_t* const ap_ld0 = ar_a0 >= 0 ? (aq + (long)ar_a0 * m.ar + a_c8 * 16) : nullptr;
-        const uint8_t* const ap_ld1 = ar_a1 >= 0 ? (aq + (long)ar_a1 * m.ar + a_c8 * 16) : nullptr;
+        const uint8_t* const ap_ld0 = ar_a0 >= 0 ? (aq + (int64_t)ar_a0 * m.ar + a_c8 * 16) : nullptr;
+        const uint8_t* const ap_ld1 = ar_a1 >= 0 ? (aq + (int64_t)ar_a1 * m.ar + a_c8 * 16) : nullptr;
         const int ar_as = s_ar[as_r];
 
         auto load_k = [&](int kb, KStage& ks) __attribute__((always_inline)) {
@@ -1204,9 +1204,9 @@ __global__ __launch_bounds__((BM == 64 ? 256 : 128), (BM == 64 ? 2 : 4)) void mx
             ks.a[0] = ap_ld0 ? mx_ldg16(ap_ld0 + kb) : halo_u32x4{ 0, 0, 0, 0 };
             ks.a[1] = (has_hi && ap_ld1) ? mx_ldg16(ap_ld1 + kb) : halo_u32x4{ 0, 0, 0, 0 };
             if constexpr (AGroup == 32) {
-                ks.as_v = (ar_as >= 0) ? as[(long)ar_as * m.asr + (kb >> 5) + as_g] : 1.0f;
+                ks.as_v = (ar_as >= 0) ? as[(int64_t)ar_as * m.asr + (kb >> 5) + as_g] : 1.0f;
             } else {
-                ks.as_v = (tid < BM && s_ar[tid] >= 0) ? as[(long)s_ar[tid] * m.asr + (kb >> 7)]
+                ks.as_v = (tid < BM && s_ar[tid] >= 0) ? as[(int64_t)s_ar[tid] * m.asr + (kb >> 7)]
                                                        : 1.0f;
             }
         };
@@ -1381,7 +1381,7 @@ __global__ __launch_bounds__((BM == 64 ? 256 : 128), (BM == 64 ? 2 : 4)) void mx
                 if (gc < m.N) {
                     const float v = mx_relu2c_f32(smem.out[lr][gp * 32 + lane], m.limit,
                                                   m.inv_limit, m.relu2_round);
-                    mx_quant32_wave_store(v, q_out, qs_out, (long)(r0 + lr), gc, lane, m);
+                    mx_quant32_wave_store(v, q_out, qs_out, (int64_t)(r0 + lr), gc, lane, m);
                 }
             }
             if (r0 + BM < hi) lds_barrier();
@@ -1391,11 +1391,11 @@ __global__ __launch_bounds__((BM == 64 ? 256 : 128), (BM == 64 ? 2 : 4)) void mx
                 for (int ee = 0; ee < 8; ++ee) {
                     const int lr = r_wave + 2 * ee + h;
                     if (lr < nr && col_in) {
-                        y[(long)(r0 + lr) * m.yr + n] =
+                        y[(int64_t)(r0 + lr) * m.yr + n] =
                             (cok && s_ar[lr] >= 0) ? halo::f32_to_bf16(total0[ee]) : (uint16_t)0;
                     }
                     if (w_has_m1 && lr + 16 < nr && col_in) {
-                        y[(long)(r0 + lr + 16) * m.yr + n] =
+                        y[(int64_t)(r0 + lr + 16) * m.yr + n] =
                             (cok && s_ar[lr + 16] >= 0) ? halo::f32_to_bf16(total1[ee])
                                                         : (uint16_t)0;
                     }
@@ -1408,8 +1408,8 @@ __global__ __launch_bounds__((BM == 64 ? 256 : 128), (BM == 64 ? 2 : 4)) void mx
     if (CH::on) halo_chain_done();
 }
 
-int mx_table(const RadTensor* t, uint32_t dtype, int bits, long experts, long n, long k,
-             long* step, int* row) {
+int mx_table(const RadTensor* t, uint32_t dtype, int bits, int64_t experts, int64_t n, int64_t k,
+             int64_t* step, int* row) {
     if (!t || !t->data || t->rank != 3 || t->dtype != dtype || t->shape[0] < experts ||
         t->shape[1] != n || t->shape[2] != k || t->stride[2] != 1 || t->stride[1] < k ||
         (t->stride[1] * bits) % 8 || t->stride[1] * bits / 8 > INT_MAX)
@@ -1430,10 +1430,10 @@ int mx_body(const RadArgs* a, RadStream stream) {
     const RadTensor* y = rad_arg_in(a, 8);
     if (!aq || !as || !sorted || !off || !y) return HALO_NO(RAD_E_INVAL);
     MxMeta m{};
-    const long n0 = halo_geti_or(a, "N", 0), k0 = halo_geti_or(a, "K", 0);
-    const long nn[2] = { n0, halo_geti_or(a, "N_odd", n0) },
+    const int64_t n0 = halo_geti_or(a, "N", 0), k0 = halo_geti_or(a, "K", 0);
+    const int64_t nn[2] = { n0, halo_geti_or(a, "N_odd", n0) },
                kk[2] = { k0, halo_geti_or(a, "K_odd", k0) };
-    const long ne = halo_geti_or(a, "n_expert", 0), top = halo_geti_or(a, "top_k", 0),
+    const int64_t ne = halo_geti_or(a, "n_expert", 0), top = halo_geti_or(a, "top_k", 0),
                parts = halo_geti_or(a, "parts", 1);
     if (ne < 2 || ne > 512 || top < 1 || top > ne || parts < 1 || parts > INT_MAX ||
         halo_geti_or(a, "group", 0) != 128)
@@ -1459,9 +1459,9 @@ int mx_body(const RadArgs* a, RadStream stream) {
     if (aq->dtype != RAD_F8E4M3 || as->dtype != RAD_F32 || y->dtype != RAD_BF16 ||
         sorted->dtype != RAD_I32 || off->dtype != RAD_I32)
         return HALO_NO(RAD_E_DTYPE);
-    const long a_group = halo_geti_or(a, "a_group", 128);
+    const int64_t a_group = halo_geti_or(a, "a_group", 128);
     if (a_group != 128 && a_group != 32) return HALO_NO(RAD_E_SHAPE);
-    const long as_cols = m.K / a_group;
+    const int64_t as_cols = m.K / a_group;
     if (aq->rank != 2 || aq->shape[0] > INT_MAX || aq->shape[1] != m.K || aq->stride[1] != 1 ||
         aq->stride[0] < m.K || as->rank != 2 || as->shape[0] != aq->shape[0] ||
         as->shape[1] != as_cols || as->stride[1] != 1 || as->stride[0] < as_cols ||
@@ -1492,9 +1492,9 @@ int mx_body(const RadArgs* a, RadStream stream) {
         const int exp_rows = std::min(m.experts, m.T);
         const bool wide_lds = (m.N >= 2048 && m.K <= 1024);
         if (wide_lds) {
-            const long gx = ((long)m.N + 63) / 64;
-            const long gy = (long)exp_rows + 1;
-            if (gx < 1 || gx > 2147483647L || gy < 1 || gy > 65535L) return HALO_NO(RAD_E_SHAPE);
+            const int64_t gx = ((int64_t)m.N + 63) / 64;
+            const int64_t gy = (int64_t)exp_rows + 1;
+            if (gx < 1 || gx > 2147483647LL || gy < 1 || gy > 65535LL) return HALO_NO(RAD_E_SHAPE);
             const dim3 grid((unsigned)gx, (unsigned)gy);
 #define HALO_MX_W1(AG)                                                                             \
     return HALO_EMIT(                                                                              \
@@ -1510,9 +1510,9 @@ int mx_body(const RadArgs* a, RadStream stream) {
         }
         const bool narrow_n = (m.N <= 1024);
         const int bn = narrow_n ? 16 : 32;
-        const long gx = ((long)m.N + bn - 1) / bn;
-        const long gy = (long)exp_rows + 1;
-        if (gx < 1 || gx > 2147483647L || gy < 1 || gy > 65535L) return HALO_NO(RAD_E_SHAPE);
+        const int64_t gx = ((int64_t)m.N + bn - 1) / bn;
+        const int64_t gy = (int64_t)exp_rows + 1;
+        if (gx < 1 || gx > 2147483647LL || gy < 1 || gy > 65535LL) return HALO_NO(RAD_E_SHAPE);
         const dim3 grid((unsigned)gx, (unsigned)gy);
 #define HALO_MX_DEC(AG, BN_, KL_)                                                                  \
     return HALO_EMIT(                                                                              \
@@ -1532,9 +1532,9 @@ int mx_body(const RadArgs* a, RadStream stream) {
 #undef HALO_MX_DEC
     }
 
-    const long gx = ((long)m.N + MX_WMMA_BN - 1) / MX_WMMA_BN;
-    const long gy = (long)m.experts + 1;
-    if (gx < 1 || gx > 2147483647L || gy < 1 || gy > 65535L) return HALO_NO(RAD_E_SHAPE);
+    const int64_t gx = ((int64_t)m.N + MX_WMMA_BN - 1) / MX_WMMA_BN;
+    const int64_t gy = (int64_t)m.experts + 1;
+    if (gx < 1 || gx > 2147483647LL || gy < 1 || gy > 65535LL) return HALO_NO(RAD_E_SHAPE);
     const dim3 grid((unsigned)gx, (unsigned)gy);
     const bool use_bm64 = (m.T > 20 * m.experts && m.N <= 1024);
 #define HALO_MX_WMMA(AG, BM_)                                                                      \
@@ -1565,15 +1565,15 @@ int mx_body_relu2_fp8(const RadArgs* a, RadStream stream) {
     const RadTensor* qs = rad_arg_in(a, 9);
     if (!aq || !as || !sorted || !off || !q || !qs) return HALO_NO(RAD_E_INVAL);
     MxMeta m{};
-    const long n0 = halo_geti_or(a, "N", 0), k0 = halo_geti_or(a, "K", 0);
-    const long nn[2] = { n0, halo_geti_or(a, "N_odd", n0) },
+    const int64_t n0 = halo_geti_or(a, "N", 0), k0 = halo_geti_or(a, "K", 0);
+    const int64_t nn[2] = { n0, halo_geti_or(a, "N_odd", n0) },
                kk[2] = { k0, halo_geti_or(a, "K_odd", k0) };
-    const long ne = halo_geti_or(a, "n_expert", 0), top = halo_geti_or(a, "top_k", 0),
+    const int64_t ne = halo_geti_or(a, "n_expert", 0), top = halo_geti_or(a, "top_k", 0),
                parts = halo_geti_or(a, "parts", 1);
     if (ne < 2 || ne > 512 || top < 1 || top > ne || parts != 1 ||
         halo_geti_or(a, "group", 0) != 128)
         return HALO_NO(RAD_E_SHAPE);
-    const long a_group = halo_geti_or(a, "a_group", 128);
+    const int64_t a_group = halo_geti_or(a, "a_group", 128);
     if (a_group != 128 && a_group != 32) return HALO_NO(RAD_E_SHAPE);
     if (halo_geti_or(a, "out_group", 32) != 32) return HALO_NO(RAD_E_SHAPE);
     const double limit = halo_getf(a, "limit", 0.0);
@@ -1609,7 +1609,7 @@ int mx_body_relu2_fp8(const RadArgs* a, RadStream stream) {
     if (aq->dtype != RAD_F8E4M3 || as->dtype != RAD_F32 || q->dtype != RAD_F8E4M3 ||
         qs->dtype != RAD_F32 || sorted->dtype != RAD_I32 || off->dtype != RAD_I32)
         return HALO_NO(RAD_E_DTYPE);
-    const long as_cols = m.K / a_group;
+    const int64_t as_cols = m.K / a_group;
     if (aq->rank != 2 || aq->shape[0] > INT_MAX || aq->shape[1] != m.K || aq->stride[1] != 1 ||
         aq->stride[0] < m.K || as->rank != 2 || as->shape[0] != aq->shape[0] ||
         as->shape[1] != as_cols || as->stride[1] != 1 || as->stride[0] < as_cols ||
@@ -1639,9 +1639,9 @@ int mx_body_relu2_fp8(const RadArgs* a, RadStream stream) {
         const int exp_rows = std::min(m.experts, m.T);
         const bool wide_lds = (m.N >= 2048 && m.K <= 1024);
         if (wide_lds) {
-            const long gx = ((long)m.N + 63) / 64;
-            const long gy = (long)exp_rows + 1;
-            if (gx < 1 || gx > 2147483647L || gy < 1 || gy > 65535L) return HALO_NO(RAD_E_SHAPE);
+            const int64_t gx = ((int64_t)m.N + 63) / 64;
+            const int64_t gy = (int64_t)exp_rows + 1;
+            if (gx < 1 || gx > 2147483647LL || gy < 1 || gy > 65535LL) return HALO_NO(RAD_E_SHAPE);
             const dim3 grid((unsigned)gx, (unsigned)gy);
 #define HALO_MX_W1_R(AG)                                                                           \
     return HALO_EMIT(                                                                              \
@@ -1655,9 +1655,9 @@ int mx_body_relu2_fp8(const RadArgs* a, RadStream stream) {
             HALO_MX_W1_R(128);
 #undef HALO_MX_W1_R
         }
-        const long gx = ((long)m.N + 31) / 32;
-        const long gy = (long)exp_rows + 1;
-        if (gx < 1 || gx > 2147483647L || gy < 1 || gy > 65535L) return HALO_NO(RAD_E_SHAPE);
+        const int64_t gx = ((int64_t)m.N + 31) / 32;
+        const int64_t gy = (int64_t)exp_rows + 1;
+        if (gx < 1 || gx > 2147483647LL || gy < 1 || gy > 65535LL) return HALO_NO(RAD_E_SHAPE);
         const dim3 grid((unsigned)gx, (unsigned)gy);
 #define HALO_MX_DEC_R(AG)                                                                          \
     return HALO_EMIT(                                                                              \
@@ -1672,9 +1672,9 @@ int mx_body_relu2_fp8(const RadArgs* a, RadStream stream) {
 #undef HALO_MX_DEC_R
     }
 
-    const long gx = ((long)m.N + MX_WMMA_BN - 1) / MX_WMMA_BN;
-    const long gy = (long)m.experts + 1;
-    if (gx < 1 || gx > 2147483647L || gy < 1 || gy > 65535L) return HALO_NO(RAD_E_SHAPE);
+    const int64_t gx = ((int64_t)m.N + MX_WMMA_BN - 1) / MX_WMMA_BN;
+    const int64_t gy = (int64_t)m.experts + 1;
+    if (gx < 1 || gx > 2147483647LL || gy < 1 || gy > 65535LL) return HALO_NO(RAD_E_SHAPE);
     const dim3 grid((unsigned)gx, (unsigned)gy);
 #define HALO_MX_WMMA_R(AG)                                                                         \
     return HALO_EMIT(                                                                              \

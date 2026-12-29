@@ -16,5 +16,5 @@ struct HaloAr8Settings : RadGpuAr8Settings {};
 inline int  halo_ar8_auto_pieces(long long numel) { return rad_gpu_ar8_auto_pieces(numel); }
 inline int  halo_ar8_form_parse(const char* s) { return rad_gpu_ar8_form_parse(s); }
 inline bool halo_ar_shard_weights_parse(const char* s, int ws, int* w) { return rad_gpu_ar_shard_weights_parse(s, ws, w); }
-inline long halo_ar_shard_table(long n16, int ws, const int* w, long* off) { return rad_gpu_ar_shard_table(n16, ws, w, off); }
-inline long halo_ar_shard_max_bound(long n16, int ws, const int* w) { return rad_gpu_ar_shard_max_bound(n16, ws, w); }
+inline int64_t halo_ar_shard_table(int64_t n16, int ws, const int* w, int64_t* off) { return rad_gpu_ar_shard_table(n16, ws, w, off); }
+inline int64_t halo_ar_shard_max_bound(int64_t n16, int ws, const int* w) { return rad_gpu_ar_shard_max_bound(n16, ws, w); }

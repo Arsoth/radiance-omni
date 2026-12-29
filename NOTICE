@@ -569,8 +569,10 @@ adapt architectural patterns from the following Apache-2.0 projects
 - adamczhang/Brilliance (Apache-2.0): Clang GNU-driver Windows build
   strategy, `.def` + `/DELAYLOAD` virtual host import library pattern for
   zero-ABI-change plugins, `binmode.obj` / 8 MiB stack / UTF-8 manifest
-  configuration, and NTFS `FSCTL_SET_SPARSE` / `ReOpenFile(OVERLAPPED)`
-  portability patterns.
+  configuration, NTFS `FSCTL_SET_SPARSE` / `ReOpenFile(OVERLAPPED)`
+  portability patterns, and `gfx1201` PAL/SDMA/DXGI workaround findings.
 - matthewhale/radiance-2.10.1-windows (Apache-2.0): compact Win32
-  portability insights and Windows host I/O findings.
+  portability insights, Windows host I/O findings, Windows HIP Graph
+  warmup/null-stream fence-clear patterns, and Strix Halo VRAM carve-out
+  handling.
 

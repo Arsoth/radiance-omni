@@ -30,7 +30,7 @@ namespace {
 
 /* Strix Halo (gfx1151) has 40 CUs; cap chained grids at 6 waves/CU so waiting waves leave
  * headroom for the predecessor kernel. */
-constexpr long kChainMaxWaves = 240;
+constexpr int64_t kChainMaxWaves = 240;
 
 static inline bool is_bf16(const RadTensor* t)   { return t && t->dtype == (uint32_t)RAD_BF16; }
 static inline bool is_f32(const RadTensor* t)    { return t && t->dtype == (uint32_t)RAD_F32; }
@@ -159,18 +159,18 @@ __device__ __forceinline__ v8f dsa_acc_zero() {
 __device__ __forceinline__ void dsa_index_store_body(
     const uint8_t* __restrict__ k, const float* __restrict__ ks,
     const int32_t* __restrict__ sm, uint8_t* __restrict__ cache,
-    int M, int bs, long pages, long kp, long ksp, long smp, long cp, long ct) {
+    int M, int bs, int64_t pages, int64_t kp, int64_t ksp, int64_t smp, int64_t cp, int64_t ct) {
     const int lane = (int)threadIdx.x & 31;
     const int m    = (int)blockIdx.x * 4 + ((int)threadIdx.x >> 5);
     if (m >= M) return;
 
-    const int32_t  slot = __builtin_amdgcn_readfirstlane(dsa_vldg_i32(sm + (long)m * smp));
-    const uint32_t w    = bytes4(k + (long)m * kp + lane * 4);
-    const float    sc   = (lane == 0) ? dsa_vldg_f32(ks + (long)m * ksp) : 0.0f;
-    if (slot < 0 || (long)slot >= pages * bs) return;
+    const int32_t  slot = __builtin_amdgcn_readfirstlane(dsa_vldg_i32(sm + (int64_t)m * smp));
+    const uint32_t w    = bytes4(k + (int64_t)m * kp + lane * 4);
+    const float    sc   = (lane == 0) ? dsa_vldg_f32(ks + (int64_t)m * ksp) : 0.0f;
+    if (slot < 0 || (int64_t)slot >= pages * bs) return;
 
-    const long page = (long)(bs == 16 ? (slot >> 4) : (slot / bs));
-    const long off  = (long)(bs == 16 ? (slot & 15) : (slot % bs));
+    const int64_t page = (int64_t)(bs == 16 ? (slot >> 4) : (slot / bs));
+    const int64_t off  = (int64_t)(bs == 16 ? (slot & 15) : (slot % bs));
     uint8_t* dst    = cache + page * cp + off * ct;
     *(uint32_t*)(dst + lane * 4) = w;
     if (lane == 0) *(float*)(dst + 128) = sc;
@@ -180,7 +180,7 @@ template <class CH>
 __global__ __launch_bounds__(128) void dsa_index_store_kernel(
     const uint8_t* __restrict__ k, const float* __restrict__ ks,
     const int32_t* __restrict__ sm, uint8_t* __restrict__ cache,
-    int M, int bs, long pages, long kp, long ksp, long smp, long cp, long ct) {
+    int M, int bs, int64_t pages, int64_t kp, int64_t ksp, int64_t smp, int64_t cp, int64_t ct) {
     if (CH::on) halo_chain_wait();
     dsa_index_store_body(k, ks, sm, cache, M, bs, pages, kp, ksp, smp, cp, ct);
     if (CH::on) halo_chain_done();
@@ -227,15 +227,15 @@ template <bool ALIGNED>
 __device__ __forceinline__ void dsa_index_store_fused_body(
     const uint16_t* __restrict__ k, const int32_t* __restrict__ sm, uint8_t* __restrict__ cache,
     const uint16_t* __restrict__ gate_in, float* __restrict__ gate_out,
-    int M, int bs, int gate_cols, float eps, long pages, long kp, long smp, long cp, long ct,
-    long gip, long gop, bool has_norm_b,
+    int M, int bs, int gate_cols, float eps, int64_t pages, int64_t kp, int64_t smp, int64_t cp, int64_t ct,
+    int64_t gip, int64_t gop, bool has_norm_b,
     float w0, float w1, float w2, float w3, float b0, float b1, float b2, float b3) {
     const int lane = (int)threadIdx.x & 31;
     const int m    = (int)blockIdx.x * 4 + ((int)threadIdx.x >> 5);
     if (m >= M) return;
 
-    const int32_t slot = __builtin_amdgcn_readfirstlane(dsa_vldg_i32(sm + (long)m * smp));
-    const uint16_t* xp = k + (long)m * kp + lane * 4;
+    const int32_t slot = __builtin_amdgcn_readfirstlane(dsa_vldg_i32(sm + (int64_t)m * smp));
+    const uint16_t* xp = k + (int64_t)m * kp + lane * 4;
     float x0, x1, x2, x3;
     if constexpr (ALIGNED) {
         const dsa_u2 xw = dsa_ldg_u2(xp);
@@ -251,8 +251,8 @@ __device__ __forceinline__ void dsa_index_store_fused_body(
     }
 
     if (gate_in && gate_out) {
-        const uint16_t* gp = gate_in + (long)m * gip;
-        float* op          = gate_out + (long)m * gop;
+        const uint16_t* gp = gate_in + (int64_t)m * gip;
+        float* op          = gate_out + (int64_t)m * gop;
         if (gate_cols <= 32) {
             if (lane < gate_cols) dsa_stg_f32(op + lane, bf16w_lo(ldg_u16(gp + lane)));
         } else {
@@ -261,7 +261,7 @@ __device__ __forceinline__ void dsa_index_store_fused_body(
         }
     }
 
-    if (slot < 0 || (long)slot >= pages * bs) return;
+    if (slot < 0 || (int64_t)slot >= pages * bs) return;
 
     const float mean = halo_wave_sum((x0 + x1) + (x2 + x3)) * (1.0f / 128.0f);
     const float d0 = x0 - mean, d1 = x1 - mean, d2 = x2 - mean, d3 = x3 - mean;
@@ -292,8 +292,8 @@ __device__ __forceinline__ void dsa_index_store_fused_body(
     int pk = halo_fp8::cvt_pk_fp8_f32(dsa_clamp448(y0 * inv), dsa_clamp448(y1 * inv), 0, false);
     pk = halo_fp8::cvt_pk_fp8_f32(dsa_clamp448(y2 * inv), dsa_clamp448(y3 * inv), pk, true);
 
-    const long page = (long)(bs == 16 ? (slot >> 4) : (slot / bs));
-    const long off  = (long)(bs == 16 ? (slot & 15) : (slot % bs));
+    const int64_t page = (int64_t)(bs == 16 ? (slot >> 4) : (slot / bs));
+    const int64_t off  = (int64_t)(bs == 16 ? (slot & 15) : (slot % bs));
     uint8_t* dst    = cache + page * cp + off * ct;
     *(uint32_t*)(dst + lane * 4) = (uint32_t)pk;
     if (lane == 0) *(float*)(dst + 128) = sc;
@@ -304,8 +304,8 @@ __global__ __launch_bounds__(128) void dsa_index_store_fused_kernel(
     const uint16_t* __restrict__ k, const int32_t* __restrict__ sm, uint8_t* __restrict__ cache,
     const float* __restrict__ norm_w, const float* __restrict__ norm_b,
     const uint16_t* __restrict__ gate_in, float* __restrict__ gate_out,
-    int M, int bs, int gate_cols, float eps, long pages, long kp, long smp, long cp, long ct,
-    long gip, long gop) {
+    int M, int bs, int gate_cols, float eps, int64_t pages, int64_t kp, int64_t smp, int64_t cp, int64_t ct,
+    int64_t gip, int64_t gop) {
     const int lane = (int)threadIdx.x & 31;
     float w0, w1, w2, w3, b0, b1, b2, b3;
     dsa_load_norm_wb<ALIGNED>(norm_w, norm_b, lane, w0, w1, w2, w3, b0, b1, b2, b3);
@@ -322,7 +322,7 @@ __global__ __launch_bounds__(128) void dsa_index_store_fused_kernel(
 /* ====================================================================== dsa_token_score */
 
 struct TokenScoreMeta {
-    long qr, qh, qsr, qsc, gr, gc, kp, kt, btr, btc, cur, pos_s, op;
+    int64_t qr, qh, qsr, qsc, gr, gc, kp, kt, btr, btc, cur, pos_s, op;
     int  rows, cols, seqs, pages, bs, window, row0;
     float norm;
     int  h;       /* live heads; HEADS - h padding heads score zero */
@@ -332,10 +332,10 @@ struct TokenScoreMeta {
 template <class CH = HaloUnchained>
 __global__ __launch_bounds__(64) void dsa_rebase_cu_kernel(const int32_t* __restrict__ cu,
                                                             int32_t* __restrict__ out,
-                                                            long cs, long os, int n, int row0) {
+                                                            int64_t cs, int64_t os, int n, int row0) {
     if (CH::on) halo_chain_wait();
     for (int i = (int)threadIdx.x; i < n; i += (int)blockDim.x)
-        out[(long)i * os] = cu[(long)i * cs] - row0;
+        out[(int64_t)i * os] = cu[(int64_t)i * cs] - row0;
     if (CH::on) halo_chain_done();
 }
 
@@ -368,13 +368,13 @@ __global__ __launch_bounds__(HEADS * 2) void dsa_token_score_kernel(
         int s = -1;
         const int sr = m.row0 + r;
         for (int i = 0; i < m.seqs; ++i) {
-            if (sr >= cu[(long)i * m.cur] && sr < cu[(long)(i + 1) * m.cur]) {
+            if (sr >= cu[(int64_t)i * m.cur] && sr < cu[(int64_t)(i + 1) * m.cur]) {
                 s = i;
                 break;
             }
         }
         sh_seq = s;
-        const int p = (s >= 0) ? pos[(long)sr * m.pos_s] : -1;
+        const int p = (s >= 0) ? pos[(int64_t)sr * m.pos_s] : -1;
         sh_rem = (s >= 0 && p >= 0) ? max(0, p - m.window + 1) : 0;
     }
     __syncthreads();
@@ -383,20 +383,20 @@ __global__ __launch_bounds__(HEADS * 2) void dsa_token_score_kernel(
     const int rem = sh_rem;
     const int tend = min(m.cols, tb + m.kiter * kScoreKeys);
     if (tb >= rem) {
-        for (int i = tb + tid; i < tend; i += kThreads) out[(long)r * m.op + i] = -INFINITY;
+        for (int i = tb + tid; i < tend; i += kThreads) out[(int64_t)r * m.op + i] = -INFINITY;
         return;
     }
 
     if (tid < HEADS)
-        coeffs[tid] = tid < m.h ? qs[(long)r * m.qsr + (long)tid * m.qsc] *
-                                      gate[(long)r * m.gr + (long)tid * m.gc]
+        coeffs[tid] = tid < m.h ? qs[(int64_t)r * m.qsr + (int64_t)tid * m.qsc] *
+                                      gate[(int64_t)r * m.gr + (int64_t)tid * m.gc]
                                 : 0.0f;
 
     for (int j = tid; j < HEADS * 32; j += kThreads) {
         const int h = j >> 5;
         const int d = (j & 31) * 4;
         *(uint32_t*)(qa + h * 136 + d) =
-            h < m.h ? bytes4(q + (long)r * m.qr + (long)h * m.qh + d) : 0u;
+            h < m.h ? bytes4(q + (int64_t)r * m.qr + (int64_t)h * m.qh + d) : 0u;
     }
 
     const int col  = lane & 15;
@@ -405,19 +405,19 @@ __global__ __launch_bounds__(HEADS * 2) void dsa_token_score_kernel(
 
     for (int t0 = tb; t0 < tend; t0 += kScoreKeys) {
         if (t0 >= rem) {
-            for (int i = t0 + tid; i < tend; i += kThreads) out[(long)r * m.op + i] = -INFINITY;
+            for (int i = t0 + tid; i < tend; i += kThreads) out[(int64_t)r * m.op + i] = -INFINITY;
             break;
         }
         if (t0 != tb) __syncthreads();
         for (int i = tid; i < kScoreKeys; i += kThreads) {
             const int tok = t0 + i;
             int p = (seq >= 0 && tok < rem && tok < m.cols)
-                ? bt[(long)seq * m.btr + (long)(tok / m.bs) * m.btc]
+                ? bt[(int64_t)seq * m.btr + (int64_t)(tok / m.bs) * m.btc]
                 : -1;
             if (p < 0 || p >= m.pages) p = -1;
             pages[i]  = p;
             scales[i] = (p >= 0)
-                ? *(const float*)(cache + (long)p * m.kp + (long)(tok % m.bs) * m.kt + 128)
+                ? *(const float*)(cache + (int64_t)p * m.kp + (int64_t)(tok % m.bs) * m.kt + 128)
                 : 0.0f;
         }
         __syncthreads();
@@ -428,7 +428,7 @@ __global__ __launch_bounds__(HEADS * 2) void dsa_token_score_kernel(
             const int p = pages[b];
             const int tok = t0 + b;
             *(uint32_t*)(kb + b * 136 + d) = (p >= 0)
-                ? bytes4(cache + (long)p * m.kp + (long)(tok % m.bs) * m.kt + d)
+                ? bytes4(cache + (int64_t)p * m.kp + (int64_t)(tok % m.bs) * m.kt + d)
                 : 0u;
         }
         __syncthreads();
@@ -462,7 +462,7 @@ __global__ __launch_bounds__(HEADS * 2) void dsa_token_score_kernel(
                 float total = 0.0f;
 #pragma unroll
                 for (int w = 0; w < kWaves; ++w) total += partial[w][i];
-                out[(long)r * m.op + t0 + i] =
+                out[(int64_t)r * m.op + t0 + i] =
                     (pages[i] >= 0) ? total * scales[i] * m.norm : -INFINITY;
             }
         }
@@ -491,7 +491,7 @@ struct TokenScore4Args {
     const int32_t* pos;
     const int32_t* cu;
     float*         out;
-    long  qr, qh, qsr, qsc, gr, gc, kp, kt, btr, btc, cur, pos_s, op;
+    int64_t  qr, qh, qsr, qsc, gr, gc, kp, kt, btr, btc, cur, pos_s, op;
     int   rows, cols, seqs, pages, bs, window, row0, kiter;
     float norm;
 };
@@ -570,16 +570,16 @@ __device__ __forceinline__ void dsa_token_score4_body() {
             int s = -1;
             if (lr < rows) {
                 const int32_t* const cu = K0->cu;
-                const long cur = K0->cur;
+                const int64_t cur = K0->cur;
                 const int seqs = K0->seqs;
                 for (int i = 0; i < seqs; ++i)
-                    if (sr >= dsa_ldg_i32(cu + (long)i * cur) &&
-                        sr < dsa_ldg_i32(cu + (long)(i + 1) * cur)) {
+                    if (sr >= dsa_ldg_i32(cu + (int64_t)i * cur) &&
+                        sr < dsa_ldg_i32(cu + (int64_t)(i + 1) * cur)) {
                         s = i;
                         break;
                     }
             }
-            const int p = (s >= 0) ? dsa_ldg_i32(K0->pos + (long)sr * K0->pos_s) : -1;
+            const int p = (s >= 0) ? dsa_ldg_i32(K0->pos + (int64_t)sr * K0->pos_s) : -1;
             sh_seq[tid] = (s >= 0 && p >= 0) ? s : -1;
             sh_rem[tid] = (s >= 0 && p >= 0) ? max(0, p - K0->window + 1) : 0;
         }
@@ -603,7 +603,7 @@ __device__ __forceinline__ void dsa_token_score4_body() {
 
     auto fill_neginf_row = [&](int r_row, int i0, int i1) __attribute__((always_inline)) {
         const Score4Karg Kf = score4_karg();
-        float* dst = Kf->out + (long)r_row * Kf->op;
+        float* dst = Kf->out + (int64_t)r_row * Kf->op;
         if (((uintptr_t)(dst + i0) & 15u) == 0u) {
             const int n4 = (i1 - i0) >> 2;
             dsa_f4* dst4 = reinterpret_cast<dsa_f4*>(dst + i0);
@@ -639,18 +639,18 @@ __device__ __forceinline__ void dsa_token_score4_body() {
         for (int s = tid; s < kSlots; s += kP4Threads) {
             const int k = s >> 2, h = s & 3;
             const bool ok = lr0 + k < rows && sh_seq[k] >= 0;
-            coeffs[s] = ok ? dsa_ldg_f32(Kq->qs + (long)(lr0 + k) * Kq->qsr + (long)h * Kq->qsc) *
-                                 dsa_ldg_f32(Kq->gate + (long)(lr0 + k) * Kq->gr + (long)h * Kq->gc)
+            coeffs[s] = ok ? dsa_ldg_f32(Kq->qs + (int64_t)(lr0 + k) * Kq->qsr + (int64_t)h * Kq->qsc) *
+                                 dsa_ldg_f32(Kq->gate + (int64_t)(lr0 + k) * Kq->gr + (int64_t)h * Kq->gc)
                            : 0.0f;
         }
         const uint8_t* const q_p = Kq->q;
-        const long qr = Kq->qr, qh = Kq->qh;
+        const int64_t qr = Kq->qr, qh = Kq->qh;
         const bool q_al16 = ((((uintptr_t)q_p | (uintptr_t)qr | (uintptr_t)qh) & 15u) == 0u);
 #pragma unroll
         for (int tile = 0; tile < RG; ++tile) {
             const int k = tile * kRpt + a_rr;
             const bool ok = lr0 + k < rows && sh_seq[k] >= 0;
-            const uint8_t* src = q_p + (long)(lr0 + k) * qr + (long)a_h * qh;
+            const uint8_t* src = q_p + (int64_t)(lr0 + k) * qr + (int64_t)a_h * qh;
 #pragma unroll
             for (int ks = 0; ks < 8; ++ks)
                 af[tile][ks] = dsa_load_q_frag(src + ks * 16, ok, q_al16);
@@ -674,8 +674,8 @@ __device__ __forceinline__ void dsa_token_score4_body() {
     uint32_t k_off16;
     {
         const Score4Karg Kb = score4_karg();
-        const long kt = Kb->kt;
-        bs16_fast = (Kb->bs == 16) && (kt <= 0x0FFFFFF0L);
+        const int64_t kt = Kb->kt;
+        bs16_fast = (Kb->bs == 16) && (kt <= 0x0FFFFFF0LL);
         k_off16   = bs16_fast ? ((uint32_t)off_16 * (uint32_t)kt + (uint32_t)d_16) : 0u;
     }
 
@@ -683,7 +683,7 @@ __device__ __forceinline__ void dsa_token_score4_body() {
                                    float sc, int p_ok) __attribute__((always_inline)) {
         const Score4Karg Ke = score4_karg();
         float* const out_p  = Ke->out;
-        const long   op     = Ke->op;
+        const int64_t   op     = Ke->op;
         const int    rows   = Ke->rows, cols = Ke->cols;
         const float  norm   = Ke->norm;
         const int    tok    = t0 + wave * 16 + col;
@@ -700,7 +700,7 @@ __device__ __forceinline__ void dsa_token_score4_body() {
                 val += dsa_relu(acc[tile][s * 4 + 2]) * c4.z;
                 val += dsa_relu(acc[tile][s * 4 + 3]) * c4.w;
                 if (row_ok) {
-                    dsa_stg_f32(out_p + (long)(lr0 + k) * op + tok,
+                    dsa_stg_f32(out_p + (int64_t)(lr0 + k) * op + tok,
                                 (p_ok >= 0 && tok < sh_rem[k]) ? (val * sc) * norm : -INFINITY);
                 }
             }
@@ -733,8 +733,8 @@ __device__ __forceinline__ void dsa_token_score4_body() {
         if (bs16_fast) {
             const Score4Karg Kl = score4_karg();
             const uint8_t* const cache_p = Kl->cache;
-            const int32_t* const bt_row  = Kl->bt + (long)seq * Kl->btr;
-            const long kp = Kl->kp, btc = Kl->btc;
+            const int32_t* const bt_row  = Kl->bt + (int64_t)seq * Kl->btr;
+            const int64_t kp = Kl->kp, btc = Kl->btc;
             const int  pages_n = Kl->pages, cols_n = Kl->cols;
             const bool bt_vec4 = (btc == 1 && (((uintptr_t)bt_row & 15u) == 0u));
 
@@ -749,16 +749,16 @@ __device__ __forceinline__ void dsa_token_score4_body() {
                     } else {
 #pragma unroll
                         for (int u = 0; u < 4; ++u)
-                            pg_out[u] = bt_row[(long)(base_blk + u) * btc];
+                            pg_out[u] = bt_row[(int64_t)(base_blk + u) * btc];
                     }
 #pragma unroll
                     for (int u = 0; u < 4; ++u)
                         if (pg_out[u] < 0 || pg_out[u] >= pages_n) pg_out[u] = -1;
                     if ((pg_out[0] | pg_out[1] | pg_out[2] | pg_out[3]) >= 0) {
-                        const uint8_t* const pb0 = cache_p + (long)pg_out[0] * kp;
-                        const uint8_t* const pb1 = cache_p + (long)pg_out[1] * kp;
-                        const uint8_t* const pb2 = cache_p + (long)pg_out[2] * kp;
-                        const uint8_t* const pb3 = cache_p + (long)pg_out[3] * kp;
+                        const uint8_t* const pb0 = cache_p + (int64_t)pg_out[0] * kp;
+                        const uint8_t* const pb1 = cache_p + (int64_t)pg_out[1] * kp;
+                        const uint8_t* const pb2 = cache_p + (int64_t)pg_out[2] * kp;
+                        const uint8_t* const pb3 = cache_p + (int64_t)pg_out[3] * kp;
                         v_out[0] = dsa_ldg16(pb0 + k_off16);
                         v_out[1] = dsa_ldg16(pb1 + k_off16);
                         v_out[2] = dsa_ldg16(pb2 + k_off16);
@@ -774,7 +774,7 @@ __device__ __forceinline__ void dsa_token_score4_body() {
                         for (int u = 0; u < 4; ++u) {
                             const int p = pg_out[u];
                             if (p >= 0) {
-                                const uint8_t* const pbase = cache_p + (long)p * kp;
+                                const uint8_t* const pbase = cache_p + (int64_t)p * kp;
                                 v_out[u] = dsa_ldg16(pbase + k_off16);
                                 if (load_sc) sc_out[u] = dsa_ldg_f32(pbase + k_off16 + 16u);
                             } else {
@@ -788,7 +788,7 @@ __device__ __forceinline__ void dsa_token_score4_body() {
                     for (int u = 0; u < 4; ++u) {
                         const int tok_q = t_tile + u * 16;
                         int p = (tok_q < s_rem && tok_q < cols_n)
-                            ? bt_row[(long)(base_blk + u) * btc]
+                            ? bt_row[(int64_t)(base_blk + u) * btc]
                             : -1;
                         if (p < 0 || p >= pages_n) p = -1;
                         pg_out[u] = p;
@@ -799,7 +799,7 @@ __device__ __forceinline__ void dsa_token_score4_body() {
                         const int  p   = pg_out[u];
                         const bool ok  = (p >= 0) && (tok < s_rem) && (tok < cols_n);
                         if (ok) {
-                            const uint8_t* const pbase = cache_p + (long)p * kp;
+                            const uint8_t* const pbase = cache_p + (int64_t)p * kp;
                             v_out[u] = dsa_ldg16(pbase + k_off16);
                             if (load_sc) sc_out[u] = dsa_ldg_f32(pbase + k_off16 + 16u);
                         } else {
@@ -888,20 +888,20 @@ __device__ __forceinline__ void dsa_token_score4_body() {
             {
                 const Score4Karg Kl = score4_karg();
                 const uint8_t* const cache_p = Kl->cache;
-                const int32_t* const bt_row  = Kl->bt + (long)seq * Kl->btr;
-                const long kp = Kl->kp, kt = Kl->kt, btc = Kl->btc;
+                const int32_t* const bt_row  = Kl->bt + (int64_t)seq * Kl->btr;
+                const int64_t kp = Kl->kp, kt = Kl->kt, btc = Kl->btc;
                 const int bs = Kl->bs, pages_n = Kl->pages, cols_n = Kl->cols;
                 if (tid < kP4Keys) {
                     const int tok = t0 + tid;
                     int p = -1;
                     if (tok < s_rem && tok < cols_n) {
-                        p = dsa_ldg_i32(bt_row + (long)(tok / bs) * btc);
+                        p = dsa_ldg_i32(bt_row + (int64_t)(tok / bs) * btc);
                         if (p < 0 || p >= pages_n) p = -1;
                     }
                     sh_pages[tid] = p;
                     const int off = tok % bs;
                     scales[tid] = (p >= 0)
-                        ? dsa_ldg_f32(cache_p + (long)p * kp + (long)off * kt + 128)
+                        ? dsa_ldg_f32(cache_p + (int64_t)p * kp + (int64_t)off * kt + 128)
                         : 0.0f;
                 }
                 lds_barrier();
@@ -911,7 +911,7 @@ __device__ __forceinline__ void dsa_token_score4_body() {
                     const int tok = t0 + b;
                     const int off = tok % bs;
                     const halo_u32x4 v = (p >= 0)
-                        ? dsa_ldg16(cache_p + (long)p * kp + (long)off * kt + d)
+                        ? dsa_ldg16(cache_p + (int64_t)p * kp + (int64_t)off * kt + d)
                         : halo_u32x4{ 0u, 0u, 0u, 0u };
                     *(halo_u32x4*)(kb + b * 128 + ((d_i ^ (b & 7)) * 16)) = v;
                 }
@@ -978,16 +978,16 @@ __device__ __forceinline__ void dsa_token_score4_reg_body() {
             int s = -1;
             if (lr < rows) {
                 const int32_t* const cu = K0->cu;
-                const long cur = K0->cur;
+                const int64_t cur = K0->cur;
                 const int seqs = K0->seqs;
                 for (int i = 0; i < seqs; ++i)
-                    if (sr >= dsa_ldg_i32(cu + (long)i * cur) &&
-                        sr < dsa_ldg_i32(cu + (long)(i + 1) * cur)) {
+                    if (sr >= dsa_ldg_i32(cu + (int64_t)i * cur) &&
+                        sr < dsa_ldg_i32(cu + (int64_t)(i + 1) * cur)) {
                         s = i;
                         break;
                     }
             }
-            const int p      = (s >= 0) ? dsa_ldg_i32(K0->pos + (long)sr * K0->pos_s) : -1;
+            const int p      = (s >= 0) ? dsa_ldg_i32(K0->pos + (int64_t)sr * K0->pos_s) : -1;
             const int my_seq = (s >= 0 && p >= 0) ? s : -1;
             const int my_rem = (s >= 0 && p >= 0) ? max(0, p - K0->window + 1) : 0;
             sh_seq[tid] = my_seq;
@@ -1034,7 +1034,7 @@ __device__ __forceinline__ void dsa_token_score4_reg_body() {
 
     auto fill_neginf_row = [&](int r_row, int i0, int i1) __attribute__((always_inline)) {
         const Score4Karg Kn = score4_karg();
-        float* dst = Kn->out + (long)r_row * Kn->op;
+        float* dst = Kn->out + (int64_t)r_row * Kn->op;
         if (((uintptr_t)(dst + i0) & 15u) == 0u) {
             const int n4 = (i1 - i0) >> 2;
             dsa_f4* dst4 = reinterpret_cast<dsa_f4*>(dst + i0);
@@ -1070,17 +1070,17 @@ __device__ __forceinline__ void dsa_token_score4_reg_body() {
         for (int s = tid; s < kSlots; s += kP4Threads) {
             const int k = s >> 2, h = s & 3;
             const bool ok = lr0 + k < rows && sh_seq[k] >= 0;
-            coeffs[s] = ok ? dsa_ldg_f32(Kq->qs + (long)(lr0 + k) * Kq->qsr + (long)h * Kq->qsc) *
-                                 dsa_ldg_f32(Kq->gate + (long)(lr0 + k) * Kq->gr + (long)h * Kq->gc)
+            coeffs[s] = ok ? dsa_ldg_f32(Kq->qs + (int64_t)(lr0 + k) * Kq->qsr + (int64_t)h * Kq->qsc) *
+                                 dsa_ldg_f32(Kq->gate + (int64_t)(lr0 + k) * Kq->gr + (int64_t)h * Kq->gc)
                            : 0.0f;
         }
         const uint8_t* const q_p = Kq->q;
-        const long qr = Kq->qr, qh = Kq->qh;
+        const int64_t qr = Kq->qr, qh = Kq->qh;
         const bool q_al16 = ((((uintptr_t)q_p | (uintptr_t)qr | (uintptr_t)qh) & 15u) == 0u);
         if constexpr (kRG == 4) {
             const int k = wave * kRpt + a_rr;
             const bool ok = lr0 + k < rows && sh_seq[k] >= 0;
-            const uint8_t* src = q_p + (long)(lr0 + k) * qr + (long)a_h * qh;
+            const uint8_t* src = q_p + (int64_t)(lr0 + k) * qr + (int64_t)a_h * qh;
 #pragma unroll
             for (int ks = 0; ks < 8; ++ks)
                 af_reg[ks] = dsa_load_q_frag(src + ks * 16, ok, q_al16);
@@ -1094,7 +1094,7 @@ __device__ __forceinline__ void dsa_token_score4_reg_body() {
             const int h    = (r16 >> 1) & 3;
             const int k    = tile * kRpt + rr;
             const bool ok  = lr0 + k < rows && sh_seq[k] >= 0;
-            const uint8_t* src = q_p + (long)(lr0 + k) * qr + (long)h * qh;
+            const uint8_t* src = q_p + (int64_t)(lr0 + k) * qr + (int64_t)h * qh;
             uint32_t* const qdst = qa_f16 + arow_id * 64;
             const int sw = r16 & 7;
 #pragma unroll
@@ -1120,18 +1120,18 @@ __device__ __forceinline__ void dsa_token_score4_reg_body() {
                               const int (&pg_ok)[4]) __attribute__((always_inline)) {
         const Score4Karg Ke = score4_karg();
         float* const out_p  = Ke->out;
-        const long   op     = Ke->op;
+        const int64_t   op     = Ke->op;
         const int    rows   = Ke->rows;
         const int    cols   = Ke->cols;
         const float  norm   = Ke->norm;
-        const bool out_vec4 = (((uintptr_t)out_p & 15u) == 0u) && ((op & 3L) == 0L);
-        const bool all_in   = all_pg_valid && out_vec4 && (op <= 0x1FFFFF00L) &&
+        const bool out_vec4 = (((uintptr_t)out_p & 15u) == 0u) && ((op & 3LL) == 0LL);
+        const bool all_in   = all_pg_valid && out_vec4 && (op <= 0x1FFFFF00LL) &&
                               (t0 + kP4Keys <= cols) && (t0 + kP4Keys <= rem_min);
         if (all_in) {
-            const uint32_t lane_off = ((g ? (uint32_t)(op * 2L) : 0u) + (uint32_t)tok_off) * 4u;
+            const uint32_t lane_off = ((g ? (uint32_t)(op * 2LL) : 0u) + (uint32_t)tok_off) * 4u;
             uint8_t* const base_s   = reinterpret_cast<uint8_t*>(
-                out_p + (long)(lr0 + wave * (kRT * kRpt)) * op + t0);
-            const long op_bytes = op * 4L;
+                out_p + (int64_t)(lr0 + wave * (kRT * kRpt)) * op + t0);
+            const int64_t op_bytes = op * 4LL;
 #pragma unroll
             for (int rt = 0; rt < kRT; ++rt) {
                 const int tile = wave * kRT + rt;
@@ -1159,7 +1159,7 @@ __device__ __forceinline__ void dsa_token_score4_reg_body() {
                     const float w1 = halo_pick(b2, s1, u1);
                     const float w2 = halo_pick(b2, u2, s0);
                     const float w3 = halo_pick(b2, u3, s1);
-                    uint8_t* const row_s = base_s + (long)(rt * 4 + s) * op_bytes;
+                    uint8_t* const row_s = base_s + (int64_t)(rt * 4 + s) * op_bytes;
                     dsa_stg_f4(row_s + lane_off, dsa_f4{ w0, w1, w2, w3 });
                 }
             }
@@ -1201,7 +1201,7 @@ __device__ __forceinline__ void dsa_token_score4_reg_body() {
                 const float w2 = halo_pick(b2, u2, s0);
                 const float w3 = halo_pick(b2, u3, s1);
                 if (row_ok) {
-                    float* dst = out_p + (long)(lr0 + k) * op + tok0;
+                    float* dst = out_p + (int64_t)(lr0 + k) * op + tok0;
                     if (full_vec) {
                         dsa_stg_f4(dst, dsa_f4{ w0, w1, w2, w3 });
                     } else {
@@ -1231,8 +1231,8 @@ __device__ __forceinline__ void dsa_token_score4_reg_body() {
     uint32_t k_off16;
     {
         const Score4Karg Kb = score4_karg();
-        const long kt = Kb->kt;
-        bs16_fast = (Kb->bs == 16) && (kt <= 0x0FFFFFF0L);
+        const int64_t kt = Kb->kt;
+        bs16_fast = (Kb->bs == 16) && (kt <= 0x0FFFFFF0LL);
         k_off16   = bs16_fast ? ((uint32_t)off_16 * (uint32_t)kt + (uint32_t)d_16) : 0u;
     }
 
@@ -1299,8 +1299,8 @@ __device__ __forceinline__ void dsa_token_score4_reg_body() {
         if (bs16_fast) {
             const Score4Karg Kl = score4_karg();
             const uint8_t* const cache_p = Kl->cache;
-            const int32_t* const bt_row  = Kl->bt + (long)seq * Kl->btr;
-            const long kp = Kl->kp, btc = Kl->btc;
+            const int32_t* const bt_row  = Kl->bt + (int64_t)seq * Kl->btr;
+            const int64_t kp = Kl->kp, btc = Kl->btc;
             const int  pages_n = Kl->pages, cols_n = Kl->cols;
             const bool bt_vec4 = (btc == 1 && (((uintptr_t)bt_row & 15u) == 0u));
 
@@ -1315,16 +1315,16 @@ __device__ __forceinline__ void dsa_token_score4_reg_body() {
                     } else {
 #pragma unroll
                         for (int u = 0; u < 4; ++u)
-                            pg_out[u] = bt_row[(long)(base_blk + u) * btc];
+                            pg_out[u] = bt_row[(int64_t)(base_blk + u) * btc];
                     }
 #pragma unroll
                     for (int u = 0; u < 4; ++u)
                         if (pg_out[u] < 0 || pg_out[u] >= pages_n) pg_out[u] = -1;
                     if ((pg_out[0] | pg_out[1] | pg_out[2] | pg_out[3]) >= 0) {
-                        const uint8_t* const pb0 = cache_p + (long)pg_out[0] * kp;
-                        const uint8_t* const pb1 = cache_p + (long)pg_out[1] * kp;
-                        const uint8_t* const pb2 = cache_p + (long)pg_out[2] * kp;
-                        const uint8_t* const pb3 = cache_p + (long)pg_out[3] * kp;
+                        const uint8_t* const pb0 = cache_p + (int64_t)pg_out[0] * kp;
+                        const uint8_t* const pb1 = cache_p + (int64_t)pg_out[1] * kp;
+                        const uint8_t* const pb2 = cache_p + (int64_t)pg_out[2] * kp;
+                        const uint8_t* const pb3 = cache_p + (int64_t)pg_out[3] * kp;
                         v_out[0] = dsa_ldg16(pb0 + k_off16);
                         v_out[1] = dsa_ldg16(pb1 + k_off16);
                         v_out[2] = dsa_ldg16(pb2 + k_off16);
@@ -1340,7 +1340,7 @@ __device__ __forceinline__ void dsa_token_score4_reg_body() {
                         for (int u = 0; u < 4; ++u) {
                             const int p = pg_out[u];
                             if (p >= 0) {
-                                const uint8_t* const pbase = cache_p + (long)p * kp;
+                                const uint8_t* const pbase = cache_p + (int64_t)p * kp;
                                 v_out[u] = dsa_ldg16(pbase + k_off16);
                                 if (load_sc) sc_out[u] = dsa_ldg_f32(pbase + k_off16 + 16u);
                             } else {
@@ -1354,7 +1354,7 @@ __device__ __forceinline__ void dsa_token_score4_reg_body() {
                     for (int u = 0; u < 4; ++u) {
                         const int tok_q = t_tile + u * 16;
                         int p = (tok_q < s_rem && tok_q < cols_n)
-                            ? bt_row[(long)(base_blk + u) * btc]
+                            ? bt_row[(int64_t)(base_blk + u) * btc]
                             : -1;
                         if (p < 0 || p >= pages_n) p = -1;
                         pg_out[u] = p;
@@ -1365,7 +1365,7 @@ __device__ __forceinline__ void dsa_token_score4_reg_body() {
                         const int  p   = pg_out[u];
                         const bool ok  = (p >= 0) && (tok < s_rem) && (tok < cols_n);
                         if (ok) {
-                            const uint8_t* const pbase = cache_p + (long)p * kp;
+                            const uint8_t* const pbase = cache_p + (int64_t)p * kp;
                             v_out[u] = dsa_ldg16(pbase + k_off16);
                             if (load_sc) sc_out[u] = dsa_ldg_f32(pbase + k_off16 + 16u);
                         } else {
@@ -1451,20 +1451,20 @@ __device__ __forceinline__ void dsa_token_score4_reg_body() {
             {
                 const Score4Karg Kf = score4_karg();
                 const uint8_t* const cache_p = Kf->cache;
-                const int32_t* const bt_row  = Kf->bt + (long)seq * Kf->btr;
-                const long kp = Kf->kp, kt = Kf->kt, btc = Kf->btc;
+                const int32_t* const bt_row  = Kf->bt + (int64_t)seq * Kf->btr;
+                const int64_t kp = Kf->kp, kt = Kf->kt, btc = Kf->btc;
                 const int bs = Kf->bs, pages_n = Kf->pages, cols_n = Kf->cols;
                 if (tid < kP4Keys) {
                     const int tok = t0 + tid;
                     int p = -1;
                     if (tok < s_rem && tok < cols_n) {
-                        p = dsa_ldg_i32(bt_row + (long)(tok / bs) * btc);
+                        p = dsa_ldg_i32(bt_row + (int64_t)(tok / bs) * btc);
                         if (p < 0 || p >= pages_n) p = -1;
                     }
                     pages[tid] = p;
                     const int off = tok % bs;
                     scales[0][tid] = (p >= 0)
-                        ? dsa_ldg_f32(cache_p + (long)p * kp + (long)off * kt + 128)
+                        ? dsa_ldg_f32(cache_p + (int64_t)p * kp + (int64_t)off * kt + 128)
                         : 0.0f;
                 }
                 lds_barrier();
@@ -1474,7 +1474,7 @@ __device__ __forceinline__ void dsa_token_score4_reg_body() {
                     const int tok = t0 + b;
                     const int off = tok % bs;
                     const halo_u32x4 v = (p >= 0)
-                        ? dsa_ldg16(cache_p + (long)p * kp + (long)off * kt + d)
+                        ? dsa_ldg16(cache_p + (int64_t)p * kp + (int64_t)off * kt + d)
                         : halo_u32x4{ 0u, 0u, 0u, 0u };
                     *(halo_u32x4*)(kb[0] + b * 128 + ((d_i ^ (b & 7)) * 16)) = v;
                 }
@@ -1613,7 +1613,7 @@ __global__ __launch_bounds__(kSelThreads) void dsa_token_select_kernel(
     const int32_t* __restrict__ pos, const int32_t* __restrict__ cu,
     int32_t* __restrict__ slots, int32_t* __restrict__ length,
     int M, int nb, int bs, int topk, int win, int nseq, int s_cols,
-    long s_ld, long bt_rs, long bt_cs, long o_ld, long pos_s, long cu_s, long len_s, int cap) {
+    int64_t s_ld, int64_t bt_rs, int64_t bt_cs, int64_t o_ld, int64_t pos_s, int64_t cu_s, int64_t len_s, int cap) {
     __shared__ uint32_t hist[kSelBins];
     __shared__ uint32_t suf[kSelBins];
     __shared__ uint32_t wsum[kSelWaves];
@@ -1630,16 +1630,16 @@ __global__ __launch_bounds__(kSelThreads) void dsa_token_select_kernel(
     if (t == 0) sh_seq = -1;
     __syncthreads();
     for (int i = t; i < nseq; i += kSelThreads)
-        if (m >= cu[(long)i * cu_s] && m < cu[(long)(i + 1) * cu_s]) sh_seq = i;
+        if (m >= cu[(int64_t)i * cu_s] && m < cu[(int64_t)(i + 1) * cu_s]) sh_seq = i;
     __syncthreads();
 
     const int seq = sh_seq;
-    const int p   = (seq >= 0) ? pos[(long)m * pos_s] : -1;
+    const int p   = (seq >= 0) ? pos[(int64_t)m * pos_s] : -1;
     int32_t* ou   = slots + (size_t)m * o_ld;
 
     if (seq < 0 || p < 0) {
         for (int i = t; i < topk + win; i += kSelThreads) ou[i] = -1;
-        if (t == 0) length[(long)m * len_s] = 0;
+        if (t == 0) length[(int64_t)m * len_s] = 0;
         return;
     }
 
@@ -1653,7 +1653,7 @@ __global__ __launch_bounds__(kSelThreads) void dsa_token_select_kernel(
     const int32_t* tb = bt + (size_t)seq * bt_rs;
 
     auto slot_at = [&](int tok) -> int32_t {
-        const int32_t pg = tb[(long)(tok / bs) * bt_cs];
+        const int32_t pg = tb[(int64_t)(tok / bs) * bt_cs];
         return (pg >= 0) ? (int32_t)(pg * bs + (tok % bs)) : -1;
     };
     auto key_at = [&](int tok) -> uint32_t {
@@ -1771,7 +1771,7 @@ __global__ __launch_bounds__(kSelThreads) void dsa_token_select_kernel(
 
     const uint32_t total_out = sh_out;
     for (int i = t + (int)total_out; i < topk + win; i += kSelThreads) ou[i] = -1;
-    if (t == 0) length[(long)m * len_s] = (int32_t)total_out;
+    if (t == 0) length[(int64_t)m * len_s] = (int32_t)total_out;
 }
 
 /* ====================================================================== dsa_token_select, batched */
@@ -1833,7 +1833,7 @@ struct TokenSelectArgs {
     const int32_t* cu;
     int32_t*       slots;
     int32_t*       length;
-    long s_ld, bt_rs, bt_cs, o_ld, pos_s, cu_s, len_s;
+    int64_t s_ld, bt_rs, bt_cs, o_ld, pos_s, cu_s, len_s;
     int  M, nb, bs, topk, win, nseq, s_cols;
 };
 static_assert(sizeof(TokenSelectArgs) <= RAD_CHAIN_KARG_OFF,
@@ -1867,7 +1867,7 @@ __device__ __forceinline__ void dsa_token_select_batched_body() {
     const int wave = __builtin_amdgcn_readfirstlane(t >> 5);
 
     int            bs, topk, win_lo, win_hi, rem_end;
-    long           bt_cs;
+    int64_t           bt_cs;
     const float*   sc;
     const int32_t* tb;
     {
@@ -1878,23 +1878,23 @@ __device__ __forceinline__ void dsa_token_select_batched_body() {
         lds_barrier();
         const int nseq = S0->nseq;
         const int32_t* const cu_p = S0->cu;
-        const long cu_s = S0->cu_s;
+        const int64_t cu_s = S0->cu_s;
         for (int i = t; i < nseq; i += kSelThreads)
-            if (m >= dsa_ldg_i32(cu_p + (long)i * cu_s) &&
-                m < dsa_ldg_i32(cu_p + (long)(i + 1) * cu_s))
+            if (m >= dsa_ldg_i32(cu_p + (int64_t)i * cu_s) &&
+                m < dsa_ldg_i32(cu_p + (int64_t)(i + 1) * cu_s))
                 sh_seq = i;
         lds_barrier();
 
         const int seq = __builtin_amdgcn_readfirstlane(sh_seq);
         const int p   = (seq >= 0)
-            ? __builtin_amdgcn_readfirstlane(dsa_ldg_i32(S0->pos + (long)m * S0->pos_s))
+            ? __builtin_amdgcn_readfirstlane(dsa_ldg_i32(S0->pos + (int64_t)m * S0->pos_s))
             : -1;
         topk = S0->topk;
         if (seq < 0 || p < 0) {
             int32_t* const ou = S0->slots + (size_t)m * S0->o_ld;
             const int tot = topk + S0->win;
             for (int i = t; i < tot; i += kSelThreads) dsa_stg_i32(ou + i, -1);
-            if (t == 0) dsa_stg_i32(S0->length + (long)m * S0->len_s, 0);
+            if (t == 0) dsa_stg_i32(S0->length + (int64_t)m * S0->len_s, 0);
             return;
         }
 
@@ -1911,7 +1911,7 @@ __device__ __forceinline__ void dsa_token_select_batched_body() {
     }
 
     auto slot_at = [&](int tok) -> int32_t {
-        const int32_t pg = dsa_ldg_i32(tb + (long)(bs == 16 ? (tok >> 4) : (tok / bs)) * bt_cs);
+        const int32_t pg = dsa_ldg_i32(tb + (int64_t)(bs == 16 ? (tok >> 4) : (tok / bs)) * bt_cs);
         return (pg >= 0) ? (int32_t)(pg * bs + (bs == 16 ? (tok & 15) : (tok % bs))) : -1;
     };
     auto key_at = [&](int tok) -> uint32_t {
@@ -1931,7 +1931,7 @@ __device__ __forceinline__ void dsa_token_select_batched_body() {
             if (n_blks <= kSel12Bins) {
                 uint32_t any_neg = 0u;
                 for (int i = t; i < n_blks; i += kSelThreads) {
-                    const int32_t pg = dsa_ldg_i32(tb + (long)i * bt_cs);
+                    const int32_t pg = dsa_ldg_i32(tb + (int64_t)i * bt_cs);
                     lds.sh_buf[i] = (uint32_t)pg;
                     any_neg |= (uint32_t)pg;
                 }
@@ -1977,7 +1977,7 @@ __device__ __forceinline__ void dsa_token_select_batched_body() {
                     int32_t pg = -1;
                     if (g < n4) {
                         vv[u] = dsa_ldg_f4(sc4 + g);
-                        if ((lane & 3) == 0) pg = dsa_ldg_i32(tb + (long)(g >> 2) * bt_cs);
+                        if ((lane & 3) == 0) pg = dsa_ldg_i32(tb + (int64_t)(g >> 2) * bt_cs);
                     }
                     pg = dsa_quad_bcast0(pg);
                     pgs[u] = (g < n4) ? pg : -1;
@@ -2109,7 +2109,7 @@ __device__ __forceinline__ void dsa_token_select_batched_body() {
                 if (tail < n_blks) any_neg |= (uint32_t)dsa_ldg_i32(tb + tail);
             } else {
                 for (int i = t; i < n_blks; i += kSelThreads)
-                    any_neg |= (uint32_t)dsa_ldg_i32(tb + (long)i * bt_cs);
+                    any_neg |= (uint32_t)dsa_ldg_i32(tb + (int64_t)i * bt_cs);
             }
             const uint32_t wneg = (uint32_t)__ballot((any_neg & 0x80000000u) != 0u);
             if (lane == 0) wsum[wave] = wneg;
@@ -2175,7 +2175,7 @@ __device__ __forceinline__ void dsa_token_select_batched_body() {
                         int32_t pg = -1;
                         if (g < n4) {
                             vv[u] = dsa_ldg_f4(sc4 + g);
-                            if ((lane & 3) == 0) pg = dsa_ldg_i32(tb + (long)(g >> 2) * bt_cs);
+                            if ((lane & 3) == 0) pg = dsa_ldg_i32(tb + (int64_t)(g >> 2) * bt_cs);
                         }
                         pg = dsa_quad_bcast0(pg);
                         pgs[u] = (g < n4) ? pg : -1;
@@ -2291,7 +2291,7 @@ __device__ __forceinline__ void dsa_token_select_batched_body() {
                             const bool in_b  = !check_b || (g < n4);
                             const bool maybe = in_b && (!has_r12 || (mx >= f_lo12 && mn <= f_hi12));
                             if (maybe) {
-                                if (all_pg_ok || dsa_ldg_i32(tb + (long)(g >> 2) * bt_cs) >= 0) {
+                                if (all_pg_ok || dsa_ldg_i32(tb + (int64_t)(g >> 2) * bt_cs) >= 0) {
                                     add_mid(vv[u][0]);
                                     add_mid(vv[u][1]);
                                     add_mid(vv[u][2]);
@@ -2396,7 +2396,7 @@ __device__ __forceinline__ void dsa_token_select_batched_body() {
                                 const bool maybe = in_b &&
                                                    (!has_r24 || (mx >= f_lo24 && mn <= f_hi24));
                                 if (maybe) {
-                                    if (all_pg_ok || dsa_ldg_i32(tb + (long)(g >> 2) * bt_cs) >= 0) {
+                                    if (all_pg_ok || dsa_ldg_i32(tb + (int64_t)(g >> 2) * bt_cs) >= 0) {
                                         add_lo8(vv[u][0]);
                                         add_lo8(vv[u][1]);
                                         add_lo8(vv[u][2]);
@@ -2519,7 +2519,7 @@ __device__ __forceinline__ void dsa_token_select_batched_body() {
                                            ((k3 == exact_T) ? 8u : 0u);
                                 }
                                 if ((hm_u | em_u) != 0u) {
-                                    const int32_t pg = dsa_ldg_i32(tb + (long)(g >> 2) * bt_cs);
+                                    const int32_t pg = dsa_ldg_i32(tb + (int64_t)(g >> 2) * bt_cs);
                                     if (all_pg_ok || pg >= 0) {
                                         sl0 = (pg << 4) | ((g & 3) << 2);
                                         hm = hm_u;
@@ -2678,7 +2678,7 @@ __device__ __forceinline__ void dsa_token_select_batched_body() {
                                         ((k2 != 0u && (k2 >> p2_shift) == p2_T) ? 4u : 0u) |
                                         ((k3 != 0u && (k3 >> p2_shift) == p2_T) ? 8u : 0u);
                                     if ((hm_u | em_u) != 0u) {
-                                        const int32_t pg = dsa_ldg_i32(tb + (long)(g >> 2) * bt_cs);
+                                        const int32_t pg = dsa_ldg_i32(tb + (int64_t)(g >> 2) * bt_cs);
                                         if (all_pg_ok || pg >= 0) {
                                             sl0 = (pg << 4) | ((g & 3) << 2);
                                             kk[u][0] = k0; kk[u][1] = k1; kk[u][2] = k2; kk[u][3] = k3;
@@ -3060,7 +3060,7 @@ __device__ __forceinline__ void dsa_token_select_batched_body() {
             if (tail < out_cap) dsa_stg_i32(ou + tail, -1);
         }
     }
-    if (t == 0) dsa_stg_i32(Se->length + (long)m * Se->len_s, (int32_t)total_out);
+    if (t == 0) dsa_stg_i32(Se->length + (int64_t)m * Se->len_s, (int32_t)total_out);
 }
 
 template <class CH>
@@ -3216,7 +3216,7 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
     const uint32_t below = (1u << lane) - 1u;
 
     int            rem_end;
-    long           bt_cs;
+    int64_t           bt_cs;
     const float*   sc;
     const int32_t* tb;
     {
@@ -3226,21 +3226,21 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
         lds_barrier();
         const int nseq = S0->nseq;
         const int32_t* const cu_p = S0->cu;
-        const long cu_s = S0->cu_s;
+        const int64_t cu_s = S0->cu_s;
         for (int i = t; i < nseq; i += kSel1Threads)
-            if (m >= dsa_ldg_i32(cu_p + (long)i * cu_s) &&
-                m < dsa_ldg_i32(cu_p + (long)(i + 1) * cu_s))
+            if (m >= dsa_ldg_i32(cu_p + (int64_t)i * cu_s) &&
+                m < dsa_ldg_i32(cu_p + (int64_t)(i + 1) * cu_s))
                 lds.sh_seq = i;
         lds_barrier();
 
         const int seq = __builtin_amdgcn_readfirstlane(lds.sh_seq);
         const int p   = (seq >= 0)
-            ? __builtin_amdgcn_readfirstlane(dsa_ldg_i32(S0->pos + (long)m * S0->pos_s))
+            ? __builtin_amdgcn_readfirstlane(dsa_ldg_i32(S0->pos + (int64_t)m * S0->pos_s))
             : -1;
         if (seq < 0 || p < 0) {
             int32_t* const ou = S0->slots + (size_t)m * S0->o_ld;
             for (int i = t; i < 2048; i += kSel1Threads) dsa_stg_i32(ou + i, -1);
-            if (t == 0) dsa_stg_i32(S0->length + (long)m * S0->len_s, 0);
+            if (t == 0) dsa_stg_i32(S0->length + (int64_t)m * S0->len_s, 0);
             return;
         }
         bt_cs = S0->bt_cs;
@@ -3251,7 +3251,7 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
     }
 
     auto slot_at = [&](int tok) __attribute__((always_inline)) -> int32_t {
-        const int32_t pg = dsa_ldg_i32(tb + (long)(tok >> 4) * bt_cs);
+        const int32_t pg = dsa_ldg_i32(tb + (int64_t)(tok >> 4) * bt_cs);
         return (pg >= 0) ? (int32_t)((pg << 4) | (tok & 15)) : -1;
     };
 
@@ -3270,7 +3270,7 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
             if (tail < n_blks) any_neg |= (uint32_t)dsa_ldg_i32(tb + tail);
         } else {
             for (int i = t; i < n_blks; i += kSel1Threads)
-                any_neg |= (uint32_t)dsa_ldg_i32(tb + (long)i * bt_cs);
+                any_neg |= (uint32_t)dsa_ldg_i32(tb + (int64_t)i * bt_cs);
         }
         const uint32_t wneg = (uint32_t)__ballot((any_neg & 0x80000000u) != 0u);
         if (lane == 0) lds.wsum[wave] = wneg;
@@ -3294,7 +3294,7 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
             int32_t sl0 = -1;
             if (g < n4) {
                 const dsa_f4 v = dsa_ldg_f4(sc4 + g);
-                const int32_t pg = dsa_ldg_i32(tb + (long)(g >> 2) * bt_cs);
+                const int32_t pg = dsa_ldg_i32(tb + (int64_t)(g >> 2) * bt_cs);
                 if (all_pg_ok || pg >= 0) {
                     sl0 = (pg << 4) | ((g & 3) << 2);
                     hm = (dsa_key_from_f32(v[0]) != 0u ? 1u : 0u) |
@@ -3345,7 +3345,7 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
         }
         const uint32_t total_out = min(n_h, 2048u);
         for (int i = (int)total_out + t; i < 2048; i += kSel1Threads) dsa_stg_i32(ou + i, -1);
-        if (t == 0) dsa_stg_i32(Sw->length + (long)m * Sw->len_s, (int32_t)total_out);
+        if (t == 0) dsa_stg_i32(Sw->length + (int64_t)m * Sw->len_s, (int32_t)total_out);
     };
 
     if (rem_end <= 2048) {
@@ -3380,7 +3380,7 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
                     uint32_t m_u = 0u;
                     if (mb[u]) {
                         const int g = base_g0 + u * kSel1Threads + t;
-                        if (all_pg_ok || dsa_ldg_i32(tb + (long)(g >> 2) * bt_cs) >= 0) {
+                        if (all_pg_ok || dsa_ldg_i32(tb + (int64_t)(g >> 2) * bt_cs) >= 0) {
                             const uint32_t k0 = dsa_key_from_f32(vv[u][0]);
                             const uint32_t k1 = dsa_key_from_f32(vv[u][1]);
                             const uint32_t k2 = dsa_key_from_f32(vv[u][2]);
@@ -3459,7 +3459,7 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
         if (tail0 < rem_end && wave == 0) {
             const int b = tail0 + lane;
             uint32_t k = 0u;
-            if (b < rem_end && (all_pg_ok || dsa_ldg_i32(tb + (long)(b >> 4) * bt_cs) >= 0))
+            if (b < rem_end && (all_pg_ok || dsa_ldg_i32(tb + (int64_t)(b >> 4) * bt_cs) >= 0))
                 k = dsa_key_from_f32(dsa_ldg_f32(sc + b));
             const bool pass = (k != 0u) && (strict_k ? (k > thr_k) : (k >= thr_k));
             const uint32_t mp = (uint32_t)__ballot(pass);
@@ -3626,10 +3626,10 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
             const uint32_t tok = v[r] & 0x7FFFFFFFu;
-            const int32_t pg   = dsa_ldg_i32(tb + (long)(tok >> 4) * bt_cs);
+            const int32_t pg   = dsa_ldg_i32(tb + (int64_t)(tok >> 4) * bt_cs);
             dsa_stg_i32(ou + wbase + r * 32 + lane, (pg << 4) | (int32_t)(tok & 15u));
         }
-        if (t == 0) dsa_stg_i32(Se->length + (long)m * Se->len_s, 2048);
+        if (t == 0) dsa_stg_i32(Se->length + (int64_t)m * Se->len_s, 2048);
     };
 
     bool     run_collect  = false;
@@ -3650,7 +3650,7 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
             const int blk8 = (int)((((uint64_t)cid * 2u + 1u) * (uint64_t)n8) >> 10);
             const int g = (blk8 << 1) + sub;
             const dsa_f4 vv = dsa_ldg_f4(sc4 + g);
-            const bool ok = all_pg_ok || (dsa_ldg_i32(tb + (long)(g >> 2) * bt_cs) >= 0);
+            const bool ok = all_pg_ok || (dsa_ldg_i32(tb + (int64_t)(g >> 2) * bt_cs) >= 0);
             sk[u * 4 + 0] = ok ? dsa_key_from_f32(vv[0]) : 0u;
             sk[u * 4 + 1] = ok ? dsa_key_from_f32(vv[1]) : 0u;
             sk[u * 4 + 2] = ok ? dsa_key_from_f32(vv[2]) : 0u;
@@ -3743,7 +3743,7 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
         uint32_t zero_cnt = 0u;
         for (int g = t; g < n4; g += kSel1Threads) {
             const dsa_f4 v = dsa_ldg_f4(sc4 + g);
-            if (all_pg_ok || dsa_ldg_i32(tb + (long)(g >> 2) * bt_cs) >= 0) {
+            if (all_pg_ok || dsa_ldg_i32(tb + (int64_t)(g >> 2) * bt_cs) >= 0) {
                 dsa_hist12_add(v[0], sh_buf, zero_cnt);
                 dsa_hist12_add(v[1], sh_buf, zero_cnt);
                 dsa_hist12_add(v[2], sh_buf, zero_cnt);
@@ -3810,7 +3810,7 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
             const float mx = fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3]));
             const float mn = fminf(fminf(v[0], v[1]), fminf(v[2], v[3]));
             if (!has_r12 || (mx >= f_lo12 && mn <= f_hi12)) {
-                if (all_pg_ok || dsa_ldg_i32(tb + (long)(g >> 2) * bt_cs) >= 0) {
+                if (all_pg_ok || dsa_ldg_i32(tb + (int64_t)(g >> 2) * bt_cs) >= 0) {
                     add_mid(v[0]); add_mid(v[1]); add_mid(v[2]); add_mid(v[3]);
                 }
             }
@@ -3858,7 +3858,7 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
             const float mx = fmaxf(fmaxf(v[0], v[1]), fmaxf(v[2], v[3]));
             const float mn = fminf(fminf(v[0], v[1]), fminf(v[2], v[3]));
             if (!has_r24 || (mx >= f_lo24 && mn <= f_hi24)) {
-                if (all_pg_ok || dsa_ldg_i32(tb + (long)(g >> 2) * bt_cs) >= 0) {
+                if (all_pg_ok || dsa_ldg_i32(tb + (int64_t)(g >> 2) * bt_cs) >= 0) {
                     add_lo8(v[0]); add_lo8(v[1]); add_lo8(v[2]); add_lo8(v[3]);
                 }
             }
@@ -3916,7 +3916,7 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
                        ((k2 == exact_T) ? 4u : 0u) | ((k3 == exact_T) ? 8u : 0u))
                     : 0u;
                 if ((hm_u | em_u) != 0u) {
-                    const int32_t pg = dsa_ldg_i32(tb + (long)(g >> 2) * bt_cs);
+                    const int32_t pg = dsa_ldg_i32(tb + (int64_t)(g >> 2) * bt_cs);
                     if (all_pg_ok || pg >= 0) {
                         sl0 = (pg << 4) | ((g & 3) << 2);
                         hm  = hm_u;
@@ -3969,7 +3969,7 @@ void dsa_token_select_1pass_kernel(TokenSelectArgs a) {
             if (rnk < exact_need) dsa_stg_i32(ou + 2048u - exact_need + rnk, sl);
         }
     }
-    if (t == 0) dsa_stg_i32(Sw->length + (long)m * Sw->len_s, 2048);
+    if (t == 0) dsa_stg_i32(Sw->length + (int64_t)m * Sw->len_s, 2048);
 }
 
 /* ====================================================================== dsa_token_select, split */
@@ -3979,17 +3979,17 @@ constexpr int kSpChunk   = 4096;
 constexpr int kSpItems   = kSpChunk / kSpThreads;
 constexpr int kSpState   = 8;
 
-static inline long sp_stride(long cmax) { return kSpState + 256 * cmax + 2 * cmax; }
-static inline long sp_cmax(long nb, long bs) { return (nb * bs + kSpChunk - 1) / kSpChunk; }
+static inline int64_t sp_stride(int64_t cmax) { return kSpState + 256 * cmax + 2 * cmax; }
+static inline int64_t sp_cmax(int64_t nb, int64_t bs) { return (nb * bs + kSpChunk - 1) / kSpChunk; }
 
 constexpr int kSpGroup = 64;
-static inline bool sel_split(long M, long nb, long bs, long win) {
+static inline bool sel_split(int64_t M, int64_t nb, int64_t bs, int64_t win) {
     return win == 0 && M <= 32 && sp_cmax(nb, bs) >= 4;
 }
 
-__device__ __forceinline__ uint32_t sp_key(const float* sc, const int32_t* tb, int bs, long bt_cs,
+__device__ __forceinline__ uint32_t sp_key(const float* sc, const int32_t* tb, int bs, int64_t bt_cs,
                                            int tok) {
-    const int32_t pg = tb[(long)(bs == 16 ? (tok >> 4) : (tok / bs)) * bt_cs];
+    const int32_t pg = tb[(int64_t)(bs == 16 ? (tok >> 4) : (tok / bs)) * bt_cs];
     const int32_t slot = (pg >= 0)
         ? (int32_t)(pg * bs + (bs == 16 ? (tok & 15) : (tok % bs)))
         : -1;
@@ -3998,16 +3998,16 @@ __device__ __forceinline__ uint32_t sp_key(const float* sc, const int32_t* tb, i
 
 __global__ __launch_bounds__(kSpThreads) void dsa_sel_init_kernel(
     const float* __restrict__ scores, const int32_t* __restrict__ pos,
-    const int32_t* __restrict__ cu, uint32_t* __restrict__ ws, long stride,
-    int nb, int bs, int topk, int win, int nseq, int s_cols, long pos_s, long cu_s, int row0) {
+    const int32_t* __restrict__ cu, uint32_t* __restrict__ ws, int64_t stride,
+    int nb, int bs, int topk, int win, int nseq, int s_cols, int64_t pos_s, int64_t cu_s, int row0) {
     const int m  = (int)blockIdx.x;
     const int mg = m + row0;
     if (threadIdx.x != 0) return;
-    uint32_t* st = ws + (long)m * stride;
+    uint32_t* st = ws + (int64_t)m * stride;
     int seq = -1;
     for (int i = 0; i < nseq; ++i)
-        if (mg >= cu[(long)i * cu_s] && mg < cu[(long)(i + 1) * cu_s]) seq = i;
-    const int p = (seq >= 0) ? pos[(long)mg * pos_s] : -1;
+        if (mg >= cu[(int64_t)i * cu_s] && mg < cu[(int64_t)(i + 1) * cu_s]) seq = i;
+    const int p = (seq >= 0) ? pos[(int64_t)mg * pos_s] : -1;
     int rem = 0;
     if (seq >= 0 && p >= 0) {
         const int max_tok = nb * bs;
@@ -4025,20 +4025,20 @@ __global__ __launch_bounds__(kSpThreads) void dsa_sel_init_kernel(
 
 __global__ __launch_bounds__(kSpThreads) void dsa_sel_hist_kernel(
     const float* __restrict__ scores, const int32_t* __restrict__ bt, uint32_t* __restrict__ ws,
-    long stride, long cmax, int bs, long bt_rs, long bt_cs, long s_ld, int sh) {
+    int64_t stride, int64_t cmax, int bs, int64_t bt_rs, int64_t bt_cs, int64_t s_ld, int sh) {
     __shared__ uint32_t h[256];
     const int c = (int)blockIdx.x, m = (int)blockIdx.y, t = (int)threadIdx.x;
-    if ((long)c >= cmax) return;
+    if ((int64_t)c >= cmax) return;
     const int lane = t & 31;
-    uint32_t* st = ws + (long)m * stride;
+    uint32_t* st = ws + (int64_t)m * stride;
     const int rem = __builtin_amdgcn_readfirstlane((int)st[1]);
     const uint32_t done = (uint32_t)__builtin_amdgcn_readfirstlane((int)st[6]);
     if (done || c * kSpChunk >= rem) return;
     const int seq = __builtin_amdgcn_readfirstlane((int)st[0]);
     const uint32_t fixed = (uint32_t)__builtin_amdgcn_readfirstlane((int)st[2]);
     const uint32_t mask  = (sh == 24) ? 0u : (0xFFFFFFFFu << (sh + 8));
-    const float* sc = scores ? scores + (long)m * s_ld : nullptr;
-    const int32_t* tb = bt + (long)seq * bt_rs;
+    const float* sc = scores ? scores + (int64_t)m * s_ld : nullptr;
+    const int32_t* tb = bt + (int64_t)seq * bt_rs;
     const int b_lo = c * kSpChunk, b_hi = min(rem, b_lo + kSpChunk);
 
     h[t] = 0u;
@@ -4054,7 +4054,7 @@ __global__ __launch_bounds__(kSpThreads) void dsa_sel_hist_kernel(
             const int g = g_lo + u * kSpThreads + t;
             vv[u] = dsa_ldg_f4(sc4 + g);
             int32_t pg = 0;
-            if ((lane & 3) == 0) pg = dsa_ldg_i32(tb + (long)(g >> 2) * bt_cs);
+            if ((lane & 3) == 0) pg = dsa_ldg_i32(tb + (int64_t)(g >> 2) * bt_cs);
             pgs[u] = dsa_quad_bcast0(pg);
         }
         if (sh == 24) {
@@ -4107,19 +4107,19 @@ __global__ __launch_bounds__(kSpThreads) void dsa_sel_hist_kernel(
         }
     }
     lds_barrier();
-    ws[(long)m * stride + kSpState + (long)c * 256 + t] = h[t];
+    ws[(int64_t)m * stride + kSpState + (int64_t)c * 256 + t] = h[t];
 }
 
 __global__ __launch_bounds__(kSpThreads) void dsa_sel_choose_kernel(
-    uint32_t* __restrict__ ws, long stride, int sh) {
+    uint32_t* __restrict__ ws, int64_t stride, int sh) {
     __shared__ uint32_t tot[256], suf[256], wsum[kSelWaves];
     const int m = (int)blockIdx.x, t = (int)threadIdx.x;
-    uint32_t* st = ws + (long)m * stride;
+    uint32_t* st = ws + (int64_t)m * stride;
     const bool done = st[6] != 0u;
     if (done) return;
     const int nch = ((int)st[1] + kSpChunk - 1) / kSpChunk;
     uint32_t s = 0;
-    for (int c = 0; c < nch; ++c) s += ws[(long)m * stride + kSpState + (long)c * 256 + t];
+    for (int c = 0; c < nch; ++c) s += ws[(int64_t)m * stride + kSpState + (int64_t)c * 256 + t];
     tot[t] = s;
     lds_barrier();
     sel_bin_suffix(tot, suf, wsum);
@@ -4137,12 +4137,12 @@ __global__ __launch_bounds__(kSpThreads) void dsa_sel_choose_kernel(
 
 __global__ __launch_bounds__(kSpThreads) void dsa_sel_cnt_kernel(
     const float* __restrict__ scores, const int32_t* __restrict__ bt, uint32_t* __restrict__ ws,
-    long stride, long cmax, int topk, int bs, long bt_rs, long bt_cs, long s_ld) {
+    int64_t stride, int64_t cmax, int topk, int bs, int64_t bt_rs, int64_t bt_cs, int64_t s_ld) {
     __shared__ uint32_t ch_h, ch_e;
     const int c = (int)blockIdx.x, m = (int)blockIdx.y, t = (int)threadIdx.x;
-    if ((long)c >= cmax) return;
+    if ((int64_t)c >= cmax) return;
     const int lane = t & 31;
-    uint32_t* st = ws + (long)m * stride;
+    uint32_t* st = ws + (int64_t)m * stride;
     uint32_t* cnt_h = st + kSpState + 256 * cmax;
     uint32_t* cnt_e = cnt_h + cmax;
     const int rem = __builtin_amdgcn_readfirstlane((int)st[1]);
@@ -4152,8 +4152,8 @@ __global__ __launch_bounds__(kSpThreads) void dsa_sel_cnt_kernel(
     }
     const int seq = __builtin_amdgcn_readfirstlane((int)st[0]);
     const uint32_t T = (uint32_t)__builtin_amdgcn_readfirstlane((int)st[2]);
-    const float* sc = scores ? scores + (long)m * s_ld : nullptr;
-    const int32_t* tb = bt + (long)seq * bt_rs;
+    const float* sc = scores ? scores + (int64_t)m * s_ld : nullptr;
+    const int32_t* tb = bt + (int64_t)seq * bt_rs;
     const int b_lo = c * kSpChunk, b_hi = min(rem, b_lo + kSpChunk);
     const bool all = rem <= topk;
     if (t == 0) { ch_h = 0u; ch_e = 0u; }
@@ -4170,7 +4170,7 @@ __global__ __launch_bounds__(kSpThreads) void dsa_sel_cnt_kernel(
             const int g = g_lo + u * kSpThreads + t;
             vv[u] = dsa_ldg_f4(sc4 + g);
             int32_t pg = 0;
-            if ((lane & 3) == 0) pg = dsa_ldg_i32(tb + (long)(g >> 2) * bt_cs);
+            if ((lane & 3) == 0) pg = dsa_ldg_i32(tb + (int64_t)(g >> 2) * bt_cs);
             pgs[u] = dsa_quad_bcast0(pg);
         }
 #pragma unroll
@@ -4206,16 +4206,16 @@ __global__ __launch_bounds__(kSpThreads) void dsa_sel_cnt_kernel(
 }
 
 __global__ __launch_bounds__(kSpThreads) void dsa_sel_scan_kernel(
-    uint32_t* __restrict__ ws, long stride, long cmax, int topk,
-    int32_t* __restrict__ slots, int32_t* __restrict__ length, long o_ld, long len_s) {
+    uint32_t* __restrict__ ws, int64_t stride, int64_t cmax, int topk,
+    int32_t* __restrict__ slots, int32_t* __restrict__ length, int64_t o_ld, int64_t len_s) {
     __shared__ uint32_t sh_ah;
     const int m = (int)blockIdx.x, t = (int)threadIdx.x;
-    uint32_t* st = ws + (long)m * stride;
+    uint32_t* st = ws + (int64_t)m * stride;
     if (t == 0) {
         uint32_t* cnt_h = st + kSpState + 256 * cmax;
         uint32_t* cnt_e = cnt_h + cmax;
         uint32_t ah = 0, ae = 0;
-        for (long c = 0; c < cmax; ++c) {
+        for (int64_t c = 0; c < cmax; ++c) {
             const uint32_t h = cnt_h[c], e = cnt_e[c];
             cnt_h[c] = ah;
             cnt_e[c] = ae;
@@ -4230,20 +4230,20 @@ __global__ __launch_bounds__(kSpThreads) void dsa_sel_scan_kernel(
     const uint32_t T = (uint32_t)__builtin_amdgcn_readfirstlane((int)st[2]);
     const uint32_t ah = (uint32_t)__builtin_amdgcn_readfirstlane((int)sh_ah);
     const uint32_t total = (rem > topk && T != 0u) ? (uint32_t)topk : ah;
-    int32_t* ou = slots + (long)m * o_ld;
+    int32_t* ou = slots + (int64_t)m * o_ld;
     for (int i = (int)total + t; i < topk; i += kSpThreads) ou[i] = -1;
-    if (t == 0) length[(long)m * len_s] = (int32_t)total;
+    if (t == 0) length[(int64_t)m * len_s] = (int32_t)total;
 }
 
 __global__ __launch_bounds__(kSpThreads) void dsa_sel_write_kernel(
     const float* __restrict__ scores, const int32_t* __restrict__ bt, uint32_t* __restrict__ ws,
-    long stride, long cmax, int topk, int bs, long bt_rs, long bt_cs, long s_ld,
-    int32_t* __restrict__ slots, long o_ld) {
+    int64_t stride, int64_t cmax, int topk, int bs, int64_t bt_rs, int64_t bt_cs, int64_t s_ld,
+    int32_t* __restrict__ slots, int64_t o_ld) {
     __shared__ uint32_t w_he[kSpItems * kSelWaves];
     const int c = (int)blockIdx.x, m = (int)blockIdx.y, t = (int)threadIdx.x;
-    if ((long)c >= cmax) return;
+    if ((int64_t)c >= cmax) return;
     const int lane = t & 31, wave = __builtin_amdgcn_readfirstlane(t >> 5);
-    uint32_t* st = ws + (long)m * stride;
+    uint32_t* st = ws + (int64_t)m * stride;
     const int rem = __builtin_amdgcn_readfirstlane((int)st[1]);
     if (c * kSpChunk >= rem) return;
     uint32_t* cnt_h = st + kSpState + 256 * cmax;
@@ -4252,9 +4252,9 @@ __global__ __launch_bounds__(kSpThreads) void dsa_sel_write_kernel(
     const uint32_t T    = (uint32_t)__builtin_amdgcn_readfirstlane((int)st[2]);
     const uint32_t need = (uint32_t)__builtin_amdgcn_readfirstlane((int)st[3]);
     const bool all = rem <= topk;
-    const float* sc = scores ? scores + (long)m * s_ld : nullptr;
-    const int32_t* tb = bt + (long)seq * bt_rs;
-    int32_t* ou = slots + (long)m * o_ld;
+    const float* sc = scores ? scores + (int64_t)m * s_ld : nullptr;
+    const int32_t* tb = bt + (int64_t)seq * bt_rs;
+    int32_t* ou = slots + (int64_t)m * o_ld;
     const int b_lo = c * kSpChunk, b_hi = min(rem, b_lo + kSpChunk);
 
     if (sc != nullptr && (((uintptr_t)sc & 15u) == 0u) && bs == 16 && b_lo + kSpChunk <= rem) {
@@ -4268,7 +4268,7 @@ __global__ __launch_bounds__(kSpThreads) void dsa_sel_write_kernel(
             const int g = g_lo + u * kSpThreads + t;
             vv[u] = dsa_ldg_f4(sc4 + g);
             int32_t pg = 0;
-            if ((lane & 3) == 0) pg = dsa_ldg_i32(tb + (long)(g >> 2) * bt_cs);
+            if ((lane & 3) == 0) pg = dsa_ldg_i32(tb + (int64_t)(g >> 2) * bt_cs);
             pgs[u] = dsa_quad_bcast0(pg);
         }
         int32_t  base_sl[kVecU];
@@ -4368,11 +4368,11 @@ __global__ __launch_bounds__(kSpThreads) void dsa_sel_write_kernel(
             const uint32_t rh = run_h + (off_he & 0xFFFFu) + (uint32_t)__popc(mh[u] & below);
             const uint32_t re = run_e + (off_he >> 16) + (uint32_t)__popc(me[u] & below);
             if (hi && rh < (uint32_t)topk) {
-                const int32_t pg = tb[(long)(bs == 16 ? (b >> 4) : (b / bs)) * bt_cs];
+                const int32_t pg = tb[(int64_t)(bs == 16 ? (b >> 4) : (b / bs)) * bt_cs];
                 ou[rh] = (pg >= 0) ? (int32_t)(pg * bs + (bs == 16 ? (b & 15) : (b % bs))) : -1;
             }
             if (eq && re < need) {
-                const int32_t pg = tb[(long)(bs == 16 ? (b >> 4) : (b / bs)) * bt_cs];
+                const int32_t pg = tb[(int64_t)(bs == 16 ? (b >> 4) : (b / bs)) * bt_cs];
                 ou[(uint32_t)topk - need + re] =
                     (pg >= 0) ? (int32_t)(pg * bs + (bs == 16 ? (b & 15) : (b % bs))) : -1;
             }
@@ -4385,10 +4385,10 @@ __global__ __launch_bounds__(kSpThreads) void dsa_sel_write_kernel(
 static int select_split_launch(const RadArgs* a, RadStream s, const float* scores,
                                const int32_t* bt, const int32_t* pos, const int32_t* cu,
                                int32_t* slots, int32_t* length, int nb, int bs, int topk, int win,
-                               int nseq, int s_cols, long s_ld, long bt_rs, long bt_cs, long o_ld,
-                               long pos_s, long cu_s, long len_s, long M, int row0) {
-    const long cmax   = sp_cmax(nb, bs);
-    const long stride = sp_stride(cmax);
+                               int nseq, int s_cols, int64_t s_ld, int64_t bt_rs, int64_t bt_cs, int64_t o_ld,
+                               int64_t pos_s, int64_t cu_s, int64_t len_s, int64_t M, int row0) {
+    const int64_t cmax   = sp_cmax(nb, bs);
+    const int64_t stride = sp_stride(cmax);
     const unsigned cx = (unsigned)cmax;
     uint32_t* ws      = (uint32_t*)a->scratch;
     int rc = HALO_EMIT(s, dsa_sel_init_kernel, dim3((unsigned)M), dim3(kSpThreads), 0, scores,
@@ -4421,16 +4421,16 @@ static int token_score_impl(const RadArgs* a, RadStream s, bool packed) {
     for (int i = 0; i < 8; ++i)
         if (!a->t[i].data) return HALO_NO(RAD_E_INVAL);
 
-    const long n      = (long)halo_geti_or(a, "n", 0);
-    const long h      = (long)halo_geti_or(a, "heads", 0);
-    const long win    = (long)halo_geti_or(a, "window", -1);
-    const long bs     = (long)halo_geti_or(a, "block_size", 0);
-    const long seqs_p = (long)halo_geti_or(a, "seqs", 0);
-    const long part   = (long)halo_geti_or(a, "row_part", -1);
-    const long M_t    = out.rank == 2 ? (long)out.shape[0]
-                                      : (out.rank == 1 && gate.rank >= 1 ? (long)gate.shape[0] : 0);
-    const long M_b    = (long)halo_geti_or(a, "M", M_t);
-    const long M_p    = std::min(M_t, M_b);
+    const int64_t n      = (int64_t)halo_geti_or(a, "n", 0);
+    const int64_t h      = (int64_t)halo_geti_or(a, "heads", 0);
+    const int64_t win    = (int64_t)halo_geti_or(a, "window", -1);
+    const int64_t bs     = (int64_t)halo_geti_or(a, "block_size", 0);
+    const int64_t seqs_p = (int64_t)halo_geti_or(a, "seqs", 0);
+    const int64_t part   = (int64_t)halo_geti_or(a, "row_part", -1);
+    const int64_t M_t    = out.rank == 2 ? (int64_t)out.shape[0]
+                                      : (out.rank == 1 && gate.rank >= 1 ? (int64_t)gate.shape[0] : 0);
+    const int64_t M_b    = (int64_t)halo_geti_or(a, "M", M_t);
+    const int64_t M_p    = std::min(M_t, M_b);
 
     if (h > 0 && q.rank == 2 && qs.rank == 2 && qs.shape[1] == 1 && gate.rank == 2 &&
         q.shape[0] == gate.shape[0] * h && qs.shape[0] == q.shape[0]) {
@@ -4456,25 +4456,25 @@ static int token_score_impl(const RadArgs* a, RadStream s, bool packed) {
     if (cu_part && part < 0) return HALO_NO(RAD_E_INVAL);
     if (cu_part && !is_i32(cu_part)) return HALO_NO(RAD_E_DTYPE);
 
-    const long rows = M_p;
+    const int64_t rows = M_p;
     if (part > 0 && part > INT_MAX / rows) return HALO_NO(RAD_E_SHAPE);
-    const long row0 = part > 0 ? part * rows : 0;
+    const int64_t row0 = part > 0 ? part * rows : 0;
 
     if (bt.rank != 2 || bt.shape[0] < 1 || bt.shape[0] > INT_MAX || bt.shape[1] < 1 ||
         bt.stride[1] < 1 || bt.stride[0] < bt.shape[1] * bt.stride[1])
         return HALO_NO(RAD_E_SHAPE);
-    long out_cols = 0, out_stride = 0;
+    int64_t out_cols = 0, out_stride = 0;
     if (out.rank == 2) {
         if (out.shape[0] < rows || out.shape[1] < 1 || out.shape[1] > INT_MAX - 31 ||
             out.stride[1] != 1 || out.stride[0] < out.shape[1] ||
             out.shape[1] > bt.shape[1] * bs)
             return HALO_NO(RAD_E_SHAPE);
-        out_cols   = (long)out.shape[1];
-        out_stride = (long)out.stride[0];
+        out_cols   = (int64_t)out.shape[1];
+        out_stride = (int64_t)out.stride[0];
     } else if (out.rank == 1) {
         if (bt.shape[1] > (INT_MAX - 31) / bs) return HALO_NO(RAD_E_SHAPE);
-        const long live_cols = (long)bt.shape[1] * bs;
-        if (live_cols < 1 || out.stride[0] != 1 || (long)out.shape[0] < rows * live_cols)
+        const int64_t live_cols = (int64_t)bt.shape[1] * bs;
+        if (live_cols < 1 || out.stride[0] != 1 || (int64_t)out.shape[0] < rows * live_cols)
             return HALO_NO(RAD_E_SHAPE);
         out_cols   = live_cols;
         out_stride = live_cols;
@@ -4511,9 +4511,9 @@ static int token_score_impl(const RadArgs* a, RadStream s, bool packed) {
 
     const float norm = 1.0f / std::sqrt((float)(h * n));
     TokenScoreMeta m{
-        (long)q.stride[0], (long)q.stride[1], (long)qs.stride[0], (long)qs.stride[1],
-        (long)gate.stride[0], (long)gate.stride[1], (long)cache.stride[0], (long)cache.stride[2],
-        (long)bt.stride[0], (long)bt.stride[1], (long)cu.stride[0], (long)pos.stride[0],
+        (int64_t)q.stride[0], (int64_t)q.stride[1], (int64_t)qs.stride[0], (int64_t)qs.stride[1],
+        (int64_t)gate.stride[0], (int64_t)gate.stride[1], (int64_t)cache.stride[0], (int64_t)cache.stride[2],
+        (int64_t)bt.stride[0], (int64_t)bt.stride[1], (int64_t)cu.stride[0], (int64_t)pos.stride[0],
         out_stride, (int)rows, (int)out_cols, (int)bt.shape[0], (int)cache.shape[0],
         (int)bs, (int)win, (int)row0, norm, (int)h, 1
     };
@@ -4522,25 +4522,25 @@ static int token_score_impl(const RadArgs* a, RadStream s, bool packed) {
     if (packed) {
         if (h != 4) return HALO_NO(RAD_E_SHAPE);
         constexpr int rpt = 4;
-        const long tiles = m.seqs == 1 ? (rows + rpt - 1) / rpt : std::max(1L, (rows / m.seqs) / rpt);
+        const int64_t tiles = m.seqs == 1 ? (rows + rpt - 1) / rpt : std::max<int64_t>(1LL, (rows / m.seqs) / rpt);
         const int rg     = tiles >= 8 ? 8 : tiles >= 4 ? 4 : tiles >= 2 ? 2 : 1;
-        const long nt    = (m.cols + kP4Keys - 1) / kP4Keys;
-        const long gy    = (rows + rg * rpt - 1) / (rg * rpt);
-        const long want  = std::max(1L, 512L / gy);
-        const int kiter  = (int)std::min<long>(kP4Iter, std::max(1L, (nt + want - 1) / want));
+        const int64_t nt    = (m.cols + kP4Keys - 1) / kP4Keys;
+        const int64_t gy    = (rows + rg * rpt - 1) / (rg * rpt);
+        const int64_t want  = std::max<int64_t>(1LL, 512LL / gy);
+        const int kiter  = (int)std::min<int64_t>(kP4Iter, std::max<int64_t>(1LL, (nt + want - 1) / want));
         const unsigned gx   = (unsigned)((nt + kiter - 1) / kiter);
         const unsigned gy_u = (unsigned)gy;
         const bool chain_p4 = halo_geti_or(a, "chain", 0) != 0 &&
-                              (long)gx * gy * 4 <= kChainMaxWaves && (long)gx * gy <= 128;
+                              (int64_t)gx * gy * 4 <= kChainMaxWaves && (int64_t)gx * gy <= 128;
         if (cu_part) {
             const int rc = chain_p4
                 ? HALO_EMIT(s, dsa_rebase_cu_kernel<r4dchain>, dim3(1), dim3(64), 0,
                             (const int32_t*)cu.data, (int32_t*)cu_part->data,
-                            (long)cu.stride[0], (long)cu_part->stride[0],
+                            (int64_t)cu.stride[0], (int64_t)cu_part->stride[0],
                             (int)cu.shape[0], (int)row0)
                 : HALO_EMIT(s, dsa_rebase_cu_kernel<HaloUnchained>, dim3(1), dim3(64), 0,
                             (const int32_t*)cu.data, (int32_t*)cu_part->data,
-                            (long)cu.stride[0], (long)cu_part->stride[0],
+                            (int64_t)cu.stride[0], (int64_t)cu_part->stride[0],
                             (int)cu.shape[0], (int)row0);
             if (rc != RAD_OK) return rc;
         }
@@ -4567,7 +4567,7 @@ static int token_score_impl(const RadArgs* a, RadStream s, bool packed) {
     if (cu_part) {
         const int rc = HALO_EMIT(s, dsa_rebase_cu_kernel<HaloUnchained>, dim3(1), dim3(64), 0,
                                  (const int32_t*)cu.data, (int32_t*)cu_part->data,
-                                 (long)cu.stride[0], (long)cu_part->stride[0],
+                                 (int64_t)cu.stride[0], (int64_t)cu_part->stride[0],
                                  (int)cu.shape[0], (int)row0);
         if (rc != RAD_OK) return rc;
     }
@@ -4610,13 +4610,13 @@ static int token_select_impl(const RadArgs* a, RadStream s, bool batched) {
         !is_i32(slots) || !is_i32(length))
         return HALO_NO(RAD_E_DTYPE);
 
-    const long M_t    = pos->rank >= 1 ? (long)pos->shape[0] : 0;
-    const long M_p    = (long)halo_geti_or(a, "M", M_t);
-    const long M      = std::min(M_t, M_p);
-    const long topk   = (long)halo_geti_or(a, "topk", 0);
-    const long win    = (long)halo_geti_or(a, "window", -1);
-    const long bs     = (long)halo_geti_or(a, "block_size", 0);
-    const long seqs_p = (long)halo_geti_or(a, "seqs", 0);
+    const int64_t M_t    = pos->rank >= 1 ? (int64_t)pos->shape[0] : 0;
+    const int64_t M_p    = (int64_t)halo_geti_or(a, "M", M_t);
+    const int64_t M      = std::min(M_t, M_p);
+    const int64_t topk   = (int64_t)halo_geti_or(a, "topk", 0);
+    const int64_t win    = (int64_t)halo_geti_or(a, "window", -1);
+    const int64_t bs     = (int64_t)halo_geti_or(a, "block_size", 0);
+    const int64_t seqs_p = (int64_t)halo_geti_or(a, "seqs", 0);
     if (M_t < 1 || M_p < 1 || M < 1 || M > 65535 || topk < 1 || win < 0 || bs < 1 || seqs_p < 1)
         return HALO_NO(RAD_E_SHAPE);
 
@@ -4631,18 +4631,18 @@ static int token_select_impl(const RadArgs* a, RadStream s, bool batched) {
         return HALO_NO(RAD_E_SHAPE);
     if (length->rank != 1 || length->shape[0] < M || length->stride[0] < 1)
         return HALO_NO(RAD_E_SHAPE);
-    const long max_tok = (long)bt->shape[1] * bs;
-    long s_cols = 0, s_ld = 0;
+    const int64_t max_tok = (int64_t)bt->shape[1] * bs;
+    int64_t s_cols = 0, s_ld = 0;
     if (scores) {
         if (scores->rank == 2) {
             if (scores->shape[0] < M || scores->shape[1] < 1 ||
                 scores->stride[1] != 1 || scores->stride[0] < scores->shape[1])
                 return HALO_NO(RAD_E_SHAPE);
-            s_cols = (long)scores->shape[1];
-            s_ld   = (long)scores->stride[0];
+            s_cols = (int64_t)scores->shape[1];
+            s_ld   = (int64_t)scores->stride[0];
         } else if (scores->rank == 1) {
             if (bt->shape[1] > INT_MAX / bs || max_tok < 1 ||
-                scores->stride[0] != 1 || (long)scores->shape[0] < M * max_tok)
+                scores->stride[0] != 1 || (int64_t)scores->shape[0] < M * max_tok)
                 return HALO_NO(RAD_E_SHAPE);
             s_cols = max_tok;
             s_ld   = max_tok;
@@ -4651,22 +4651,22 @@ static int token_select_impl(const RadArgs* a, RadStream s, bool batched) {
         }
     }
 
-    const long sc_lim = scores ? std::min<long>(s_cols, max_tok) : max_tok;
+    const int64_t sc_lim = scores ? std::min<int64_t>(s_cols, max_tok) : max_tok;
     int cap = (M <= kSelMaxM) ? select_lds_cap() : 0;
-    if ((long)cap > sc_lim) cap = (int)sc_lim;
+    if ((int64_t)cap > sc_lim) cap = (int)sc_lim;
 
-    if (batched && sel_split(M, (long)bt->shape[1], bs, win) && a->scratch &&
-        a->scratch_bytes >= M * sp_stride(sp_cmax((long)bt->shape[1], bs)) * 4) {
-        for (long g0 = 0; g0 < M; g0 += kSpGroup) {
-            const long gm = std::min(M - g0, (long)kSpGroup);
+    if (batched && sel_split(M, (int64_t)bt->shape[1], bs, win) && a->scratch &&
+        a->scratch_bytes >= M * sp_stride(sp_cmax((int64_t)bt->shape[1], bs)) * 4) {
+        for (int64_t g0 = 0; g0 < M; g0 += kSpGroup) {
+            const int64_t gm = std::min(M - g0, (int64_t)kSpGroup);
             const int rc = select_split_launch(
                 a, s, scores ? (const float*)scores->data + g0 * s_ld : nullptr,
                 (const int32_t*)bt->data, (const int32_t*)pos->data, (const int32_t*)cu->data,
-                (int32_t*)slots->data + g0 * (long)slots->stride[0],
-                (int32_t*)length->data + g0 * (long)length->stride[0], (int)bt->shape[1], (int)bs,
-                (int)topk, (int)win, (int)bt->shape[0], (int)s_cols, s_ld, (long)bt->stride[0],
-                (long)bt->stride[1], (long)slots->stride[0], (long)pos->stride[0],
-                (long)cu->stride[0], (long)length->stride[0], gm, (int)g0);
+                (int32_t*)slots->data + g0 * (int64_t)slots->stride[0],
+                (int32_t*)length->data + g0 * (int64_t)length->stride[0], (int)bt->shape[1], (int)bs,
+                (int)topk, (int)win, (int)bt->shape[0], (int)s_cols, s_ld, (int64_t)bt->stride[0],
+                (int64_t)bt->stride[1], (int64_t)slots->stride[0], (int64_t)pos->stride[0],
+                (int64_t)cu->stride[0], (int64_t)length->stride[0], gm, (int)g0);
             if (rc != RAD_OK) return rc;
         }
         return RAD_OK;
@@ -4677,8 +4677,8 @@ static int token_select_impl(const RadArgs* a, RadStream s, bool batched) {
             (const int32_t*)bt->data, (const int32_t*)pos->data,
             (const int32_t*)cu->data, (int32_t*)slots->data,
             (int32_t*)length->data,
-            s_ld, (long)bt->stride[0], (long)bt->stride[1], (long)slots->stride[0],
-            (long)pos->stride[0], (long)cu->stride[0], (long)length->stride[0],
+            s_ld, (int64_t)bt->stride[0], (int64_t)bt->stride[1], (int64_t)slots->stride[0],
+            (int64_t)pos->stride[0], (int64_t)cu->stride[0], (int64_t)length->stride[0],
             (int)M, (int)bt->shape[1], (int)bs, (int)topk, (int)win, (int)bt->shape[0],
             (int)s_cols
         };
@@ -4688,7 +4688,7 @@ static int token_select_impl(const RadArgs* a, RadStream s, bool batched) {
             return HALO_EMIT(s, dsa_token_select_batched_kernel<r4dchain>, dim3((unsigned)M),
                              dim3(kSelThreads), 0, sargs);
         if (scores != nullptr && topk == 2048 && win == 0 && bs == 16 &&
-            (((uintptr_t)scores->data & 15u) == 0u) && ((s_ld & 3L) == 0L) &&
+            (((uintptr_t)scores->data & 15u) == 0u) && ((s_ld & 3LL) == 0LL) &&
             sc_lim >= kSel1MinCols) {
             return HALO_EMIT(s, dsa_token_select_1pass_kernel, dim3((unsigned)M),
                              dim3(kSel1Threads), 0, sargs);
@@ -4702,12 +4702,12 @@ static int token_select_impl(const RadArgs* a, RadStream s, bool batched) {
                      (const int32_t*)bt->data, (const int32_t*)pos->data,
                      (const int32_t*)cu->data, (int32_t*)slots->data, (int32_t*)length->data,
                      (int)M, (int)bt->shape[1], (int)bs, (int)topk, (int)win, (int)bt->shape[0],
-                     (int)s_cols, s_ld, (long)bt->stride[0], (long)bt->stride[1],
-                     (long)slots->stride[0], (long)pos->stride[0], (long)cu->stride[0],
-                     (long)length->stride[0], cap);
+                     (int)s_cols, s_ld, (int64_t)bt->stride[0], (int64_t)bt->stride[1],
+                     (int64_t)slots->stride[0], (int64_t)pos->stride[0], (int64_t)cu->stride[0],
+                     (int64_t)length->stride[0], cap);
 }
 
-constexpr long kSpMaxChunks = (1l << 20) / kSpChunk;
+constexpr int64_t kSpMaxChunks = (1LL << 20) / kSpChunk;
 
 } /* namespace */
 
@@ -4734,11 +4734,11 @@ extern "C" int halo_rad_dsa_index_store(const RadArgs* a, RadStream s) {
         if (gin && (!is_bf16(gin) || !is_f32(gout))) return HALO_NO(RAD_E_DTYPE);
     }
 
-    const long M_t = sm->rank >= 1 ? (long)sm->shape[0] : 0;
-    const long M_p = (long)halo_geti_or(a, "M", M_t);
-    const long M   = std::min(M_t, M_p);
-    const long n   = (long)halo_geti_or(a, "n", 0);
-    const long bs  = (long)halo_geti_or(a, "block_size", 0);
+    const int64_t M_t = sm->rank >= 1 ? (int64_t)sm->shape[0] : 0;
+    const int64_t M_p = (int64_t)halo_geti_or(a, "M", M_t);
+    const int64_t M   = std::min(M_t, M_p);
+    const int64_t n   = (int64_t)halo_geti_or(a, "n", 0);
+    const int64_t bs  = (int64_t)halo_geti_or(a, "block_size", 0);
     if (M_t < 1 || M_p < 1 || M < 1 || M > INT_MAX - 3 || n != 128 || bs < 1)
         return HALO_NO(RAD_E_SHAPE);
 
@@ -4751,12 +4751,12 @@ extern "C" int halo_rad_dsa_index_store(const RadArgs* a, RadStream s) {
         (cache->stride[0] % 4) != 0 || ((uintptr_t)cache->data & 3) != 0)
         return HALO_NO(RAD_E_SHAPE);
 
-    const long gx = (M + 3) / 4;
+    const int64_t gx = (M + 3) / 4;
     const unsigned gx_u = (unsigned)gx;
     const unsigned blk_thr = (M <= 4) ? (unsigned)(M * 32) : 128u;
     const unsigned blk_w = blk_thr / 32u;
     const bool chain = halo_geti_or(a, "chain", 0) != 0 &&
-                       gx * (long)blk_w <= kChainMaxWaves && gx <= 128;
+                       gx * (int64_t)blk_w <= kChainMaxWaves && gx <= 128;
 
     if (!fused) {
         if (k->rank != 2 || k->shape[0] < M || k->shape[1] != n || k->stride[1] != 1 ||
@@ -4775,13 +4775,13 @@ extern "C" int halo_rad_dsa_index_store(const RadArgs* a, RadStream s) {
             return HALO_EMIT(s, dsa_index_store_kernel<r4dchain>, dim3(gx_u), dim3(blk_thr), 0,
                              (const uint8_t*)k->data, (const float*)ks->data,
                              (const int32_t*)sm->data, (uint8_t*)cache->data, (int)M, (int)bs,
-                             (long)cache->shape[0], (long)k->stride[0], (long)ks->stride[0],
-                             (long)sm->stride[0], (long)cache->stride[0], (long)cache->stride[2]);
+                             (int64_t)cache->shape[0], (int64_t)k->stride[0], (int64_t)ks->stride[0],
+                             (int64_t)sm->stride[0], (int64_t)cache->stride[0], (int64_t)cache->stride[2]);
         return HALO_EMIT(s, dsa_index_store_kernel<HaloUnchained>, dim3(gx_u), dim3(blk_thr), 0,
                          (const uint8_t*)k->data, (const float*)ks->data, (const int32_t*)sm->data,
-                         (uint8_t*)cache->data, (int)M, (int)bs, (long)cache->shape[0],
-                         (long)k->stride[0], (long)ks->stride[0], (long)sm->stride[0],
-                         (long)cache->stride[0], (long)cache->stride[2]);
+                         (uint8_t*)cache->data, (int)M, (int)bs, (int64_t)cache->shape[0],
+                         (int64_t)k->stride[0], (int64_t)ks->stride[0], (int64_t)sm->stride[0],
+                         (int64_t)cache->stride[0], (int64_t)cache->stride[2]);
     }
 
     const double eps_d = halo_getf(a, "eps", 1e-6);
@@ -4794,7 +4794,7 @@ extern "C" int halo_rad_dsa_index_store(const RadArgs* a, RadStream s) {
     if (nb && (nb->rank != 1 || nb->shape[0] < n || nb->stride[0] != 1)) return HALO_NO(RAD_E_SHAPE);
 
     int gate_cols = 0;
-    long gip = 0, gop = 0;
+    int64_t gip = 0, gop = 0;
     if (gin) {
         if (gin->rank != 2 || gout->rank != 2 || gin->shape[0] < M || gout->shape[0] < M ||
             gin->shape[1] < 1 || gin->shape[1] > INT_MAX || gout->shape[1] != gin->shape[1] ||
@@ -4802,8 +4802,8 @@ extern "C" int halo_rad_dsa_index_store(const RadArgs* a, RadStream s) {
             gout->stride[0] < gout->shape[1])
             return HALO_NO(RAD_E_SHAPE);
         gate_cols = (int)gin->shape[1];
-        gip = (long)gin->stride[0];
-        gop = (long)gout->stride[0];
+        gip = (int64_t)gin->stride[0];
+        gop = (int64_t)gout->stride[0];
     }
 
     const bool aligned = ((uintptr_t)k->data & 7u) == 0 && (k->stride[0] & 3) == 0 &&
@@ -4821,25 +4821,25 @@ extern "C" int halo_rad_dsa_index_store(const RadArgs* a, RadStream s) {
         if (chain)
             return HALO_EMIT(s, (dsa_index_store_fused_kernel<true, r4dchain>), dim3(gx_u),
                              dim3(blk_thr), 0, k_p, sm_p, c_p, nw_p, nb_p, gin_p, go_p, (int)M,
-                             (int)bs, gate_cols, eps, (long)cache->shape[0], (long)k->stride[0],
-                             (long)sm->stride[0], (long)cache->stride[0], (long)cache->stride[2],
+                             (int)bs, gate_cols, eps, (int64_t)cache->shape[0], (int64_t)k->stride[0],
+                             (int64_t)sm->stride[0], (int64_t)cache->stride[0], (int64_t)cache->stride[2],
                              gip, gop);
         return HALO_EMIT(s, (dsa_index_store_fused_kernel<true, HaloUnchained>), dim3(gx_u),
                          dim3(blk_thr), 0, k_p, sm_p, c_p, nw_p, nb_p, gin_p, go_p, (int)M, (int)bs,
-                         gate_cols, eps, (long)cache->shape[0], (long)k->stride[0],
-                         (long)sm->stride[0], (long)cache->stride[0], (long)cache->stride[2],
+                         gate_cols, eps, (int64_t)cache->shape[0], (int64_t)k->stride[0],
+                         (int64_t)sm->stride[0], (int64_t)cache->stride[0], (int64_t)cache->stride[2],
                          gip, gop);
     }
     if (chain)
         return HALO_EMIT(s, (dsa_index_store_fused_kernel<false, r4dchain>), dim3(gx_u),
                          dim3(blk_thr), 0, k_p, sm_p, c_p, nw_p, nb_p, gin_p, go_p, (int)M, (int)bs,
-                         gate_cols, eps, (long)cache->shape[0], (long)k->stride[0],
-                         (long)sm->stride[0], (long)cache->stride[0], (long)cache->stride[2],
+                         gate_cols, eps, (int64_t)cache->shape[0], (int64_t)k->stride[0],
+                         (int64_t)sm->stride[0], (int64_t)cache->stride[0], (int64_t)cache->stride[2],
                          gip, gop);
     return HALO_EMIT(s, (dsa_index_store_fused_kernel<false, HaloUnchained>), dim3(gx_u),
                      dim3(blk_thr), 0, k_p, sm_p, c_p, nw_p, nb_p, gin_p, go_p, (int)M, (int)bs,
-                     gate_cols, eps, (long)cache->shape[0], (long)k->stride[0],
-                     (long)sm->stride[0], (long)cache->stride[0], (long)cache->stride[2], gip, gop);
+                     gate_cols, eps, (int64_t)cache->shape[0], (int64_t)k->stride[0],
+                     (int64_t)sm->stride[0], (int64_t)cache->stride[0], (int64_t)cache->stride[2], gip, gop);
 }
 
 extern "C" int halo_rad_dsa_token_score(const RadArgs* a, RadStream s) {
@@ -4851,7 +4851,7 @@ extern "C" int halo_rad_dsa_token_score_h4(const RadArgs* a, RadStream s) {
 }
 
 extern "C" int64_t halo_rad_dsa_token_select_nemo_scratch(const RadArgs* a) {
-    const long M = (long)halo_geti_or(a, "M", 0);
+    const int64_t M = (int64_t)halo_geti_or(a, "M", 0);
     if (M < 1 || M > 32) return 0;
     return (int64_t)M * sp_stride(kSpMaxChunks) * 4;
 }

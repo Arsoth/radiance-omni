@@ -69,7 +69,7 @@ static std::string device_inventory(const DeviceBackend* b) {
     return s;
 }
 
-#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP && !defined(_WIN32)
 /* With amdgpu.cwsr_enable=0 (compute wave save/restore off) a queue eviction hangs the GPU. The
  * driver evicts a process's queues when card-mapped host memory is moved or reclaimed, and a serve
  * maps gigabytes of it. Without CWSR the driver waits for the queue to drain, a busy queue never
@@ -98,12 +98,20 @@ static DeviceBackend g_host_beside_hip;
 
 static const DeviceBackend* select_backend() {
 #if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+#ifdef _WIN32
+    if (const DeviceBackend* b = hip_win32_backend_if_present()) {
+        RAD_INFO("device: HIP (Win32) backend, %d device(s) [%s]", b->count(),
+                 device_inventory(b).c_str());
+        return b;
+    }
+#else
     if (const DeviceBackend* b = aql_backend_if_present()) {
         RAD_INFO("device: AQL backend, %d device(s) [%s]", b->count(),
                  device_inventory(b).c_str());
         warn_cwsr_off();
         return b;
     }
+#endif
 #endif
 #if defined(RAD_HAVE_CUDA) && RAD_HAVE_CUDA
     if (const DeviceBackend* b = cuda_backend_if_present()) {
@@ -113,12 +121,15 @@ static const DeviceBackend* select_backend() {
     }
     RAD_INFO("device: built with CUDA but no NVIDIA GPU is visible -- using the host backend");
 #endif
-#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP && !defined(_WIN32)
     RAD_INFO("device: built with HIP but no device is visible -- using the host backend");
     g_host_beside_hip = *host_backend();
     g_host_beside_hip.code_mark = aql_code_registered;
     const DeviceBackend* b = &g_host_beside_hip;
 #else
+#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+    RAD_INFO("device: built with HIP but no AMD GPU is visible -- using the host backend");
+#endif
     const DeviceBackend* b = host_backend();
 #endif
     RAD_INFO("device: host backend, %d device(s) [%s]", b->count(), device_inventory(b).c_str());
@@ -652,7 +663,9 @@ std::string dev_fault_where(const void* p) {
 }
 
 int dev_settle_maps() {
-    if (device_is_host() || std::strcmp(dev()->name, "cuda") == 0) return RAD_OK;
+    if (device_is_host() || std::strcmp(dev()->name, "cuda") == 0 ||
+        std::strcmp(dev()->name, "hip-win32") == 0)
+        return RAD_OK;
     void* x = dev()->alloc(4096, RAD_MEM_HOST_PINNED);
     if (!x) {
         device_set_error("vmem: no page of pinned host memory to flush the cards' translations with");

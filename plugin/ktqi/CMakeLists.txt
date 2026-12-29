@@ -155,11 +155,25 @@ if(KTQ_BUILD_TESTS)
     set_tests_properties(ktqi_nt_prep_arch_test PROPERTIES LABELS "host;unit;fast")
   endif()
 
-  add_library(ktqi_schema_probe MODULE
-    tests/ktqi_schema_probe.c
-    $<TARGET_OBJECTS:ktq_embed_host>
-    $<TARGET_OBJECTS:ktq_import_c>
-  )
+  if(WIN32)
+    add_library(ktqi_schema_probe SHARED
+      tests/ktqi_schema_probe.c
+      $<TARGET_OBJECTS:ktq_embed_host>
+      $<TARGET_OBJECTS:ktq_import_c>
+    )
+    set_target_properties(ktqi_schema_probe PROPERTIES
+      WINDOWS_EXPORT_ALL_SYMBOLS ON
+      RUNTIME_OUTPUT_DIRECTORY ${RAD_PLUGIN_OUT}/testkernels/ktqiprobe)
+    if(TARGET radiance::win_compat)
+      target_link_libraries(ktqi_schema_probe PRIVATE radiance::win_compat)
+    endif()
+  else()
+    add_library(ktqi_schema_probe MODULE
+      tests/ktqi_schema_probe.c
+      $<TARGET_OBJECTS:ktq_embed_host>
+      $<TARGET_OBJECTS:ktq_import_c>
+    )
+  endif()
   file(MAKE_DIRECTORY ${RAD_PLUGIN_OUT}/testkernels/ktqiprobe)
   set_target_properties(ktqi_schema_probe PROPERTIES
     PREFIX ""
@@ -213,9 +227,13 @@ if(KTQ_OOT_HIP)
     set(_ktqi_id "nogit")
   endif()
   target_compile_definitions(ktqi PRIVATE
+    RAD_HAVE_HIP=1
     "KTQI_BUILD_TARGET=\"${_ktqi_bt}\""
     "KTQI_BUILD_ID=\"${_ktqi_id}\""
   )
+  if(WIN32 AND RAD_HIP_RUNTIME)
+    target_link_libraries(ktqi PRIVATE ${RAD_HIP_RUNTIME})
+  endif()
   if(KTQI_LIBM)
     target_link_libraries(ktqi PRIVATE ${KTQI_LIBM})
   endif()
@@ -273,8 +291,14 @@ if(KTQ_OOT_HIP AND KTQ_BUILD_TESTS)
 
   foreach(t ktqi_gpu_test ktqi_test_twopass ktqi_test_ks ktqi_test_r16 ktqi_test_aq ktqi_test_rerank ktqi_test_moe ktqi_bench_twopass embed_ktqi_gpu_test)
     target_link_libraries(${t} PRIVATE ktq_import_headers)
+    if(RAD_HIP_RUNTIME)
+      target_link_libraries(${t} PRIVATE ${RAD_HIP_RUNTIME})
+    endif()
     if(KTQI_DL)
       target_link_libraries(${t} PRIVATE ${KTQI_DL})
+    endif()
+    if(WIN32 AND TARGET radiance::win_compat)
+      target_link_libraries(${t} PRIVATE radiance::win_compat)
     endif()
     if(KTQI_LIBM)
       target_link_libraries(${t} PRIVATE ${KTQI_LIBM})

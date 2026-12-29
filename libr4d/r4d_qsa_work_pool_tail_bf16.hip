@@ -60,7 +60,7 @@ __device__ __forceinline__ float qbt_block_sum(float v, float* lds) {
     uint16_t* __restrict__ cache, int T, int ring, int seqs, int slots, int W, int rd,          \
     float eps, float wadd, float theta, float rdiv, int mode_id, int sec0, int sec1, int sec2,  \
     RadYarn yarn, int k_ld, int s_slot, int s_row, int sidx_ld, int bt_ld, int bstep,           \
-    int rplane, long cache_pitch, int pages
+    int rplane, int64_t cache_pitch, int pages
 
 template <int N, int GPW, bool WF32>
 __device__ __forceinline__ void qsa_work_bkey_tail_body(QBT_PARAMS) {
@@ -293,7 +293,7 @@ extern "C" int r4d_rad_qsa_work_bkey_tail(const RadArgs* a, RadStream stream) {
 
     const char* mode = r4d_gets(a, "mode");
     int mode_id = 0;
-    long sec0 = 0, sec1 = 0, sec2 = 0;
+    long long sec0 = 0, sec1 = 0, sec2 = 0;
     if (!mode || std::strcmp(mode, "neox") == 0) {
         mode_id = 0;
     } else if (std::strcmp(mode, "mrope") == 0) {
@@ -305,7 +305,7 @@ extern "C" int r4d_rad_qsa_work_bkey_tail(const RadArgs* a, RadStream stream) {
     }
     if (mode_id == 2 || mode_id == 3) {
         const char* s = r4d_gets(a, "sections");
-        if (!s || std::sscanf(s, "%ld %ld %ld", &sec0, &sec1, &sec2) != 3 ||
+        if (!s || std::sscanf(s, "%lld %lld %lld", &sec0, &sec1, &sec2) != 3 ||
             sec0 < 0 || sec1 < 0 || sec2 < 0 || sec0 + sec1 + sec2 != rd / 2)
             return R4D_NO(RAD_E_SHAPE);
     }
@@ -380,7 +380,7 @@ extern "C" int r4d_rad_qsa_work_bkey_tail(const RadArgs* a, RadStream stream) {
              (int)tl->shape[0], (int)W, (int)rd, eps, wadd, theta, rdiv, mode_id,               \
              (int)sec0, (int)sec1, (int)sec2, yarn, (int)kp, (int)tl->stride[0],                \
              (int)tl->stride[2], (int)sxp, (int)btp, (int)bstep,                                \
-             rp ? (int)rp->shape[1] : 0, (long)cache_pitch, (int)pages)
+             rp ? (int)rp->shape[1] : 0, (int64_t)cache_pitch, (int)pages)
 #define R4D_QBT_CH(N_, G_, WF_)                                                                 \
     (chain ? R4D_QBT_EMIT(N_, G_, WF_, r4dchain) : R4D_QBT_EMIT(N_, G_, WF_, R4dUnchained))
 #define R4D_QBT_WF(N_, G_) (wf32 ? R4D_QBT_CH(N_, G_, true) : R4D_QBT_CH(N_, G_, false))

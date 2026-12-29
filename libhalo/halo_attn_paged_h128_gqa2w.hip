@@ -89,7 +89,7 @@ extern "C" int halo_rad_attn_prefill_h128_gqa2w_i8(const RadArgs* a, RadStream s
 // fits in three registers).
 #define B_OPT  HALO_D_OPT
 
-extern "C" long halo_attn_decode_h128_gqa2w_scratch_bytes(const HaloArgs* a) {
+extern "C" int64_t halo_attn_decode_h128_gqa2w_scratch_bytes(const HaloArgs* a) {
     return decode_scratch_bytes<B_OPT, 1>(a);
 }
 

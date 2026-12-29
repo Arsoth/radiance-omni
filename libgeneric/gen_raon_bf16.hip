@@ -30,9 +30,9 @@ void raon_mhc_route_kernel(const unsigned short* __restrict__ stream,
                            const float* __restrict__ scale, const float* __restrict__ base,
                            float* __restrict__ hpre, float* __restrict__ hpost,
                            float* __restrict__ hres,
-                           long rows, long n, int s, float eps, float pf,
-                           long srow, long frow, long hrow, long prow, long rrow) {
-    const long hn = n * s;
+                           int64_t rows, int64_t n, int s, float eps, float pf,
+                           int64_t srow, int64_t frow, int64_t hrow, int64_t prow, int64_t rrow) {
+    const int64_t hn = n * s;
     const int nm = s - 1, m = nm * nm, sel = 2 * s + m;
     __shared__ float s_q[kMaxStreams][kMaxStreams - 1];
     __shared__ float s_b[kMaxStreams][kMaxStreams];
@@ -52,20 +52,20 @@ void raon_mhc_route_kernel(const unsigned short* __restrict__ stream,
             for (int j = 0; j < s; ++j)
                 s_b[i][j] = 0.5f * ((i == j) ? 1.0f + invs : invs);
     }
-    for (long r = (long)blockIdx.y; r < rows; r += (long)gridDim.y) {
+    for (int64_t r = (int64_t)blockIdx.y; r < rows; r += (int64_t)gridDim.y) {
         const unsigned short* sp = stream + r * srow;
         if (threadIdx.x == 0) {
             double sq = 0.0;
-            for (long i = 0; i < hn; ++i) {
+            for (int64_t i = 0; i < hn; ++i) {
                 const double v = (double)bf16_to_f32(sp[i]);
                 sq += v * v;
             }
             s_inv = 1.0f / std::sqrt((float)(sq / (double)hn) + eps);
         }
         if (threadIdx.x > 0 && (int)threadIdx.x <= sel) {
-            const unsigned short* fp = fn + ((long)threadIdx.x - 1) * frow;
+            const unsigned short* fp = fn + ((int64_t)threadIdx.x - 1) * frow;
             float acc = 0.0f;
-            for (long i = 0; i < hn; ++i) acc += bf16_to_f32(sp[i]) * bf16_to_f32(fp[i]);
+            for (int64_t i = 0; i < hn; ++i) acc += bf16_to_f32(sp[i]) * bf16_to_f32(fp[i]);
             s_z[threadIdx.x - 1] = bf16_to_f32(f32_to_bf16(acc));
         }
         __syncthreads();
@@ -118,16 +118,16 @@ void raon_mhc_route_kernel(const unsigned short* __restrict__ stream,
 __global__ __launch_bounds__(kThreads)
 void raon_mhc_agg_kernel(const unsigned short* __restrict__ stream, const float* __restrict__ hpre,
                          unsigned short* __restrict__ y,
-                         long rows, long n, int s, long srow, long hrow, long yrow) {
+                         int64_t rows, int64_t n, int s, int64_t srow, int64_t hrow, int64_t yrow) {
     __shared__ float s_g[kMaxStreams];
-    for (long r = (long)blockIdx.y; r < rows; r += (long)gridDim.y) {
+    for (int64_t r = (int64_t)blockIdx.y; r < rows; r += (int64_t)gridDim.y) {
         if ((int)threadIdx.x < s) s_g[threadIdx.x] = hpre[r * hrow + threadIdx.x];
         __syncthreads();
         const unsigned short* sp = stream + r * srow;
         unsigned short*       yp = y + r * yrow;
-        for (long i = (long)blockIdx.x * kThreads + threadIdx.x; i < n; i += (long)gridDim.x * kThreads) {
+        for (int64_t i = (int64_t)blockIdx.x * kThreads + threadIdx.x; i < n; i += (int64_t)gridDim.x * kThreads) {
             float acc = 0.0f;
-            for (int c = 0; c < s; ++c) acc += s_g[c] * bf16_to_f32(sp[(long)c * n + i]);
+            for (int c = 0; c < s; ++c) acc += s_g[c] * bf16_to_f32(sp[(int64_t)c * n + i]);
             yp[i] = f32_to_bf16(acc);
         }
         __syncthreads();
@@ -140,24 +140,24 @@ void raon_mhc_mix_kernel(const unsigned short* __restrict__ stream,
                          const unsigned short* __restrict__ branch,
                          const float* __restrict__ hpost, const float* __restrict__ hres,
                          unsigned short* __restrict__ out,
-                         long rows, long n, int s, long srow, long brow, long prow, long rrow,
-                         long orow) {
+                         int64_t rows, int64_t n, int s, int64_t srow, int64_t brow, int64_t prow, int64_t rrow,
+                         int64_t orow) {
     __shared__ float s_post[kMaxStreams];
     __shared__ float s_res[kMaxStreams][kMaxStreams];
-    const long bps = (n + kThreads - 1) / kThreads;
+    const int64_t bps = (n + kThreads - 1) / kThreads;
     const int  i   = blockIdx.x / bps;
-    const long k0  = ((long)blockIdx.x - (long)i * bps) * kThreads + threadIdx.x;
-    for (long r = (long)blockIdx.y; r < rows; r += (long)gridDim.y) {
+    const int64_t k0  = ((int64_t)blockIdx.x - (int64_t)i * bps) * kThreads + threadIdx.x;
+    for (int64_t r = (int64_t)blockIdx.y; r < rows; r += (int64_t)gridDim.y) {
         for (int t = threadIdx.x; t < s; t += kThreads) s_post[t] = hpost[r * prow + t];
         for (int t = threadIdx.x; t < s * s; t += kThreads) s_res[t / s][t % s] = hres[r * rrow + t];
         __syncthreads();
         const unsigned short* sp = stream + r * srow;
         const unsigned short* bp = branch + r * brow;
         unsigned short*       op = out + r * orow;
-        for (long k = k0; k < n; k += bps * kThreads) {
+        for (int64_t k = k0; k < n; k += bps * kThreads) {
             float acc = s_post[i] * bf16_to_f32(bp[k]);
-            for (int j = 0; j < s; ++j) acc += s_res[i][j] * bf16_to_f32(sp[(long)j * n + k]);
-            op[(long)i * n + k] = f32_to_bf16(acc);
+            for (int j = 0; j < s; ++j) acc += s_res[i][j] * bf16_to_f32(sp[(int64_t)j * n + k]);
+            op[(int64_t)i * n + k] = f32_to_bf16(acc);
         }
         __syncthreads();
     }
@@ -173,19 +173,19 @@ __device__ __forceinline__ float rv_logsig(float x) {
 __global__ __launch_bounds__(kThreads)
 void rda_v_scale_kernel(const unsigned short* __restrict__ v, const float* __restrict__ beta,
                         const float* __restrict__ delta, unsigned short* __restrict__ o,
-                        long rows, long H, long D, long vrow, long brow, long drow, long orow) {
+                        int64_t rows, int64_t H, int64_t D, int64_t vrow, int64_t brow, int64_t drow, int64_t orow) {
     const int h = (int)blockIdx.x;
     __shared__ float s_scale;
-    for (long r = (long)blockIdx.y; r < rows; r += (long)gridDim.y) {
+    for (int64_t r = (int64_t)blockIdx.y; r < rows; r += (int64_t)gridDim.y) {
         if (threadIdx.x == 0) {
             const float b = beta[r * brow + h];
             const float d = delta[r * drow + h];
             s_scale = (float)exp((double)(rv_logsig(b + d) - rv_logsig(b)));
         }
         __syncthreads();
-        const unsigned short* vp = v + r * vrow + (long)h * D;
-        unsigned short*       op = o + r * orow + (long)h * D;
-        for (long i = threadIdx.x; i < D; i += kThreads) op[i] = f32_to_bf16(bf16_to_f32(vp[i]) * s_scale);
+        const unsigned short* vp = v + r * vrow + (int64_t)h * D;
+        unsigned short*       op = o + r * orow + (int64_t)h * D;
+        for (int64_t i = threadIdx.x; i < D; i += kThreads) op[i] = f32_to_bf16(bf16_to_f32(vp[i]) * s_scale);
         __syncthreads();
     }
 }
@@ -220,8 +220,8 @@ extern "C" int gen_rad_raon_mhc_route(const RadArgs* a, RadStream stream) {
                     (const unsigned short*)stm->data, (const unsigned short*)fn->data,
                     (const float*)scale->data, (const float*)base->data,
                     (float*)hpre->data, (float*)hpost->data, (float*)hres->data,
-                    (long)rows, (long)n, (int)s, eps, pf,
-                    (long)srow, (long)frow, (long)hrow, (long)prow, (long)rrow);
+                    (int64_t)rows, (int64_t)n, (int)s, eps, pf,
+                    (int64_t)srow, (int64_t)frow, (int64_t)hrow, (int64_t)prow, (int64_t)rrow);
 }
 
 extern "C" int gen_rad_raon_mhc_agg(const RadArgs* a, RadStream stream) {
@@ -242,8 +242,8 @@ extern "C" int gen_rad_raon_mhc_agg(const RadArgs* a, RadStream stream) {
     const unsigned gy = (unsigned)(rows < 65535 ? rows : 65535);
     return GEN_EMIT(stream, raon_mhc_agg_kernel, dim3(blocks, gy), dim3(kThreads), 0,
                     (const unsigned short*)stm->data, (const float*)hpre->data,
-                    (unsigned short*)y->data, (long)rows, (long)n, (int)s,
-                    (long)srow, (long)hrow, (long)yrow);
+                    (unsigned short*)y->data, (int64_t)rows, (int64_t)n, (int)s,
+                    (int64_t)srow, (int64_t)hrow, (int64_t)yrow);
 }
 
 extern "C" int gen_rad_raon_mhc_mix(const RadArgs* a, RadStream stream) {
@@ -271,8 +271,8 @@ extern "C" int gen_rad_raon_mhc_mix(const RadArgs* a, RadStream stream) {
                     dim3(kThreads), 0,
                     (const unsigned short*)stm->data, (const unsigned short*)br->data,
                     (const float*)hpost->data, (const float*)hres->data,
-                    (unsigned short*)out->data, (long)rows, (long)n, (int)s,
-                    (long)srow, (long)brow, (long)prow, (long)rrow, (long)orow);
+                    (unsigned short*)out->data, (int64_t)rows, (int64_t)n, (int)s,
+                    (int64_t)srow, (int64_t)brow, (int64_t)prow, (int64_t)rrow, (int64_t)orow);
 }
 
 extern "C" int gen_rad_rda_v_scale(const RadArgs* a, RadStream stream) {
@@ -296,5 +296,5 @@ extern "C" int gen_rad_rda_v_scale(const RadArgs* a, RadStream stream) {
     return GEN_EMIT(stream, rda_v_scale_kernel, dim3((unsigned)H, gy), dim3(kThreads),
                     0, (const unsigned short*)v->data, (const float*)beta->data,
                     (const float*)delta->data, (unsigned short*)o->data,
-                    (long)rows, (long)H, (long)D, (long)vrow, (long)brow, (long)drow, (long)orow);
+                    (int64_t)rows, (int64_t)H, (int64_t)D, (int64_t)vrow, (int64_t)brow, (int64_t)drow, (int64_t)orow);
 }

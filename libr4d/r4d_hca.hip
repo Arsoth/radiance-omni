@@ -28,28 +28,28 @@ static inline bool is_bf16(const RadTensor* t) { return t && t->dtype == (uint32
 static inline bool is_f32(const RadTensor* t)  { return t && t->dtype == (uint32_t)RAD_F32; }
 static inline bool is_i32(const RadTensor* t)  { return t && t->dtype == (uint32_t)RAD_I32; }
 
-static bool parse_head_mat_bf16(const RadTensor* t, long rows, long heads, long dim,
-                                long* rs, long* hs) {
+static bool parse_head_mat_bf16(const RadTensor* t, int64_t rows, int64_t heads, int64_t dim,
+                                int64_t* rs, int64_t* hs) {
     if (!is_bf16(t) || t->shape[0] < rows) return false;
     if (t->rank == 3) {
         if (t->shape[1] != heads || t->shape[2] != dim) return false;
         if (t->stride[2] != 1 || t->stride[1] < dim || t->stride[0] < heads * t->stride[1])
             return false;
-        *rs = (long)t->stride[0];
-        *hs = (long)t->stride[1];
+        *rs = (int64_t)t->stride[0];
+        *hs = (int64_t)t->stride[1];
         return true;
     }
     if (t->rank == 2) {
         if (t->shape[1] != heads * dim) return false;
         if (t->stride[1] != 1 || t->stride[0] < heads * dim) return false;
-        *rs = (long)t->stride[0];
+        *rs = (int64_t)t->stride[0];
         *hs = dim;
         return true;
     }
     return false;
 }
 
-static bool parse_inner_contig_bf16(const RadTensor* t, long min_rows, long width, long* ps) {
+static bool parse_inner_contig_bf16(const RadTensor* t, int64_t min_rows, int64_t width, int64_t* ps) {
     if (!is_bf16(t) || t->rank < 2 || t->shape[0] < min_rows) return false;
     long long prod = 1;
     long long expected = 1;
@@ -59,7 +59,7 @@ static bool parse_inner_contig_bf16(const RadTensor* t, long min_rows, long widt
         expected *= t->shape[d];
     }
     if (prod != width || t->stride[0] < width) return false;
-    *ps = (long)t->stride[0];
+    *ps = (int64_t)t->stride[0];
     return true;
 }
 
@@ -89,8 +89,8 @@ __global__ __launch_bounds__(kVhaThreads) void vha_postmix_f32(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ u,
     const uint16_t* __restrict__ v, uint16_t* __restrict__ out,
     int M, int rows_per_block, int heads, int hd, int rank,
-    long x_rs, long x_hs, long u_rs, long u_ds, long v_rs, long v_ds,
-    long o_rs, long o_hs) {
+    int64_t x_rs, int64_t x_hs, int64_t u_rs, int64_t u_ds, int64_t v_rs, int64_t v_ds,
+    int64_t o_rs, int64_t o_hs) {
     const int m0   = (int)blockIdx.y * rows_per_block;
     const int col0 = (int)blockIdx.x * kVhaTile;
     const int tid  = (int)threadIdx.x;
@@ -107,8 +107,8 @@ __global__ __launch_bounds__(kVhaThreads) void vha_postmix_f32(
     for (int idx = tid; idx < n_uv; idx += kVhaThreads) {
         const int h = idx / nr;
         const int k = idx % nr;
-        sm_u[h * kVhaRK + k] = bf16_to_f32(u[(long)h * u_rs + (long)k * u_ds]);
-        sm_v[h * kVhaRK + k] = bf16_to_f32(v[(long)h * v_rs + (long)k * v_ds]);
+        sm_u[h * kVhaRK + k] = bf16_to_f32(u[(int64_t)h * u_rs + (int64_t)k * u_ds]);
+        sm_v[h * kVhaRK + k] = bf16_to_f32(v[(int64_t)h * v_rs + (int64_t)k * v_ds]);
     }
     __syncthreads();
 
@@ -132,7 +132,7 @@ __global__ __launch_bounds__(kVhaThreads) void vha_postmix_f32(
             const int j = idx / kVhaTile;
             const int c = idx % kVhaTile;
             sm_x[c * kVhaXJ + j] = (col0 + c < hd)
-                ? bf16_to_f32(x[(long)m * x_rs + (long)j * x_hs + col0 + c])
+                ? bf16_to_f32(x[(int64_t)m * x_rs + (int64_t)j * x_hs + col0 + c])
                 : 0.0f;
         }
 
@@ -148,7 +148,7 @@ __global__ __launch_bounds__(kVhaThreads) void vha_postmix_f32(
 #pragma unroll
             for (int j = 0; j < nh; ++j)
                 acc += mp[j] * xp[j];
-            out[(long)m * o_rs + (long)i * o_hs + col0 + c] = f32_to_bf16(acc);
+            out[(int64_t)m * o_rs + (int64_t)i * o_hs + col0 + c] = f32_to_bf16(acc);
         }
 
         __syncthreads();
@@ -161,8 +161,8 @@ __global__ __launch_bounds__(kVhaThreads) void vha_postmix_kernel(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ u,
     const uint16_t* __restrict__ v, uint16_t* __restrict__ out,
     int M, int rows_per_block, int heads, int hd, int rank,
-    long x_rs, long x_hs, long u_rs, long u_ds, long v_rs, long v_ds,
-    long o_rs, long o_hs) {
+    int64_t x_rs, int64_t x_hs, int64_t u_rs, int64_t u_ds, int64_t v_rs, int64_t v_ds,
+    int64_t o_rs, int64_t o_hs) {
     if (CH::on) r4d_chain_wait();
     const int m0   = (int)blockIdx.y * rows_per_block;
     const int col0 = (int)blockIdx.x * kVhaTile;
@@ -176,8 +176,8 @@ __global__ __launch_bounds__(kVhaThreads) void vha_postmix_kernel(
     for (int idx = tid; idx < n_uv; idx += kVhaThreads) {
         const int h = idx / rank;
         const int k = idx % rank;
-        sm_u[idx] = u[(long)h * u_rs + (long)k * u_ds];
-        sm_v[idx] = v[(long)h * v_rs + (long)k * v_ds];
+        sm_u[idx] = u[(int64_t)h * u_rs + (int64_t)k * u_ds];
+        sm_v[idx] = v[(int64_t)h * v_rs + (int64_t)k * v_ds];
     }
     __syncthreads();
 
@@ -200,7 +200,7 @@ __global__ __launch_bounds__(kVhaThreads) void vha_postmix_kernel(
             const int j = idx / kVhaTile;
             const int c = idx % kVhaTile;
             sm_x[idx] = (col0 + c < hd)
-                ? x[(long)m * x_rs + (long)j * x_hs + col0 + c]
+                ? x[(int64_t)m * x_rs + (int64_t)j * x_hs + col0 + c]
                 : 0;
         }
 
@@ -214,7 +214,7 @@ __global__ __launch_bounds__(kVhaThreads) void vha_postmix_kernel(
             const int mbase = i * heads;
             for (int j = 0; j < heads; ++j)
                 acc += bf16_to_f32(sm_mix[mbase + j]) * bf16_to_f32(sm_x[j * kVhaTile + c]);
-            out[(long)m * o_rs + (long)i * o_hs + col0 + c] = f32_to_bf16(acc);
+            out[(int64_t)m * o_rs + (int64_t)i * o_hs + col0 + c] = f32_to_bf16(acc);
         }
 
         __syncthreads();
@@ -239,8 +239,8 @@ template <int H>
 __global__ __launch_bounds__(128) void vha_postmix_wmma(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ u,
     const uint16_t* __restrict__ v, uint16_t* __restrict__ out,
-    int M, int hd, int rank, long x_rs, long x_hs, long u_rs, long u_ds, long v_rs, long v_ds,
-    long o_rs, long o_hs) {
+    int M, int hd, int rank, int64_t x_rs, int64_t x_hs, int64_t u_rs, int64_t u_ds, int64_t v_rs, int64_t v_ds,
+    int64_t o_rs, int64_t o_hs) {
     static_assert(H == 16 || H == 32 || H == 64, "H must be 16, 32 or 64");
     constexpr int kHG = H / 16;
     constexpr int kIt = (4 * H + 127) / 128;
@@ -257,8 +257,8 @@ __global__ __launch_bounds__(128) void vha_postmix_wmma(
     for (int idx = tid; idx < n_uv; idx += 128) {
         const int h = idx / rank;
         const int k = idx % rank;
-        sm_u[idx] = u[(long)h * u_rs + (long)k * u_ds];
-        sm_v[idx] = v[(long)h * v_rs + (long)k * v_ds];
+        sm_u[idx] = u[(int64_t)h * u_rs + (int64_t)k * u_ds];
+        sm_v[idx] = v[(int64_t)h * v_rs + (int64_t)k * v_ds];
     }
     __syncthreads();
     for (int idx = tid; idx < H * H; idx += 128) {
@@ -291,7 +291,7 @@ __global__ __launch_bounds__(128) void vha_postmix_wmma(
             const int idx = tid + it * 128;
             if (idx < 4 * H) {
                 const int q = idx & 7, jp = idx >> 3;
-                const uint16_t* xp = x + (long)m * x_rs + (long)(2 * jp) * x_hs + col0 + 8 * q;
+                const uint16_t* xp = x + (int64_t)m * x_rs + (int64_t)(2 * jp) * x_hs + col0 + 8 * q;
                 pa[it] = *(const uint4*)xp;
                 pb[it] = *(const uint4*)(xp + x_hs);
             }
@@ -333,7 +333,7 @@ __global__ __launch_bounds__(128) void vha_postmix_wmma(
             for (int kc = 0; kc < kHG; ++kc)
                 acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(xf[kc], mf[ic][kc], acc);
             /* lane L: head 16 ic + L % 16, columns 16 wave + 8 (L / 16) .. + 7 */
-            uint16_t* op = out + (long)m * o_rs + (long)(ic * 16 + n) * o_hs + col0 + wave * 16 + 8 * hh;
+            uint16_t* op = out + (int64_t)m * o_rs + (int64_t)(ic * 16 + n) * o_hs + col0 + wave * 16 + 8 * hh;
             *(uint4*)op = make_uint4(
                 (unsigned)f32_to_bf16(acc[0]) | (unsigned)f32_to_bf16(acc[1]) << 16,
                 (unsigned)f32_to_bf16(acc[2]) | (unsigned)f32_to_bf16(acc[3]) << 16,
@@ -351,13 +351,13 @@ __global__ __launch_bounds__(512) void hca_compress_kernel(
     const void* __restrict__ w, const int32_t* __restrict__ page,
     const int32_t* __restrict__ pos, uint16_t* __restrict__ out,
     int n, int ratio, int rot, int rot_off,
-    long kg_rs, long ape_rs, long w_ds, long pos_step, long out_ps, long out_pages,
+    int64_t kg_rs, int64_t ape_rs, int64_t w_ds, int64_t pos_step, int64_t out_ps, int64_t out_pages,
     float eps, float theta, float rscale, RadYarn yarn) {
     const int b    = (int)blockIdx.x;
     const int tid  = (int)threadIdx.x;
     const int nthr = (int)blockDim.x;
 
-    const long orow = page ? (long)page[b] : (long)b;
+    const int64_t orow = page ? (int64_t)page[b] : (int64_t)b;
     if (orow < 0 || orow >= out_pages) return;
 
     __shared__ float    sh_red[16];
@@ -365,24 +365,24 @@ __global__ __launch_bounds__(512) void hca_compress_kernel(
 
     float pv[2] = { 0.0f, 0.0f };
     float ss = 0.0f;
-    const uint16_t* kg_b = kg + (long)b * ratio * kg_rs;
+    const uint16_t* kg_b = kg + (int64_t)b * ratio * kg_rs;
 
     for (int it = 0; it < 2; ++it) {
         const int c = tid + it * nthr;
         if (c >= n) continue;
         float mx = -INFINITY;
         for (int j = 0; j < ratio; ++j) {
-            const float g = bf16_to_f32(kg_b[(long)j * kg_rs + n + c]) +
-                            ape[(long)j * ape_rs + c];
+            const float g = bf16_to_f32(kg_b[(int64_t)j * kg_rs + n + c]) +
+                            ape[(int64_t)j * ape_rs + c];
             if (g > mx) mx = g;
         }
         float num = 0.0f, den = 0.0f;
         for (int j = 0; j < ratio; ++j) {
-            const float g = bf16_to_f32(kg_b[(long)j * kg_rs + n + c]) +
-                            ape[(long)j * ape_rs + c];
+            const float g = bf16_to_f32(kg_b[(int64_t)j * kg_rs + n + c]) +
+                            ape[(int64_t)j * ape_rs + c];
             const float ew = expf(g - mx);
             den += ew;
-            num += ew * bf16_to_f32(kg_b[(long)j * kg_rs + c]);
+            num += ew * bf16_to_f32(kg_b[(int64_t)j * kg_rs + c]);
         }
         const float p = bf16_to_f32(f32_to_bf16(num / den));
         pv[it] = p;
@@ -407,8 +407,8 @@ __global__ __launch_bounds__(512) void hca_compress_kernel(
         const int c = tid + it * nthr;
         if (c >= n) continue;
         const float wv = W_BF16
-            ? bf16_to_f32(((const uint16_t*)w)[(long)c * w_ds])
-            : ((const float*)w)[(long)c * w_ds];
+            ? bf16_to_f32(((const uint16_t*)w)[(int64_t)c * w_ds])
+            : ((const float*)w)[(int64_t)c * w_ds];
         sh_norm[c] = f32_to_bf16(pv[it] * inv_rms * wv);
     }
     __syncthreads();
@@ -421,7 +421,7 @@ __global__ __launch_bounds__(512) void hca_compress_kernel(
     }
 
     const int half = rot / 2;
-    const float ppos = (float)pos[(long)b * pos_step] / rscale;
+    const float ppos = (float)pos[(int64_t)b * pos_step] / rscale;
     for (int i = tid; i < half; i += nthr) {
         const float base = 1.0f / powf(theta, (float)(2 * i) / (float)rot);
         const float iv = yarn.frequency(base, i);
@@ -441,8 +441,8 @@ constexpr int kHcaD            = 512;
 constexpr int kHcaPart         = kHcaD + 2;
 constexpr int kHcaSplitMaxRows = 32;
 
-static int hca_splits(long heads) {
-    return (int)std::min(16l, (256 + heads - 1) / heads);
+static int hca_splits(int64_t heads) {
+    return (int)std::min<int64_t>(16LL, (256 + heads - 1) / heads);
 }
 
 struct HcaAttnMeta {
@@ -462,9 +462,9 @@ struct HcaAttnMeta {
      * and see up to its last row (a block drafter's non-causal block). */
     int rows, heads, ratio, window, bs, seqs, splits, anchor;
     int comp_blocks, raw_blocks;
-    long comp_pages, raw_pages;
-    long q_r, q_h, o_r, o_h, comp_p, raw_p, raw_t;
-    long cbt_r, cbt_c, rbt_r, rbt_c, pos_s, sink_s, used_s;
+    int64_t comp_pages, raw_pages;
+    int64_t q_r, q_h, o_r, o_h, comp_p, raw_p, raw_t;
+    int64_t cbt_r, cbt_c, rbt_r, rbt_c, pos_s, sink_s, used_s;
     float scale;
     uint32_t pad_ = 0;
 };
@@ -498,29 +498,29 @@ __global__ __launch_bounds__(128) void attend_hca(HcaAttnMeta m) {
     int s = 0;
     while (s + 1 < m.seqs && m.cu[s + 1] <= r) ++s;
     const bool valid_seq = (r >= m.cu[s] && r < m.cu[s + 1]);
-    const int pos = valid_seq ? m.pos[(long)r * m.pos_s] : -1;
+    const int pos = valid_seq ? m.pos[(int64_t)r * m.pos_s] : -1;
     /* A window group's table starts at its first held block: the core's seqused counts from
      * there to the step's end, so first = (the sequence's first row's position + its rows) -
      * seqused (libref/ref_hca.cpp). */
     const int first = (valid_seq && m.raw_used)
-        ? m.pos[(long)m.cu[s] * m.pos_s] + (m.cu[s + 1] - m.cu[s]) - m.raw_used[(long)s * m.used_s]
+        ? m.pos[(int64_t)m.cu[s] * m.pos_s] + (m.cu[s + 1] - m.cu[s]) - m.raw_used[(int64_t)s * m.used_s]
         : 0;
 
     /* The lower bound's position (the anchor in block form) and the upper bound's. */
-    const int lo_pos = (valid_seq && m.anchor) ? m.pos[(long)m.cu[s] * m.pos_s] : pos;
+    const int lo_pos = (valid_seq && m.anchor) ? m.pos[(int64_t)m.cu[s] * m.pos_s] : pos;
     const int hi_pos = (valid_seq && m.anchor)
-        ? m.pos[(long)(min(m.cu[s + 1], m.rows) - 1) * m.pos_s] : pos;
+        ? m.pos[(int64_t)(min(m.cu[s + 1], m.rows) - 1) * m.pos_s] : pos;
     const int n_c   = lo_pos >= 0 && m.ratio > 0 ? min((lo_pos + 1) / m.ratio, m.comp_blocks) : 0;
     const int w_lo  = lo_pos >= 0 ? max(max(0, lo_pos - m.window + 1), first) : 0;
     const int w_hi  = lo_pos >= 0 ? min(hi_pos + 1, first + m.raw_blocks * m.bs) : 0;
     const int n_w   = max(0, w_hi - w_lo);
     const int total = n_c + n_w;
 
-    const int begin = (int)((long)total * split / m.splits);
-    const int end   = (int)((long)total * (split + 1) / m.splits);
+    const int begin = (int)((int64_t)total * split / m.splits);
+    const int end   = (int)((int64_t)total * (split + 1) / m.splits);
 
     float qv[16];
-    load16_bf16(m.q + (long)r * m.q_r + (long)h * m.q_h + lane * 16, qv);
+    load16_bf16(m.q + (int64_t)r * m.q_r + (int64_t)h * m.q_h + lane * 16, qv);
 
     float max_score = -INFINITY;
     float den       = 0.0f;
@@ -529,14 +529,14 @@ __global__ __launch_bounds__(128) void attend_hca(HcaAttnMeta m) {
     for (int k = begin; k < end; ++k) {
         const uint16_t* kptr = nullptr;
         if (k < n_c) {
-            const long p = (long)m.comp_bt[(long)s * m.cbt_r + (long)k * m.cbt_c];
+            const int64_t p = (int64_t)m.comp_bt[(int64_t)s * m.cbt_r + (int64_t)k * m.cbt_c];
             if (p < 0 || p >= m.comp_pages) continue;
             kptr = m.comp_kv + p * m.comp_p + lane * 16;
         } else {
             const int tok = w_lo + (k - n_c) - first;
-            const long p  = (long)m.raw_bt[(long)s * m.rbt_r + (long)(tok / m.bs) * m.rbt_c];
+            const int64_t p  = (int64_t)m.raw_bt[(int64_t)s * m.rbt_r + (int64_t)(tok / m.bs) * m.rbt_c];
             if (p < 0 || p >= m.raw_pages) continue;
-            kptr = m.raw_kv + p * m.raw_p + (long)(tok % m.bs) * m.raw_t + lane * 16;
+            kptr = m.raw_kv + p * m.raw_p + (int64_t)(tok % m.bs) * m.raw_t + lane * 16;
         }
         float kv[16];
         load16_bf16(kptr, kv);
@@ -558,11 +558,11 @@ __global__ __launch_bounds__(128) void attend_hca(HcaAttnMeta m) {
     }
 
     if (m.splits == 1) {
-        uint16_t* op = m.out + (long)r * m.o_r + (long)h * m.o_h + lane * 16;
+        uint16_t* op = m.out + (int64_t)r * m.o_r + (int64_t)h * m.o_h + lane * 16;
         if (den > 0.0f) {
             const float sk = SINK_BF16
-                ? bf16_to_f32(((const uint16_t*)m.sinks)[(long)h * m.sink_s])
-                : ((const float*)m.sinks)[(long)h * m.sink_s];
+                ? bf16_to_f32(((const uint16_t*)m.sinks)[(int64_t)h * m.sink_s])
+                : ((const float*)m.sinks)[(int64_t)h * m.sink_s];
             const float mx  = fmaxf(max_score, sk);
             const float wk  = expf(max_score - mx);
             const float ws  = expf(sk - mx);
@@ -576,7 +576,7 @@ __global__ __launch_bounds__(128) void attend_hca(HcaAttnMeta m) {
     }
 
     float* sp = (float*)m.out_or_scratch +
-                ((long)(r * m.heads + h) * m.splits + split) * kHcaPart;
+                ((int64_t)(r * m.heads + h) * m.splits + split) * kHcaPart;
     for (int j = 0; j < 16; ++j) sp[lane * 16 + j] = val[j];
     if (lane == 0) {
         sp[kHcaD]     = max_score;
@@ -594,11 +594,11 @@ __global__ __launch_bounds__(128) void merge_hca(HcaAttnMeta m) {
     if (r >= m.rows || h >= m.heads) return;
 
     const float* base = (const float*)m.out_or_scratch +
-                        (long)(r * m.heads + h) * m.splits * kHcaPart;
+                        (int64_t)(r * m.heads + h) * m.splits * kHcaPart;
     bool any = false;
     float max_score = -INFINITY;
     for (int s = 0; s < m.splits; ++s) {
-        const float* sp = base + (long)s * kHcaPart;
+        const float* sp = base + (int64_t)s * kHcaPart;
         const float pd  = sp[kHcaD + 1];
         if (pd > 0.0f) {
             const float pm = sp[kHcaD];
@@ -607,20 +607,20 @@ __global__ __launch_bounds__(128) void merge_hca(HcaAttnMeta m) {
         }
     }
 
-    uint16_t* op = m.out + (long)r * m.o_r + (long)h * m.o_h + lane * 16;
+    uint16_t* op = m.out + (int64_t)r * m.o_r + (int64_t)h * m.o_h + lane * 16;
     if (!any) {
         for (int j = 0; j < 16; ++j) op[j] = 0;
         return;
     }
 
     const float sk = SINK_BF16
-        ? bf16_to_f32(((const uint16_t*)m.sinks)[(long)h * m.sink_s])
-        : ((const float*)m.sinks)[(long)h * m.sink_s];
+        ? bf16_to_f32(((const uint16_t*)m.sinks)[(int64_t)h * m.sink_s])
+        : ((const float*)m.sinks)[(int64_t)h * m.sink_s];
     max_score = fmaxf(max_score, sk);
     float den = expf(sk - max_score);
     float acc[16] = {};
     for (int s = 0; s < m.splits; ++s) {
-        const float* sp = base + (long)s * kHcaPart;
+        const float* sp = base + (int64_t)s * kHcaPart;
         const float pd  = sp[kHcaD + 1];
         if (pd > 0.0f) {
             const float w = expf(sp[kHcaD] - max_score);
@@ -648,7 +648,7 @@ struct HcaSrc {
         const int32_t*   cu;
         int  rows, ratio, window, bs, seqs, comp_blocks, raw_blocks;
         int  pad_ = 0;
-        long comp_pages, raw_pages, comp_p, raw_p, raw_t, cbt_r, cbt_c, rbt_r, rbt_c, pos_s, used_s;
+        int64_t comp_pages, raw_pages, comp_p, raw_p, raw_t, cbt_r, cbt_c, rbt_r, rbt_c, pos_s, used_s;
     };
     static_assert(sizeof(Meta) == sizeof(r4d_lmqa::Common) + 7 * 8 + 8 * 4 + 11 * 8,
                   "HcaSrc::Meta carries no padding");
@@ -656,9 +656,9 @@ struct HcaSrc {
     __device__ int init(const Meta& m, int r) {
         while (s + 1 < m.seqs && m.cu[s + 1] <= r) ++s;
         const bool valid_seq = (r >= m.cu[s] && r < m.cu[s + 1]);
-        const int pos = valid_seq ? m.pos[(long)r * m.pos_s] : -1;
+        const int pos = valid_seq ? m.pos[(int64_t)r * m.pos_s] : -1;
         first = (valid_seq && m.raw_used)
-            ? m.pos[(long)m.cu[s] * m.pos_s] + (m.cu[s + 1] - m.cu[s]) - m.raw_used[(long)s * m.used_s]
+            ? m.pos[(int64_t)m.cu[s] * m.pos_s] + (m.cu[s + 1] - m.cu[s]) - m.raw_used[(int64_t)s * m.used_s]
             : 0;
         n_c = pos >= 0 && m.ratio > 0 ? min((pos + 1) / m.ratio, m.comp_blocks) : 0;
         w_lo = pos >= 0 ? max(max(0, pos - m.window + 1), first) : 0;
@@ -667,20 +667,20 @@ struct HcaSrc {
     }
     __device__ const uint16_t* key(const Meta& m, int k) const {
         if (k < n_c) {
-            const long p = (long)m.comp_bt[(long)s * m.cbt_r + (long)k * m.cbt_c];
+            const int64_t p = (int64_t)m.comp_bt[(int64_t)s * m.cbt_r + (int64_t)k * m.cbt_c];
             if (p < 0 || p >= m.comp_pages) return nullptr;
             return m.comp_kv + p * m.comp_p;
         }
         const int tok = w_lo + (k - n_c) - first;
-        const long p  = (long)m.raw_bt[(long)s * m.rbt_r + (long)(tok / m.bs) * m.rbt_c];
+        const int64_t p  = (int64_t)m.raw_bt[(int64_t)s * m.rbt_r + (int64_t)(tok / m.bs) * m.rbt_c];
         if (p < 0 || p >= m.raw_pages) return nullptr;
-        return m.raw_kv + p * m.raw_p + (long)(tok % m.bs) * m.raw_t;
+        return m.raw_kv + p * m.raw_p + (int64_t)(tok % m.bs) * m.raw_t;
     }
 };
 
 } /* namespace */
 
-static int vha_rows_per_block(long M, long hd) {
+static int vha_rows_per_block(int64_t M, int64_t hd) {
     if (M <= 2) return kVhaRowsSmall;
     return (M <= 16 && hd < 512) ? 4 : kVhaRows;
 }
@@ -695,17 +695,17 @@ extern "C" int r4d_rad_vha_postmix(const RadArgs* a, RadStream s) {
     if (!is_bf16(x) || !is_bf16(u) || !is_bf16(v) || !is_bf16(out))
         return R4D_NO(RAD_E_DTYPE);
 
-    const long M_t   = x->rank >= 2 ? (long)x->shape[0] : 0;
-    const long M_p   = (long)r4d_geti_or(a, "M", M_t);
-    const long M     = std::min(M_t, M_p);
-    const long heads = (long)r4d_geti_or(a, "heads", 0);
-    const long hd    = (long)r4d_geti_or(a, "head_dim", 0);
-    const long rank  = (long)r4d_geti_or(a, "rank", 0);
+    const int64_t M_t   = x->rank >= 2 ? (int64_t)x->shape[0] : 0;
+    const int64_t M_p   = (int64_t)r4d_geti_or(a, "M", M_t);
+    const int64_t M     = std::min(M_t, M_p);
+    const int64_t heads = (int64_t)r4d_geti_or(a, "heads", 0);
+    const int64_t hd    = (int64_t)r4d_geti_or(a, "head_dim", 0);
+    const int64_t rank  = (int64_t)r4d_geti_or(a, "rank", 0);
     if (M_t < 1 || M_p < 1 || M < 1 || M > 65535 || heads < 1 || heads > 64 || hd < 1 ||
         rank < 1 || rank > 64)
         return R4D_NO(RAD_E_SHAPE);
 
-    long x_rs = 0, x_hs = 0, o_rs = 0, o_hs = 0;
+    int64_t x_rs = 0, x_hs = 0, o_rs = 0, o_hs = 0;
     if (!parse_head_mat_bf16(x, M, heads, hd, &x_rs, &x_hs)) return R4D_NO(RAD_E_SHAPE);
     if (!parse_head_mat_bf16(out, M, heads, hd, &o_rs, &o_hs)) return R4D_NO(RAD_E_SHAPE);
 
@@ -725,8 +725,8 @@ extern "C" int r4d_rad_vha_postmix(const RadArgs* a, RadStream s) {
             return R4D_EMIT(s, (vha_postmix_wmma<HH>), wgrid, dim3(128), 0,
                             (const uint16_t*)x->data, (const uint16_t*)u->data,
                             (const uint16_t*)v->data, (uint16_t*)out->data, (int)M, (int)hd,
-                            (int)rank, x_rs, x_hs, (long)u->stride[0], (long)u->stride[1],
-                            (long)v->stride[0], (long)v->stride[1], o_rs, o_hs);
+                            (int)rank, x_rs, x_hs, (int64_t)u->stride[0], (int64_t)u->stride[1],
+                            (int64_t)v->stride[0], (int64_t)v->stride[1], o_rs, o_hs);
         };
         if (heads == 16) return wl(std::integral_constant<int, 16>{});
         if (heads == 32) return wl(std::integral_constant<int, 32>{});
@@ -742,8 +742,8 @@ extern "C" int r4d_rad_vha_postmix(const RadArgs* a, RadStream s) {
                        (const uint16_t*)x->data, (const uint16_t*)u->data,                        \
                        (const uint16_t*)v->data, (uint16_t*)out->data,                            \
                        (int)M, rows_per_block, (int)heads, (int)hd, (int)rank,                    \
-                       x_rs, x_hs, (long)u->stride[0], (long)u->stride[1],                        \
-                       (long)v->stride[0], (long)v->stride[1], o_rs, o_hs)
+                       x_rs, x_hs, (int64_t)u->stride[0], (int64_t)u->stride[1],                        \
+                       (int64_t)v->stride[0], (int64_t)v->stride[1], o_rs, o_hs)
     /* The served shape (64 heads, rank 16) takes the templated f32 form, chained or not: the
      * mix dots and the 64-term output sums unroll (kbench: 8.9 us vs 43.7 at M=1) and the CH
      * parameter brackets that with the chain wait and completion like every other decode row. */
@@ -759,21 +759,21 @@ extern "C" int r4d_rad_vha_postmix(const RadArgs* a, RadStream s) {
 constexpr int kVhaHalf = 16;
 constexpr int kVhaHalfThreads = 256;
 
-static bool parse_head_mat_f32(const RadTensor* t, long rows, long heads, long dim,
-                               long* rs, long* hs) {
+static bool parse_head_mat_f32(const RadTensor* t, int64_t rows, int64_t heads, int64_t dim,
+                               int64_t* rs, int64_t* hs) {
     if (!is_f32(t) || t->shape[0] < rows) return false;
     if (t->rank == 3) {
         if (t->shape[1] != heads || t->shape[2] != dim) return false;
         if (t->stride[2] != 1 || t->stride[1] < dim || t->stride[0] < heads * t->stride[1])
             return false;
-        *rs = (long)t->stride[0];
-        *hs = (long)t->stride[1];
+        *rs = (int64_t)t->stride[0];
+        *hs = (int64_t)t->stride[1];
         return true;
     }
     if (t->rank == 2) {
         if (t->shape[1] != heads * dim) return false;
         if (t->stride[1] != 1 || t->stride[0] < heads * dim) return false;
-        *rs = (long)t->stride[0];
+        *rs = (int64_t)t->stride[0];
         *hs = dim;
         return true;
     }
@@ -784,7 +784,7 @@ template <class CH = R4dUnchained>
 __global__ __launch_bounds__(kVhaHalfThreads) void vha_postmix_partial_kernel(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ u, float* __restrict__ part,
     int M, int rows_per_block, int heads, int hd, int rank,
-    long x_rs, long x_hs, long u_rs, long u_ds, long p_rs, long p_hs) {
+    int64_t x_rs, int64_t x_hs, int64_t u_rs, int64_t u_ds, int64_t p_rs, int64_t p_hs) {
     if (CH::on) r4d_chain_wait();
     const int m0   = (int)blockIdx.y * rows_per_block;
     const int col0 = (int)blockIdx.x * kVhaHalf;
@@ -793,14 +793,14 @@ __global__ __launch_bounds__(kVhaHalfThreads) void vha_postmix_partial_kernel(
     __shared__ uint16_t sm_u[64 * 64];
     for (int idx = tid; idx < heads * rank; idx += kVhaHalfThreads) {
         const int h = idx / rank, k = idx % rank;
-        sm_u[idx] = u[(long)h * u_rs + (long)k * u_ds];
+        sm_u[idx] = u[(int64_t)h * u_rs + (int64_t)k * u_ds];
     }
     const int m_end = min(M, m0 + rows_per_block);
     const int n_out = rank * kVhaHalf;
     for (int m = m0; m < m_end; ++m) {
         for (int idx = tid; idx < heads * kVhaHalf; idx += kVhaHalfThreads) {
             const int j = idx / kVhaHalf, c = idx % kVhaHalf, d = col0 + c;
-            sm_x[idx] = d < hd ? x[(long)m * x_rs + (long)j * x_hs + d] : (uint16_t)0;
+            sm_x[idx] = d < hd ? x[(int64_t)m * x_rs + (int64_t)j * x_hs + d] : (uint16_t)0;
         }
         __syncthreads();
         for (int idx = tid; idx < n_out; idx += kVhaHalfThreads) {
@@ -809,7 +809,7 @@ __global__ __launch_bounds__(kVhaHalfThreads) void vha_postmix_partial_kernel(
             float acc = 0.0f;
             for (int j = 0; j < heads; ++j)
                 acc += bf16_to_f32(sm_x[j * kVhaHalf + c]) * bf16_to_f32(sm_u[j * rank + k]);
-            part[(long)m * p_rs + (long)k * p_hs + d] = acc;
+            part[(int64_t)m * p_rs + (int64_t)k * p_hs + d] = acc;
         }
         if (m + 1 < m_end) __syncthreads();
     }
@@ -820,7 +820,7 @@ template <class CH = R4dUnchained>
 __global__ __launch_bounds__(kVhaHalfThreads) void vha_postmix_finish_kernel(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ v, const float* __restrict__ part,
     uint16_t* __restrict__ out, int M, int rows_per_block, int heads, int hd, int rank,
-    long x_rs, long x_hs, long v_rs, long v_ds, long p_rs, long p_hs, long o_rs, long o_hs) {
+    int64_t x_rs, int64_t x_hs, int64_t v_rs, int64_t v_ds, int64_t p_rs, int64_t p_hs, int64_t o_rs, int64_t o_hs) {
     if (CH::on) r4d_chain_wait();
     const int m0   = (int)blockIdx.y * rows_per_block;
     const int col0 = (int)blockIdx.x * kVhaHalf;
@@ -829,24 +829,24 @@ __global__ __launch_bounds__(kVhaHalfThreads) void vha_postmix_finish_kernel(
     __shared__ uint16_t sm_v[64 * 64];
     for (int idx = tid; idx < heads * rank; idx += kVhaHalfThreads) {
         const int h = idx / rank, k = idx % rank;
-        sm_v[idx] = v[(long)h * v_rs + (long)k * v_ds];
+        sm_v[idx] = v[(int64_t)h * v_rs + (int64_t)k * v_ds];
     }
     const int m_end = min(M, m0 + rows_per_block);
     const int n_out = heads * kVhaHalf;
     for (int m = m0; m < m_end; ++m) {
         for (int idx = tid; idx < rank * kVhaHalf; idx += kVhaHalfThreads) {
             const int k = idx / kVhaHalf, c = idx % kVhaHalf, d = col0 + c;
-            sm_p[idx] = d < hd ? part[(long)m * p_rs + (long)k * p_hs + d] : 0.0f;
+            sm_p[idx] = d < hd ? part[(int64_t)m * p_rs + (int64_t)k * p_hs + d] : 0.0f;
         }
         __syncthreads();
         for (int idx = tid; idx < n_out; idx += kVhaHalfThreads) {
             const int i = idx / kVhaHalf, c = idx % kVhaHalf, d = col0 + c;
             if (d >= hd) continue;
-            float acc = bf16_to_f32(x[(long)m * x_rs + (long)i * x_hs + d]);
+            float acc = bf16_to_f32(x[(int64_t)m * x_rs + (int64_t)i * x_hs + d]);
             const uint16_t* vp = sm_v + i * rank;
             for (int k = 0; k < rank; ++k)
                 acc += bf16_to_f32(vp[k]) * sm_p[k * kVhaHalf + c];
-            out[(long)m * o_rs + (long)i * o_hs + d] = f32_to_bf16(acc);
+            out[(int64_t)m * o_rs + (int64_t)i * o_hs + d] = f32_to_bf16(acc);
         }
         if (m + 1 < m_end) __syncthreads();
     }
@@ -856,13 +856,13 @@ __global__ __launch_bounds__(kVhaHalfThreads) void vha_postmix_finish_kernel(
 /* Both forms share the geometry checks; `part` is the f32 slab the world adds. */
 static int vha_split_geom(const RadArgs* a, const RadTensor* x, const RadTensor* uv,
                           const RadTensor* part, bool out_bf16, const RadTensor* out,
-                          long* M, long x_rs[2], long x_hs[2], long uv_rs[2], long uv_ds[2],
-                          long p_rs[2], long p_hs[2], long o_rs[2], long o_hs[2]) {
-    const long M_t = x->rank >= 2 ? (long)x->shape[0] : 0;
-    const long M_p = (long)r4d_geti_or(a, "M", M_t);
-    const long heads = (long)r4d_geti_or(a, "heads", 0);
-    const long hd    = (long)r4d_geti_or(a, "head_dim", 0);
-    const long rank  = (long)r4d_geti_or(a, "rank", 0);
+                          int64_t* M, int64_t x_rs[2], int64_t x_hs[2], int64_t uv_rs[2], int64_t uv_ds[2],
+                          int64_t p_rs[2], int64_t p_hs[2], int64_t o_rs[2], int64_t o_hs[2]) {
+    const int64_t M_t = x->rank >= 2 ? (int64_t)x->shape[0] : 0;
+    const int64_t M_p = (int64_t)r4d_geti_or(a, "M", M_t);
+    const int64_t heads = (int64_t)r4d_geti_or(a, "heads", 0);
+    const int64_t hd    = (int64_t)r4d_geti_or(a, "head_dim", 0);
+    const int64_t rank  = (int64_t)r4d_geti_or(a, "rank", 0);
     *M = std::min(M_t, M_p);
     if (M_t < 1 || M_p < 1 || *M < 1 || *M > 65535 || heads < 1 || heads > 64 || hd < 1 ||
         rank < 1 || rank > 64)
@@ -872,8 +872,8 @@ static int vha_split_geom(const RadArgs* a, const RadTensor* x, const RadTensor*
     if (uv->rank != 2 || uv->shape[0] != heads || uv->shape[1] != rank || uv->stride[1] < 1 ||
         uv->stride[0] < rank * uv->stride[1])
         return R4D_NO(RAD_E_SHAPE);
-    *uv_rs = (long)uv->stride[0];
-    *uv_ds = (long)uv->stride[1];
+    *uv_rs = (int64_t)uv->stride[0];
+    *uv_ds = (int64_t)uv->stride[1];
     if (out_bf16) {
         if (!parse_head_mat_bf16(out, *M, heads, hd, o_rs, o_hs)) return R4D_NO(RAD_E_SHAPE);
         if (x->data == out->data) return R4D_NO(RAD_E_INVAL);
@@ -888,11 +888,11 @@ extern "C" int r4d_rad_vha_postmix_partial(const RadArgs* a, RadStream s) {
     const RadTensor* part = r4d_opt(a, 2);
     if (!x || !u || !part) return R4D_NO(RAD_E_INVAL);
     if (!is_bf16(x) || !is_bf16(u) || !is_f32(part)) return R4D_NO(RAD_E_DTYPE);
-    long M, x_rs, x_hs, u_rs, u_ds, p_rs, p_hs, o_rs, o_hs;
+    int64_t M, x_rs, x_hs, u_rs, u_ds, p_rs, p_hs, o_rs, o_hs;
     const int st = vha_split_geom(a, x, u, part, false, nullptr, &M, &x_rs, &x_hs, &u_rs, &u_ds,
                                   &p_rs, &p_hs, &o_rs, &o_hs);
     if (st != RAD_OK) return st;
-    const long hd = (long)r4d_geti_or(a, "head_dim", 0);
+    const int64_t hd = (int64_t)r4d_geti_or(a, "head_dim", 0);
     const int rows_per_block = vha_rows_per_block(M, hd);
     const dim3 grid((unsigned)((hd + kVhaHalf - 1) / kVhaHalf),
                     (unsigned)((M + rows_per_block - 1) / rows_per_block));
@@ -918,11 +918,11 @@ extern "C" int r4d_rad_vha_postmix_finish(const RadArgs* a, RadStream s) {
     if (!x || !v || !part || !out) return R4D_NO(RAD_E_INVAL);
     if (!is_bf16(x) || !is_bf16(v) || !is_bf16(out) || !is_f32(part))
         return R4D_NO(RAD_E_DTYPE);
-    long M, x_rs, x_hs, v_rs, v_ds, p_rs, p_hs, o_rs, o_hs;
+    int64_t M, x_rs, x_hs, v_rs, v_ds, p_rs, p_hs, o_rs, o_hs;
     const int st = vha_split_geom(a, x, v, part, true, out, &M, &x_rs, &x_hs, &v_rs, &v_ds,
                                   &p_rs, &p_hs, &o_rs, &o_hs);
     if (st != RAD_OK) return st;
-    const long hd = (long)r4d_geti_or(a, "head_dim", 0);
+    const int64_t hd = (int64_t)r4d_geti_or(a, "head_dim", 0);
     const int rows_per_block = vha_rows_per_block(M, hd);
     const dim3 grid((unsigned)((hd + kVhaHalf - 1) / kVhaHalf),
                     (unsigned)((M + rows_per_block - 1) / rows_per_block));
@@ -953,14 +953,14 @@ extern "C" int r4d_rad_hca_compress(const RadArgs* a, RadStream s) {
         (page && !is_i32(page)) || !is_i32(pos) || !is_bf16(out))
         return R4D_NO(RAD_E_DTYPE);
 
-    const long n       = (long)r4d_geti_or(a, "n", 0);
-    const long ratio   = (long)r4d_geti_or(a, "ratio", 0);
-    const long rot     = (long)r4d_geti_or(a, "rotary_dim", 0);
-    const long rot_off = (long)r4d_geti_or(a, "rotary_offset", 0);
+    const int64_t n       = (int64_t)r4d_geti_or(a, "n", 0);
+    const int64_t ratio   = (int64_t)r4d_geti_or(a, "ratio", 0);
+    const int64_t rot     = (int64_t)r4d_geti_or(a, "rotary_dim", 0);
+    const int64_t rot_off = (int64_t)r4d_geti_or(a, "rotary_offset", 0);
     if (n < 32 || n > 1024 || ratio < 1 || rot < 0 || rot > n || (rot & 1) ||
         rot_off < 0 || rot_off + rot > n)
         return R4D_NO(RAD_E_SHAPE);
-    if ((long)r4d_geti_or(a, "block_size", ratio) != ratio) return R4D_NO(RAD_E_SHAPE);
+    if ((int64_t)r4d_geti_or(a, "block_size", ratio) != ratio) return R4D_NO(RAD_E_SHAPE);
 
     const float eps    = (float)r4d_getf(a, "eps", 1e-6);
     const float theta  = (float)r4d_getf(a, "theta", 160000.0);
@@ -973,13 +973,13 @@ extern "C" int r4d_rad_hca_compress(const RadArgs* a, RadStream s) {
     if (!rad_yarn_valid(yarn)) return R4D_NO(RAD_E_INVAL);
     if (yarn.factor != 0.0f && (rot <= 0 || rscale != 1.0f)) return R4D_NO(RAD_E_UNSUPPORTED);
 
-    long out_ps = 0;
+    int64_t out_ps = 0;
     if (!parse_inner_contig_bf16(out, 1, n, &out_ps)) return R4D_NO(RAD_E_SHAPE);
-    const long M_t = page ? (long)r4d_numel(page) : (long)out->shape[0];
-    const long M_p = (long)r4d_geti_or(a, "M", M_t);
-    const long M   = std::min(M_t, M_p);
+    const int64_t M_t = page ? (int64_t)r4d_numel(page) : (int64_t)out->shape[0];
+    const int64_t M_p = (int64_t)r4d_geti_or(a, "M", M_t);
+    const int64_t M   = std::min(M_t, M_p);
     if (M_t < 1 || M_p < 1 || M < 1) return R4D_NO(RAD_E_SHAPE);
-    if (page && (long)r4d_numel(page) < M) return R4D_NO(RAD_E_SHAPE);
+    if (page && (int64_t)r4d_numel(page) < M) return R4D_NO(RAD_E_SHAPE);
     if (page && !r4d_contig(page)) return R4D_NO(RAD_E_STRIDE);
     if (!page && out->shape[0] < M) return R4D_NO(RAD_E_SHAPE);
 
@@ -989,20 +989,20 @@ extern "C" int r4d_rad_hca_compress(const RadArgs* a, RadStream s) {
     if (ape->rank != 2 || ape->shape[0] != ratio || ape->shape[1] != n ||
         ape->stride[1] != 1 || ape->stride[0] < n)
         return R4D_NO(RAD_E_SHAPE);
-    if ((long)r4d_numel(w) < n || w->rank != 1) return R4D_NO(RAD_E_SHAPE);
+    if ((int64_t)r4d_numel(w) < n || w->rank != 1) return R4D_NO(RAD_E_SHAPE);
 
-    long pos_step = 0;
+    int64_t pos_step = 0;
     if (pos->rank == 2) {
         if (pos->shape[0] < M || pos->shape[1] < 1 || pos->stride[1] != 1)
             return R4D_NO(RAD_E_SHAPE);
-        pos_step = (long)pos->stride[0];
+        pos_step = (int64_t)pos->stride[0];
     } else if (pos->rank == 1 && pos->shape[0] >= M) {
-        pos_step = (long)pos->stride[0];
+        pos_step = (int64_t)pos->stride[0];
     } else {
         return R4D_NO(RAD_E_SHAPE);
     }
 
-    const int thr = (int)std::min(512l, ((n + 31) / 32) * 32);
+    const int thr = (int)std::min<int64_t>(512LL, ((n + 31) / 32) * 32);
     const bool w_bf16 = is_bf16(w);
     if (w_bf16) {
         hipLaunchKernelGGL(hca_compress_kernel<true>, dim3((unsigned)M), dim3((unsigned)thr), 0,
@@ -1011,8 +1011,8 @@ extern "C" int r4d_rad_hca_compress(const RadArgs* a, RadStream s) {
                            page ? (const int32_t*)page->data : nullptr,
                            (const int32_t*)pos->data, (uint16_t*)out->data,
                            (int)n, (int)ratio, (int)rot, (int)rot_off,
-                           (long)kg->stride[0], (long)ape->stride[0], (long)w->stride[0],
-                           pos_step, out_ps, (long)out->shape[0], eps, theta, rscale, yarn);
+                           (int64_t)kg->stride[0], (int64_t)ape->stride[0], (int64_t)w->stride[0],
+                           pos_step, out_ps, (int64_t)out->shape[0], eps, theta, rscale, yarn);
     } else {
         hipLaunchKernelGGL(hca_compress_kernel<false>, dim3((unsigned)M), dim3((unsigned)thr), 0,
                            (hipStream_t)s, (const uint16_t*)kg->data,
@@ -1020,18 +1020,18 @@ extern "C" int r4d_rad_hca_compress(const RadArgs* a, RadStream s) {
                            page ? (const int32_t*)page->data : nullptr,
                            (const int32_t*)pos->data, (uint16_t*)out->data,
                            (int)n, (int)ratio, (int)rot, (int)rot_off,
-                           (long)kg->stride[0], (long)ape->stride[0], (long)w->stride[0],
-                           pos_step, out_ps, (long)out->shape[0], eps, theta, rscale, yarn);
+                           (int64_t)kg->stride[0], (int64_t)ape->stride[0], (int64_t)w->stride[0],
+                           pos_step, out_ps, (int64_t)out->shape[0], eps, theta, rscale, yarn);
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : R4D_NO(RAD_E_DEVICE);
 }
 
 extern "C" int64_t r4d_rad_hca_attn_scratch(const RadArgs* a) {
-    const long heads = (long)r4d_geti_or(a, "heads", 0);
-    long rows = (long)r4d_geti_or(a, "M", 0);
-    if (rows <= 0 && r4d_opt(a, 0)) rows = (long)r4d_opt(a, 0)->shape[0];
+    const int64_t heads = (int64_t)r4d_geti_or(a, "heads", 0);
+    int64_t rows = (int64_t)r4d_geti_or(a, "M", 0);
+    if (rows <= 0 && r4d_opt(a, 0)) rows = (int64_t)r4d_opt(a, 0)->shape[0];
     if (heads < 1 || heads > 64 || rows < 1) return 0;
-    const long cap = std::min(rows, (long)kHcaSplitMaxRows);
+    const int64_t cap = std::min(rows, (int64_t)kHcaSplitMaxRows);
     return (int64_t)cap * heads * hca_splits(heads) * kHcaPart * 4;
 }
 
@@ -1046,8 +1046,8 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
     const RadTensor* cu        = r4d_opt(a, 7);
     const RadTensor* sinks     = r4d_opt(a, 8);
     const RadTensor* out       = r4d_opt(a, 9);
-    const long ratio  = (long)r4d_geti_or(a, "ratio", 0);
-    const long anchor = (long)r4d_geti_or(a, "anchor", 0);
+    const int64_t ratio  = (int64_t)r4d_geti_or(a, "ratio", 0);
+    const int64_t anchor = (int64_t)r4d_geti_or(a, "anchor", 0);
     const bool comp   = ratio > 0;
     if (!q || !raw_kv || !raw_bt || !positions || !cu || !sinks || !out)
         return R4D_NO(RAD_E_INVAL);
@@ -1058,13 +1058,13 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
         (!is_f32(sinks) && !is_bf16(sinks)) || !is_bf16(out) || (raw_used && !is_i32(raw_used)))
         return R4D_NO(RAD_E_DTYPE);
 
-    const long M_t   = q->rank >= 2 ? (long)q->shape[0] : 0;
-    const long M_p   = (long)r4d_geti_or(a, "M", M_t);
-    const long M     = std::min(M_t, M_p);
-    const long heads = (long)r4d_geti_or(a, "heads", 0);
-    const long D     = (long)r4d_geti_or(a, "latent_dim", 0);
-    const long win   = (long)r4d_geti_or(a, "window", 0);
-    const long bs    = (long)r4d_geti_or(a, "block_size", 0);
+    const int64_t M_t   = q->rank >= 2 ? (int64_t)q->shape[0] : 0;
+    const int64_t M_p   = (int64_t)r4d_geti_or(a, "M", M_t);
+    const int64_t M     = std::min(M_t, M_p);
+    const int64_t heads = (int64_t)r4d_geti_or(a, "heads", 0);
+    const int64_t D     = (int64_t)r4d_geti_or(a, "latent_dim", 0);
+    const int64_t win   = (int64_t)r4d_geti_or(a, "window", 0);
+    const int64_t bs    = (int64_t)r4d_geti_or(a, "block_size", 0);
     const float scale = (float)r4d_getf(a, "scale", 0.0);
     if (M_t < 1 || M_p < 1 || M < 1 || M > 65535 || heads < 1 || heads > 64 || D != kHcaD ||
         ratio < 0 || win < 1 || bs < 1 || bs > 256)
@@ -1072,11 +1072,11 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
     if (anchor != 0 && anchor != 1) return R4D_NO(RAD_E_INVAL);
     if (!std::isfinite(scale) || scale <= 0.0f) return R4D_NO(RAD_E_INVAL);
 
-    long q_r = 0, q_h = 0, o_r = 0, o_h = 0;
+    int64_t q_r = 0, q_h = 0, o_r = 0, o_h = 0;
     if (!parse_head_mat_bf16(q, M, heads, D, &q_r, &q_h)) return R4D_NO(RAD_E_SHAPE);
     if (!parse_head_mat_bf16(out, M, heads, D, &o_r, &o_h)) return R4D_NO(RAD_E_SHAPE);
 
-    long comp_p = 0;
+    int64_t comp_p = 0;
     if (comp && !parse_inner_contig_bf16(comp_kv, 1, D, &comp_p)) return R4D_NO(RAD_E_SHAPE);
 
     if (raw_kv->rank != 4 || raw_kv->shape[0] < 1 || raw_kv->shape[1] != 1 ||
@@ -1086,7 +1086,7 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
         return R4D_NO(RAD_E_SHAPE);
 
     if (cu->rank != 1 || !r4d_contig(cu) || cu->shape[0] < 2) return R4D_NO(RAD_E_SHAPE);
-    const long seqs = (long)cu->shape[0] - 1;
+    const int64_t seqs = (int64_t)cu->shape[0] - 1;
 
     if (comp && (comp_bt->rank != 2 || comp_bt->shape[0] < seqs || comp_bt->shape[1] < 1 ||
                  comp_bt->stride[1] < 1 ||
@@ -1100,9 +1100,9 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
     if (sinks->rank != 1 || sinks->shape[0] < heads) return R4D_NO(RAD_E_SHAPE);
     if (raw_used && (raw_used->rank != 1 || raw_used->shape[0] < seqs)) return R4D_NO(RAD_E_SHAPE);
 
-    const long slots = (a && a->scratch) ? (long)(a->scratch_bytes / (kHcaPart * 4)) : 0;
+    const int64_t slots = (a && a->scratch) ? (int64_t)(a->scratch_bytes / (kHcaPart * 4)) : 0;
     int splits = (M >= 16) ? 1 : hca_splits(heads);
-    if (M * heads * splits > slots) splits = (int)std::max(1l, slots / (M * heads));
+    if (M * heads * splits > slots) splits = (int)std::max<int64_t>(1LL, slots / (M * heads));
 
     HcaAttnMeta m{};
     m.q              = (const uint16_t*)q->data;
@@ -1111,7 +1111,7 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
     m.raw_kv         = (const uint16_t*)raw_kv->data;
     m.raw_bt         = (const int32_t*)raw_bt->data;
     m.raw_used       = raw_used ? (const int32_t*)raw_used->data : nullptr;
-    m.used_s         = raw_used ? (long)raw_used->stride[0] : 0;
+    m.used_s         = raw_used ? (int64_t)raw_used->stride[0] : 0;
     m.pos            = (const int32_t*)positions->data;
     m.cu             = (const int32_t*)cu->data;
     m.sinks          = sinks->data;
@@ -1127,21 +1127,21 @@ extern "C" int r4d_rad_hca_attn(const RadArgs* a, RadStream s) {
     m.anchor         = (int)anchor;
     m.comp_blocks    = comp ? (int)comp_bt->shape[1] : 0;
     m.raw_blocks     = (int)raw_bt->shape[1];
-    m.comp_pages     = comp ? (long)comp_kv->shape[0] : 0;
-    m.raw_pages      = (long)raw_kv->shape[0];
+    m.comp_pages     = comp ? (int64_t)comp_kv->shape[0] : 0;
+    m.raw_pages      = (int64_t)raw_kv->shape[0];
     m.q_r            = q_r;
     m.q_h            = q_h;
     m.o_r            = o_r;
     m.o_h            = o_h;
     m.comp_p         = comp_p;
-    m.raw_p          = (long)raw_kv->stride[0];
-    m.raw_t          = (long)raw_kv->stride[2];
-    m.cbt_r          = comp ? (long)comp_bt->stride[0] : 0;
-    m.cbt_c          = comp ? (long)comp_bt->stride[1] : 0;
-    m.rbt_r          = (long)raw_bt->stride[0];
-    m.rbt_c          = (long)raw_bt->stride[1];
-    m.pos_s          = (long)positions->stride[0];
-    m.sink_s         = (long)sinks->stride[0];
+    m.raw_p          = (int64_t)raw_kv->stride[0];
+    m.raw_t          = (int64_t)raw_kv->stride[2];
+    m.cbt_r          = comp ? (int64_t)comp_bt->stride[0] : 0;
+    m.cbt_c          = comp ? (int64_t)comp_bt->stride[1] : 0;
+    m.rbt_r          = (int64_t)raw_bt->stride[0];
+    m.rbt_c          = (int64_t)raw_bt->stride[1];
+    m.pos_s          = (int64_t)positions->stride[0];
+    m.sink_s         = (int64_t)sinks->stride[0];
     m.scale          = scale;
 
     const bool sink_bf16 = is_bf16(sinks);

@@ -65,7 +65,9 @@ endif()
 # except device kernels.
 set(RAD_HIP_FOUND OFF)
 if(NOT RAD_WITH_HIP STREQUAL "OFF")
-  find_program(RAD_HIPCC hipcc HINTS /opt/rocm/bin /opt/rocm/llvm/bin ENV ROCM_PATH)
+  find_program(RAD_HIPCC hipcc
+    HINTS /opt/rocm/bin /opt/rocm/llvm/bin "${ROCM_PATH}" ENV ROCM_PATH ENV HIP_PATH
+    PATH_SUFFIXES bin llvm/bin lib/llvm/bin)
   if(RAD_HIPCC)
     execute_process(COMMAND ${RAD_HIPCC} --version OUTPUT_VARIABLE RAD_HIPCC_VER ERROR_QUIET)
     set(RAD_HIP_FOUND ON)
@@ -78,7 +80,8 @@ if(RAD_HIP_FOUND AND NOT DEFINED RAD_GPU_TARGETS)
   # amdgpu-arch / offload-arch print one architecture per visible device, integrated graphics
   # included. Plugins filter the list to what they serve.
   find_program(RAD_ARCH_TOOL NAMES amdgpu-arch offload-arch
-               HINTS /opt/rocm/bin /opt/rocm/llvm/bin ENV ROCM_PATH)
+               HINTS /opt/rocm/bin /opt/rocm/llvm/bin "${ROCM_PATH}" ENV ROCM_PATH ENV HIP_PATH
+               PATH_SUFFIXES bin llvm/bin lib/llvm/bin)
   if(RAD_ARCH_TOOL)
     execute_process(COMMAND ${RAD_ARCH_TOOL} OUTPUT_VARIABLE RAD_ARCH_OUT
                     RESULT_VARIABLE RAD_ARCH_RC ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE)
@@ -522,9 +525,16 @@ if(RAD_HIP_FOUND)
   endforeach()
   message(STATUS "radiance: HIP ${CMAKE_BUILD_TYPE} flags '${CMAKE_HIP_FLAGS_${RAD_CFG_UPPER}}'")
 
-  find_library(RAD_HIP_RUNTIME amdhip64 HINTS /opt/rocm/lib ENV ROCM_PATH)
-  # The AQL backend writes packets into HSA queues itself (core/device/aql.cpp).
-  find_library(RAD_HSA_RUNTIME hsa-runtime64 HINTS /opt/rocm/lib ENV ROCM_PATH)
+  find_library(RAD_HIP_RUNTIME amdhip64
+    HINTS /opt/rocm/lib "${RAD_ROCM_ROOT}/lib" "${ROCM_PATH}/lib" ENV ROCM_PATH ENV HIP_PATH
+    PATH_SUFFIXES lib lib64)
+  if(NOT RAD_HIP_RUNTIME)
+    message(FATAL_ERROR "RAD_HIP_FOUND=ON but amdhip64 library was not found under ${RAD_ROCM_ROOT}/lib.")
+  endif()
+  # The AQL backend writes packets into HSA queues itself (core/device/aql.cpp, Linux only).
+  if(NOT WIN32)
+    find_library(RAD_HSA_RUNTIME hsa-runtime64 HINTS /opt/rocm/lib ENV ROCM_PATH)
+  endif()
 endif()
 
 find_package(Threads REQUIRED)

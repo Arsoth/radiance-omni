@@ -120,23 +120,23 @@ __device__ __forceinline__ uint32_t ds_to_e4m3(float f) {
 
 // An index operand read as libref's offlin(t, m): element m at m * step. Contiguous, or one
 // non-unit axis with its stride. (Back with its first user: fz_rope_args reads positions.)
-bool lin_step(const RadTensor& t, long* step) {
+bool lin_step(const RadTensor& t, int64_t* step) {
     if (!t.data || t.rank == 0) return false;
     if (rad_tensor_is_contiguous(&t)) { *step = 1; return true; }
     int nd = 0, d = 0;
     for (uint32_t i = 0; i < t.rank; ++i)
         if (t.shape[i] != 1) { ++nd; d = (int)i; }
     if (nd != 1) return false;
-    *step = (long)t.stride[d];
+    *step = (int64_t)t.stride[d];
     return true;
 }
 // [rows, cols] with a unit inner stride; the row pitch is stride[0].
-bool mat(const RadTensor& t, uint32_t dt, long rows, long cols) {
+bool mat(const RadTensor& t, uint32_t dt, int64_t rows, int64_t cols) {
     return t.data && t.dtype == dt && t.rank == 2 && t.shape[0] == rows && t.shape[1] == cols &&
            t.stride[1] == 1 && t.stride[0] >= cols;
 }
-long last_stride(const RadTensor& t) { return t.rank ? (long)t.stride[t.rank - 1] : 1; }
-unsigned grid_rows(long rows) { return (unsigned)(rows < 65535 ? rows : 65535); }
+int64_t last_stride(const RadTensor& t) { return t.rank ? (int64_t)t.stride[t.rank - 1] : 1; }
+unsigned grid_rows(int64_t rows) { return (unsigned)(rows < 65535 ? rows : 65535); }
 
 /* ==================================================================== stream_gate_add
  * One workgroup a (row, stream): the three sums over the stream's n values (a lane's strided
@@ -145,32 +145,32 @@ unsigned grid_rows(long rows) { return (unsigned)(rows < 65535 ? rows : 65535); 
  * DPP butterfly in the same order); libref's serial f32 sum is a different rounding, so the row
  * is a tolerance contract, checked as such in the selftest's value section. */
 
-__global__ __launch_bounds__(256) void stream_gate_kernel(const uint16_t* h, long hp,
-                                                          const uint16_t* k, long kp,
-                                                          const uint16_t* v, long vp,
-                                                          const float* w, long wst, uint16_t* out,
-                                                          long op, int n, long rows, float eps,
+__global__ __launch_bounds__(256) void stream_gate_kernel(const uint16_t* h, int64_t hp,
+                                                          const uint16_t* k, int64_t kp,
+                                                          const uint16_t* v, int64_t vp,
+                                                          const float* w, int64_t wst, uint16_t* out,
+                                                          int64_t op, int n, int64_t rows, float eps,
                                                           float ge, const int32_t* mask) {
     __shared__ float red[3][8];
     __shared__ float gate_s;
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, s = blockIdx.x;
-    const float* ws = w + (long)s * n * wst;
-    for (long r = blockIdx.y; r < rows; r += gridDim.y) {
+    const float* ws = w + (int64_t)s * n * wst;
+    for (int64_t r = blockIdx.y; r < rows; r += gridDim.y) {
         /* Image-span rows (mask != 0) take no Engram update: the reference zeros that gate. */
         if (mask && mask[r]) {
-            const uint16_t* src = h + r * hp + (long)s * n;
-            uint16_t* dst = out + r * op + (long)s * n;
+            const uint16_t* src = h + r * hp + (int64_t)s * n;
+            uint16_t* dst = out + r * op + (int64_t)s * n;
             for (int i = tid; i < n; i += 256) dst[i] = src[i];
             continue;
         }
-        const uint16_t* hr = h + r * hp + (long)s * n;
-        const uint16_t* kr = k + r * kp + (long)s * n;
+        const uint16_t* hr = h + r * hp + (int64_t)s * n;
+        const uint16_t* kr = k + r * kp + (int64_t)s * n;
         float sh = 0, sk = 0, dot = 0;
         for (int i = tid; i < n; i += 256) {
             const float hv = ds_bf(hr[i]), kv = ds_bf(kr[i]);
             sh += hv * hv;
             sk += kv * kv;
-            dot += hv * ws[(long)i * wst] * kv;
+            dot += hv * ws[(int64_t)i * wst] * kv;
         }
         sh = wave_sum(sh);
         sk = wave_sum(sk);
@@ -197,7 +197,7 @@ __global__ __launch_bounds__(256) void stream_gate_kernel(const uint16_t* h, lon
         __syncthreads();
         const float g = gate_s;
         const uint16_t* vr = v + r * vp;
-        uint16_t* orow = out + r * op + (long)s * n;
+        uint16_t* orow = out + r * op + (int64_t)s * n;
         for (int i = tid; i < n; i += 256) orow[i] = ds_bf16(ds_bf(hr[i]) + g * ds_bf(vr[i]));
         __syncthreads();
     }
@@ -206,12 +206,12 @@ __global__ __launch_bounds__(256) void stream_gate_kernel(const uint16_t* h, lon
 int stream_gate_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 5) return RAD_E_INVAL;
     const RadTensor &h = a->t[0], &k = a->t[1], &v = a->t[2], &w = a->t[3], &out = a->t[4];
-    const long n = (long)r3d_geti_or(a, "n", 0), hc = (long)r3d_geti_or(a, "hc", 0);
+    const int64_t n = (int64_t)r3d_geti_or(a, "n", 0), hc = (int64_t)r3d_geti_or(a, "hc", 0);
     const float eps = (float)r3d_getf(a, "eps", -1.0), ge = (float)r3d_getf(a, "gate_eps", -1.0);
     if (n < 1 || hc < 1 || hc > 16 || n * hc > INT_MAX || !(eps >= 0) || !(ge >= 0) ||
         h.rank != 2 || h.shape[0] < 1)
         return R3D_NO(RAD_E_SHAPE);
-    const long rows = h.shape[0];
+    const int64_t rows = h.shape[0];
     if (h.dtype != RAD_BF16 || k.dtype != RAD_BF16 || v.dtype != RAD_BF16 || w.dtype != RAD_F32 ||
         out.dtype != RAD_BF16)
         return R3D_NO(RAD_E_DTYPE);
@@ -221,9 +221,9 @@ int stream_gate_body(const RadArgs* a, RadStream stream) {
         return R3D_NO(RAD_E_SHAPE);
     const int32_t* mask = a->n_t >= 6 && a->t[5].data ? (const int32_t*)a->t[5].data : nullptr;
     ELEM_EMIT(stream, stream_gate_kernel, dim3((unsigned)hc, grid_rows(rows)), dim3(256),
-              (const uint16_t*)h.data, (long)h.stride[0], (const uint16_t*)k.data,
-              (long)k.stride[0], (const uint16_t*)v.data, (long)v.stride[0], (const float*)w.data,
-              last_stride(w), (uint16_t*)out.data, (long)out.stride[0], (int)n, rows, eps, ge,
+              (const uint16_t*)h.data, (int64_t)h.stride[0], (const uint16_t*)k.data,
+              (int64_t)k.stride[0], (const uint16_t*)v.data, (int64_t)v.stride[0], (const float*)w.data,
+              last_stride(w), (uint16_t*)out.data, (int64_t)out.stride[0], (int)n, rows, eps, ge,
               mask);
     return RAD_OK;
 }
@@ -284,11 +284,11 @@ __device__ __forceinline__ float roundtrip(float v, float scale, int fmt) {
 }
 
 template <int B>
-__global__ __launch_bounds__(256) void quant_group_kernel(uint16_t* x, long xp, int n, long rows,
+__global__ __launch_bounds__(256) void quant_group_kernel(uint16_t* x, int64_t xp, int n, int64_t rows,
                                                           int fmt, int sc) {
     const int col = blockIdx.x * 256 + threadIdx.x;
     const bool in = col < n;
-    for (long r = blockIdx.y; r < rows; r += gridDim.y) {
+    for (int64_t r = blockIdx.y; r < rows; r += gridDim.y) {
         uint16_t* row = x + r * xp;
         const float v = in ? ds_bf(row[col]) : 0.0f;
         float a = fabsf(v);
@@ -298,27 +298,27 @@ __global__ __launch_bounds__(256) void quant_group_kernel(uint16_t* x, long xp, 
     }
 }
 
-__device__ __forceinline__ void quant_serial_run(uint16_t* x, long xp, int n, int block, long rows,
+__device__ __forceinline__ void quant_serial_run(uint16_t* x, int64_t xp, int n, int block, int64_t rows,
                                                  int fmt, int sc) {
     const int b = blockIdx.x * 256 + threadIdx.x;
     if (b >= n / block) return;
-    for (long r = blockIdx.y; r < rows; r += gridDim.y) {
-        uint16_t* p = x + r * xp + (long)b * block;
+    for (int64_t r = blockIdx.y; r < rows; r += gridDim.y) {
+        uint16_t* p = x + r * xp + (int64_t)b * block;
         float amax = 0;
         for (int i = 0; i < block; ++i) amax = ds_max(amax, fabsf(ds_bf(p[i])));
         const float s = block_scale(amax, fmt, sc);
         for (int i = 0; i < block; ++i) p[i] = ds_bf16(roundtrip(ds_bf(p[i]), s, fmt));
     }
 }
-__global__ __launch_bounds__(256) void quant_serial_kernel(uint16_t* x, long xp, int n, int block,
-                                                           long rows, int fmt, int sc) {
+__global__ __launch_bounds__(256) void quant_serial_kernel(uint16_t* x, int64_t xp, int n, int block,
+                                                           int64_t rows, int fmt, int sc) {
     quant_serial_run(x, xp, n, block, rows, fmt, sc);
 }
 
 int quant_rt_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 1 || !a->t[0].data) return RAD_E_INVAL;
     const RadTensor& x = a->t[0];
-    const long n = (long)r3d_geti_or(a, "n", 0), block = (long)r3d_geti_or(a, "block", 0);
+    const int64_t n = (int64_t)r3d_geti_or(a, "n", 0), block = (int64_t)r3d_geti_or(a, "block", 0);
     const char* fs = r3d_gets(a, "format");
     const char* ss = r3d_gets(a, "scale");
     if (!fs || !ss) return R3D_NO(RAD_E_UNSUPPORTED);
@@ -334,10 +334,10 @@ int quant_rt_body(const RadArgs* a, RadStream stream) {
         x.shape[1] != n)
         return R3D_NO(RAD_E_SHAPE);
     if (x.dtype != RAD_BF16) return R3D_NO(RAD_E_DTYPE);
-    const long rows = x.shape[0];
+    const int64_t rows = x.shape[0];
     if (!mat(x, RAD_BF16, rows, n)) return R3D_NO(RAD_E_SHAPE);
     uint16_t* xd = (uint16_t*)x.data;
-    const long xp = (long)x.stride[0];
+    const int64_t xp = (int64_t)x.stride[0];
     const dim3 grid((unsigned)((n + 255) / 256), grid_rows(rows));
 #define QRT_GROUP(B)                                                                               \
     case B:                                                                                        \
@@ -353,7 +353,7 @@ int quant_rt_body(const RadArgs* a, RadStream stream) {
         default: break;
     }
 #undef QRT_GROUP
-    const long nb = n / block;
+    const int64_t nb = n / block;
     ELEM_EMIT(stream, quant_serial_kernel,
               dim3((unsigned)((nb + 255) / 256), grid_rows(rows)), dim3(256), xd, xp, (int)n,
               (int)block, rows, fmt, sc);
@@ -405,16 +405,16 @@ __device__ __forceinline__ unsigned long long ds_wave_max_u64(unsigned long long
 }
 
 #define DS_ROUTER_SCORED_PARAMS                                                                  \
-    const float* logits, long lp, const float* bias, long bp, const float* bias_vl, long bpv,   \
-        const int32_t* mask, long mp, int32_t* ids, long ip, float* weights, long wp, long m,   \
+    const float* logits, int64_t lp, const float* bias, int64_t bp, const float* bias_vl, int64_t bpv,   \
+        const int32_t* mask, int64_t mp, int32_t* ids, int64_t ip, float* weights, int64_t wp, int64_t m,   \
         int ne, int k, int norm, float factor
 template <int OWN, int SCORE, bool VariableLen>
 __device__ __forceinline__ void router_scored_run(DS_ROUTER_SCORED_PARAMS) {
     const int lane = threadIdx.x & 31;
-    const long r = (long)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int64_t r = (int64_t)blockIdx.x * 4 + (threadIdx.x >> 5);
     if (r >= m) return;
     const float* bsel = bias;
-    long bs = bp;
+    int64_t bs = bp;
     if constexpr (VariableLen) {
         if (mask[r * mp] != 0) {
             bsel = bias_vl;
@@ -426,7 +426,7 @@ __device__ __forceinline__ void router_scored_run(DS_ROUTER_SCORED_PARAMS) {
     for (int i = 0; i < OWN; ++i) {
         const int e = lane + 32 * i, ec = e < ne ? e : 0;
         const float x = logits[r * lp + ec];
-        bv[i] = bsel[(long)ec * bs];
+        bv[i] = bsel[(int64_t)ec * bs];
         p[i] = e < ne ? x : 0.0f;
     }
     if (SCORE == kSoftmax) {
@@ -504,15 +504,15 @@ __global__ __launch_bounds__(128) void router_scored_kernel(DS_ROUTER_SCORED_PAR
 
 template <int SCORE, bool VariableLen = false>
 int router_emit(RadStream stream, const RadTensor& lg, const RadTensor& bias, const float* bias_vl,
-                long bpv, const int32_t* mask, long mp, const RadTensor& ids, const RadTensor& w,
+                int64_t bpv, const int32_t* mask, int64_t mp, const RadTensor& ids, const RadTensor& w,
                 int ne, int k, int norm, float factor) {
-    const long m = lg.shape[0];
+    const int64_t m = lg.shape[0];
     const dim3 grid((unsigned)((m + 3) / 4));
 #define ROUTER(OWN)                                                                              \
     ELEM_EMIT(stream, (router_scored_kernel<OWN, SCORE, VariableLen>), grid, dim3(128),          \
-              (const float*)lg.data, (long)lg.stride[0], (const float*)bias.data,                \
-              (long)bias.stride[0], bias_vl, bpv, mask, mp, (int32_t*)ids.data,                  \
-              (long)ids.stride[0], (float*)w.data, (long)w.stride[0], m, ne, k, norm, factor);  \
+              (const float*)lg.data, (int64_t)lg.stride[0], (const float*)bias.data,                \
+              (int64_t)bias.stride[0], bias_vl, bpv, mask, mp, (int32_t*)ids.data,                  \
+              (int64_t)ids.stride[0], (float*)w.data, (int64_t)w.stride[0], m, ne, k, norm, factor);  \
     return RAD_OK
     /* The braces are load-bearing: ROUTER is TWO statements (the launch + `return RAD_OK`), and
      * r4d's R4D_CH_EMIT is ONE (`return R4D_CH_EMIT(...)`). Without them the `return RAD_OK` is
@@ -537,7 +537,7 @@ int router_scored_body(const RadArgs* a, RadStream stream) {
     else if (!std::strcmp(sc, "softmax")) score = kSoftmax;
     else return R3D_NO(RAD_E_UNSUPPORTED);
     const RadTensor &lg = a->t[0], &bias = a->t[1], &ids = a->t[2], &w = a->t[3];
-    const long ne = (long)r3d_geti_or(a, "n_expert", 0), k = (long)r3d_geti_or(a, "top_k", 0);
+    const int64_t ne = (int64_t)r3d_geti_or(a, "n_expert", 0), k = (int64_t)r3d_geti_or(a, "top_k", 0);
     const float factor = (float)r3d_getf(a, "route_scale", 0);
     const int norm = r3d_geti_or(a, "norm", 0) != 0 ? 1 : 0;
     if (ne < 1 || ne > 512 || k < 1 || k > 32 || k > ne || !std::isfinite(factor) || factor <= 0 ||
@@ -568,8 +568,8 @@ template <int SCORE>
 int router_vl_emit(RadStream stream, const RadTensor& lg, const RadTensor& bias, const RadTensor& vl,
                    const RadTensor& mask, const RadTensor& ids, const RadTensor& w, int ne, int k,
                    int norm, float factor) {
-    return router_emit<SCORE, true>(stream, lg, bias, (const float*)vl.data, (long)vl.stride[0],
-                                    (const int32_t*)mask.data, (long)mask.stride[0], ids, w, ne, k,
+    return router_emit<SCORE, true>(stream, lg, bias, (const float*)vl.data, (int64_t)vl.stride[0],
+                                    (const int32_t*)mask.data, (int64_t)mask.stride[0], ids, w, ne, k,
                                     norm, factor);
 }
 
@@ -584,7 +584,7 @@ int router_scored_vl_body(const RadArgs* a, RadStream stream) {
     else return R3D_NO(RAD_E_UNSUPPORTED);
     const RadTensor &lg = a->t[0], &bias = a->t[1], &vl = a->t[2], &mask = a->t[3], &ids = a->t[4],
                     &w = a->t[5];
-    const long ne = (long)r3d_geti_or(a, "n_expert", 0), k = (long)r3d_geti_or(a, "top_k", 0);
+    const int64_t ne = (int64_t)r3d_geti_or(a, "n_expert", 0), k = (int64_t)r3d_geti_or(a, "top_k", 0);
     const float factor = (float)r3d_getf(a, "route_scale", 0);
     const int norm = r3d_geti_or(a, "norm", 0) != 0 ? 1 : 0;
     if (ne < 1 || ne > 512 || k < 1 || k > 32 || k > ne || !std::isfinite(factor) || factor <= 0 ||
@@ -625,9 +625,9 @@ int router_scored_vl_body(const RadArgs* a, RadStream stream) {
 
 struct FzRope {
     const float* cs;
-    long cp, cst;
+    int64_t cp, cst;
     const int32_t* pos;
-    long ps, tab_rows;
+    int64_t ps, tab_rows;
     int hd, half, off, pairs, gptj;
     float sign;
 };
@@ -649,10 +649,10 @@ bool fz_quant_fmt(const RadArgs* a, int* fmt, int* sc) {
 
 // rope_rows_body's checks over `x` [M, nh*hd] and its cos_sin / positions, into an FzRope.
 int fz_rope_args(const RadArgs* a, const RadTensor& x, const RadTensor& cs, const RadTensor& pos,
-                 long M, FzRope* r) {
-    const long nh = (long)r3d_geti_or(a, "n_head", 0), hd = (long)r3d_geti_or(a, "head_dim", 0);
-    const long rot = (long)r3d_geti_or(a, "rot", 0), off = (long)r3d_geti_or(a, "off", -1);
-    const long inv = (long)r3d_geti_or(a, "inverse", -1);
+                 int64_t M, FzRope* r) {
+    const int64_t nh = (int64_t)r3d_geti_or(a, "n_head", 0), hd = (int64_t)r3d_geti_or(a, "head_dim", 0);
+    const int64_t rot = (int64_t)r3d_geti_or(a, "rot", 0), off = (int64_t)r3d_geti_or(a, "off", -1);
+    const int64_t inv = (int64_t)r3d_geti_or(a, "inverse", -1);
     const char* mode = r3d_gets(a, "mode");
     if (!mode) return RAD_E_UNSUPPORTED;
     const bool gptj = !std::strcmp(mode, "gptj");
@@ -661,16 +661,16 @@ int fz_rope_args(const RadArgs* a, const RadTensor& x, const RadTensor& cs, cons
         (inv != 0 && inv != 1) || nh * hd > INT_MAX)
         return RAD_E_SHAPE;
     if (x.dtype != RAD_BF16 || cs.dtype != RAD_F32 || pos.dtype != RAD_I32) return RAD_E_DTYPE;
-    long ps;
+    int64_t ps;
     if (!mat(x, RAD_BF16, M, nh * hd) || !cs.data || cs.rank != 2 || cs.shape[1] != rot ||
         rad_tensor_numel(&pos) != M || !lin_step(pos, &ps))
         return RAD_E_SHAPE;
     r->cs = (const float*)cs.data;
-    r->cp = (long)cs.stride[0];
-    r->cst = (long)cs.stride[1];
+    r->cp = (int64_t)cs.stride[0];
+    r->cst = (int64_t)cs.stride[1];
     r->pos = (const int32_t*)pos.data;
     r->ps = ps;
-    r->tab_rows = (long)cs.shape[0];
+    r->tab_rows = (int64_t)cs.shape[0];
     r->hd = (int)hd;
     r->half = (int)(rot / 2);
     r->off = (int)off;
@@ -681,27 +681,27 @@ int fz_rope_args(const RadArgs* a, const RadTensor& x, const RadTensor& cs, cons
 }
 
 /* One thread a rotated pair of a row, rows over grid.y. */
-__device__ __forceinline__ void rope_rows_run(uint16_t* x, long xp, const float* cs, long cp,
-                                              long cst, const int32_t* pos, long ps, long M,
-                                              long tab_rows, int hd, int half, int off, int pairs,
+__device__ __forceinline__ void rope_rows_run(uint16_t* x, int64_t xp, const float* cs, int64_t cp,
+                                              int64_t cst, const int32_t* pos, int64_t ps, int64_t M,
+                                              int64_t tab_rows, int hd, int half, int off, int pairs,
                                               int gptj, float sign) {
     const int q = blockIdx.x * 256 + threadIdx.x;
     if (q >= pairs) return;
     const int hh = q / half, i = q - hh * half;
-    const long ia = (long)hh * hd + off + (gptj ? 2 * i : i), ib = gptj ? ia + 1 : ia + half;
-    for (long m = blockIdx.y; m < M; m += gridDim.y) {
-        const long p = pos[m * ps];
+    const int64_t ia = (int64_t)hh * hd + off + (gptj ? 2 * i : i), ib = gptj ? ia + 1 : ia + half;
+    for (int64_t m = blockIdx.y; m < M; m += gridDim.y) {
+        const int64_t p = pos[m * ps];
         if (p < 0 || p >= tab_rows) continue;
-        const float c = cs[p * cp + (long)i * cst], s = sign * cs[p * cp + (long)(half + i) * cst];
+        const float c = cs[p * cp + (int64_t)i * cst], s = sign * cs[p * cp + (int64_t)(half + i) * cst];
         uint16_t* row = x + m * xp;
         const float va = ds_bf(row[ia]), vb = ds_bf(row[ib]);
         row[ia] = ds_bf16(va * c - vb * s);
         row[ib] = ds_bf16(va * s + vb * c);
     }
 }
-__global__ __launch_bounds__(256) void rope_rows_kernel(uint16_t* x, long xp, const float* cs,
-                                                        long cp, long cst, const int32_t* pos,
-                                                        long ps, long M, long tab_rows, int hd,
+__global__ __launch_bounds__(256) void rope_rows_kernel(uint16_t* x, int64_t xp, const float* cs,
+                                                        int64_t cp, int64_t cst, const int32_t* pos,
+                                                        int64_t ps, int64_t M, int64_t tab_rows, int hd,
                                                         int half, int off, int pairs, int gptj,
                                                         float sign) {
     rope_rows_run(x, xp, cs, cp, cst, pos, ps, M, tab_rows, hd, half, off, pairs, gptj, sign);
@@ -710,9 +710,9 @@ __global__ __launch_bounds__(256) void rope_rows_kernel(uint16_t* x, long xp, co
 int rope_rows_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3 || !a->t[0].data || !a->t[1].data || !a->t[2].data) return RAD_E_INVAL;
     const RadTensor &x = a->t[0], &cs = a->t[1], &pos = a->t[2];
-    const long nh = (long)r3d_geti_or(a, "n_head", 0), hd = (long)r3d_geti_or(a, "head_dim", 0);
-    const long rot = (long)r3d_geti_or(a, "rot", 0), off = (long)r3d_geti_or(a, "off", -1);
-    const long inv = (long)r3d_geti_or(a, "inverse", -1);
+    const int64_t nh = (int64_t)r3d_geti_or(a, "n_head", 0), hd = (int64_t)r3d_geti_or(a, "head_dim", 0);
+    const int64_t rot = (int64_t)r3d_geti_or(a, "rot", 0), off = (int64_t)r3d_geti_or(a, "off", -1);
+    const int64_t inv = (int64_t)r3d_geti_or(a, "inverse", -1);
     const char* mode = r3d_gets(a, "mode");
     if (!mode) return R3D_NO(RAD_E_UNSUPPORTED);
     const bool gptj = !std::strcmp(mode, "gptj");
@@ -722,16 +722,16 @@ int rope_rows_body(const RadArgs* a, RadStream stream) {
         return R3D_NO(RAD_E_SHAPE);
     if (x.dtype != RAD_BF16 || cs.dtype != RAD_F32 || pos.dtype != RAD_I32) return R3D_NO(RAD_E_DTYPE);
     if (x.rank != 2 || x.shape[0] < 1) return R3D_NO(RAD_E_SHAPE);
-    const long M = x.shape[0];
-    long ps;
+    const int64_t M = x.shape[0];
+    int64_t ps;
     if (!mat(x, RAD_BF16, M, nh * hd) || cs.rank != 2 || cs.shape[1] != rot ||
         rad_tensor_numel(&pos) != M || !lin_step(pos, &ps))
         return R3D_NO(RAD_E_SHAPE);
-    const long half = rot / 2, pairs = nh * half;
+    const int64_t half = rot / 2, pairs = nh * half;
     ELEM_EMIT(stream, rope_rows_kernel, dim3((unsigned)((pairs + 255) / 256), grid_rows(M)),
-              dim3(256), (uint16_t*)x.data, (long)x.stride[0], (const float*)cs.data,
-              (long)cs.stride[0], (long)cs.stride[1], (const int32_t*)pos.data, ps, M,
-              (long)cs.shape[0], (int)hd, (int)half, (int)off, (int)pairs, gptj ? 1 : 0,
+              dim3(256), (uint16_t*)x.data, (int64_t)x.stride[0], (const float*)cs.data,
+              (int64_t)cs.stride[0], (int64_t)cs.stride[1], (const int32_t*)pos.data, ps, M,
+              (int64_t)cs.shape[0], (int)hd, (int)half, (int)off, (int)pairs, gptj ? 1 : 0,
               inv ? -1.0f : 1.0f);
     return RAD_OK;
 }
@@ -743,7 +743,7 @@ int rope_rows_body(const RadArgs* a, RadStream stream) {
  * ds_bf16), exactly as the two-launch path's stored-then-read value -- one source of truth for
  * both paths, and the harness checks both against the same oracle. */
 template <int B>
-__global__ __launch_bounds__(256) void rope_rt_kernel(uint16_t* x, long xp, int n, long rows,
+__global__ __launch_bounds__(256) void rope_rt_kernel(uint16_t* x, int64_t xp, int n, int64_t rows,
                                                       FzRope r, int fmt, int sc) {
     const int col = blockIdx.x * 256 + threadIdx.x;
     const bool in = col < n;
@@ -751,15 +751,15 @@ __global__ __launch_bounds__(256) void rope_rt_kernel(uint16_t* x, long xp, int 
     const bool rot = in && d >= 0 && d < 2 * r.half;
     const int i = d >> 1;
     const bool is_a = (d & 1) == 0;
-    for (long m = blockIdx.y; m < rows; m += gridDim.y) {
+    for (int64_t m = blockIdx.y; m < rows; m += gridDim.y) {
         uint16_t* row = x + m * xp;
         const uint32_t h = in ? (uint32_t)row[col] : 0u;
         const uint32_t hp = (uint32_t)__shfl_xor((int)h, 1);
         float v = ds_bf((uint16_t)h);
-        const long p = r.pos[m * r.ps];
+        const int64_t p = r.pos[m * r.ps];
         if (rot && p >= 0 && p < r.tab_rows) {
-            const float c = r.cs[p * r.cp + (long)i * r.cst];
-            const float sn = r.sign * r.cs[p * r.cp + (long)(r.half + i) * r.cst];
+            const float c = r.cs[p * r.cp + (int64_t)i * r.cst];
+            const float sn = r.sign * r.cs[p * r.cp + (int64_t)(r.half + i) * r.cst];
             const float va = is_a ? v : ds_bf((uint16_t)hp), vb = is_a ? ds_bf((uint16_t)hp) : v;
             v = ds_bf(is_a ? ds_bf16(va * c - vb * sn) : ds_bf16(va * sn + vb * c));
         }
@@ -774,12 +774,12 @@ int rope_rt_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3 || !a->t[0].data || !a->t[1].data || !a->t[2].data) return RAD_E_INVAL;
     const RadTensor &x = a->t[0], &cs = a->t[1], &pos = a->t[2];
     if (x.rank != 2 || x.shape[0] < 1) return R3D_NO(RAD_E_SHAPE);
-    const long M = (long)x.shape[0];
+    const int64_t M = (int64_t)x.shape[0];
     FzRope r;
     const int rc = fz_rope_args(a, x, cs, pos, M, &r);
     if (rc != RAD_OK) return R3D_NO(rc);
-    const long n = (long)r.hd * (r.pairs / r.half);
-    const long block = (long)r3d_geti_or(a, "block", 0);
+    const int64_t n = (int64_t)r.hd * (r.pairs / r.half);
+    const int64_t block = (int64_t)r3d_geti_or(a, "block", 0);
     int fmt, sc;
     if (!fz_quant_fmt(a, &fmt, &sc)) return R3D_NO(RAD_E_UNSUPPORTED);
     if (block < 1 || n % block) return R3D_NO(RAD_E_SHAPE);
@@ -804,7 +804,7 @@ int rope_rt_body(const RadArgs* a, RadStream stream) {
     }
     const dim3 grid((unsigned)((n + 255) / 256), grid_rows(M));
     uint16_t* xd = (uint16_t*)x.data;
-    const long xp = (long)x.stride[0];
+    const int64_t xp = (int64_t)x.stride[0];
 #define FZ_RRT(B)                                                                                 \
     case B:                                                                                       \
         ELEM_EMIT(stream, (rope_rt_kernel<B>), grid, dim3(256), xd, xp, (int)n, M, r, fmt, sc);  \

@@ -1,6 +1,8 @@
 /* unistd.h -- Win32 POSIX compatibility shim (strictly #ifdef _WIN32). */
 #pragma once
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(__HIP_DEVICE_COMPILE__)
+
+#include "rad_win_prelude.h"
 
 #include <stddef.h>
 #include <stdint.h>

@@ -31,19 +31,19 @@ __device__ __forceinline__ uint16_t ar_bf16(float f) {
 
 struct ArArgs {
     const uint16_t *q, *k, *v;
-    long qp, kp, vp;               // row pitches, elements
+    int64_t qp, kp, vp;               // row pitches, elements
     const float* cs;
-    long cp, cst, tab_rows;        // the cos | sin plane's row pitch, column stride, rows
+    int64_t cp, cst, tab_rows;        // the cos | sin plane's row pitch, column stride, rows
     const int32_t* pos;
     const int32_t* cu;
     uint16_t* o;
-    long op;
+    int64_t op;
     int rot, half, gptj;
     float scale;
 };
 
 // Column d of a row rotated (or left, past `rot` or at a position outside the table), as bf16.
-__device__ __forceinline__ float ar_rotate(const uint16_t* row, int d, long p, const ArArgs& A) {
+__device__ __forceinline__ float ar_rotate(const uint16_t* row, int d, int64_t p, const ArArgs& A) {
     const float x = bf16_to_f32(row[d]);
     if (d >= A.rot || p < 0 || p >= A.tab_rows) return x;
     int i, partner;
@@ -57,7 +57,7 @@ __device__ __forceinline__ float ar_rotate(const uint16_t* row, int d, long p, c
         i = first ? d : d - A.half;
         partner = first ? d + A.half : d - A.half;
     }
-    const float c = A.cs[p * A.cp + (long)i * A.cst], s = A.cs[p * A.cp + (long)(A.half + i) * A.cst];
+    const float c = A.cs[p * A.cp + (int64_t)i * A.cst], s = A.cs[p * A.cp + (int64_t)(A.half + i) * A.cst];
     const float y = bf16_to_f32(row[partner]);
     const float va = first ? x : y, vb = first ? y : x;
     return bf16_to_f32(ar_bf16(first ? va * c - vb * s : va * s + vb * c));
@@ -66,10 +66,10 @@ __device__ __forceinline__ float ar_rotate(const uint16_t* row, int d, long p, c
 __device__ __forceinline__ void ar_run(const ArArgs& A) {
     __shared__ float sq[kSeg][kHd], sk[kSeg][kHd], sv[kSeg][kHd], sw[kSeg][kSeg], sinv[kSeg];
     const int seg = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
-    const long b0 = A.cu[seg];
-    const int n = (int)min((long)A.cu[seg + 1] - b0, (long)kSeg);
+    const int64_t b0 = A.cu[seg];
+    const int n = (int)min((int64_t)A.cu[seg + 1] - b0, (int64_t)kSeg);
     for (int r = 0; r < n; ++r) {
-        const long m = b0 + r, p = A.pos[m];
+        const int64_t m = b0 + r, p = A.pos[m];
         sq[r][d] = ar_rotate(A.q + m * A.qp + h * kHd, d, p, A);
         sk[r][d] = ar_rotate(A.k + m * A.kp + h * kHd, d, p, A);
         sv[r][d] = bf16_to_f32(A.v[m * A.vp + h * kHd + d]);
@@ -144,17 +144,17 @@ extern "C" int r4d_rad_attn_dense_rope_h64(const RadArgs* a, RadStream stream) {
     A.q = (const uint16_t*)q->data;
     A.k = (const uint16_t*)k->data;
     A.v = (const uint16_t*)v->data;
-    A.qp = (long)ldq;
-    A.kp = (long)ldk;
-    A.vp = (long)ldv;
+    A.qp = (int64_t)ldq;
+    A.kp = (int64_t)ldk;
+    A.vp = (int64_t)ldv;
     A.cs = (const float*)cs->data;
-    A.cp = (long)cs->stride[0];
-    A.cst = (long)cs->stride[1];
-    A.tab_rows = (long)cs->shape[0];
+    A.cp = (int64_t)cs->stride[0];
+    A.cst = (int64_t)cs->stride[1];
+    A.tab_rows = (int64_t)cs->shape[0];
     A.pos = (const int32_t*)pos->data;
     A.cu = (const int32_t*)cu->data;
     A.o = (uint16_t*)o->data;
-    A.op = (long)ldo;
+    A.op = (int64_t)ldo;
     A.rot = (int)rot;
     A.half = (int)(rot / 2);
     A.gptj = std::strcmp(mode, "gptj") == 0;

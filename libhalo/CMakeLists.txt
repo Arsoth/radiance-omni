@@ -160,6 +160,10 @@ rad_add_plugin(libhalo kernels
   GPU_TARGETS ${HALO_GPU_TARGETS}
   INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(libhalo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../kernelcommon)
+target_compile_definitions(libhalo PRIVATE RAD_HAVE_HIP=1)
+if(WIN32 AND RAD_HIP_RUNTIME)
+  target_link_libraries(libhalo PRIVATE ${RAD_HIP_RUNTIME})
+endif()
 
 # rad_plugin_info's build_target is this build's own target list, spelled as the device reports its
 # arch, because the loader warns when a plugin claims a card the running device is not
@@ -170,17 +174,30 @@ target_compile_definitions(libhalo PRIVATE HALO_BUILD_TARGET="${HALO_BUILD_TARGE
 # Catalogue dump: r4d_selftest auto-detects libhalo (via argv[0] or plugin path / --halo).
 # Avoid compiling the 41k-LOC selftest TU twice when libr4d already built r4d_selftest.
 if(TARGET r4d_selftest)
-  add_custom_command(
-    OUTPUT ${CMAKE_BINARY_DIR}/bin/halo_selftest
-    COMMAND ${CMAKE_COMMAND} -E create_symlink r4d_selftest ${CMAKE_BINARY_DIR}/bin/halo_selftest
-    DEPENDS r4d_selftest
-    COMMENT "Linking halo_selftest -> r4d_selftest")
-  add_custom_target(halo_selftest ALL DEPENDS ${CMAKE_BINARY_DIR}/bin/halo_selftest)
-  install(PROGRAMS ${CMAKE_BINARY_DIR}/bin/halo_selftest DESTINATION ${CMAKE_INSTALL_BINDIR})
+  if(WIN32)
+    add_custom_command(
+      OUTPUT ${CMAKE_BINARY_DIR}/bin/halo_selftest.exe
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:r4d_selftest> ${CMAKE_BINARY_DIR}/bin/halo_selftest.exe
+      DEPENDS r4d_selftest
+      COMMENT "Copying halo_selftest.exe from r4d_selftest.exe")
+    add_custom_target(halo_selftest ALL DEPENDS ${CMAKE_BINARY_DIR}/bin/halo_selftest.exe)
+    install(FILES ${CMAKE_BINARY_DIR}/bin/halo_selftest.exe DESTINATION ${CMAKE_INSTALL_BINDIR})
+  else()
+    add_custom_command(
+      OUTPUT ${CMAKE_BINARY_DIR}/bin/halo_selftest
+      COMMAND ${CMAKE_COMMAND} -E create_symlink r4d_selftest ${CMAKE_BINARY_DIR}/bin/halo_selftest
+      DEPENDS r4d_selftest
+      COMMENT "Linking halo_selftest -> r4d_selftest")
+    add_custom_target(halo_selftest ALL DEPENDS ${CMAKE_BINARY_DIR}/bin/halo_selftest)
+    install(PROGRAMS ${CMAKE_BINARY_DIR}/bin/halo_selftest DESTINATION ${CMAKE_INSTALL_BINDIR})
+  endif()
 elseif(EXISTS "${CMAKE_SOURCE_DIR}/libr4d/r4d_selftest.cpp")
   add_executable(halo_selftest ${CMAKE_SOURCE_DIR}/libr4d/r4d_selftest.cpp)
   # Links the HIP runtime to allocate the device buffers it feeds the kernels.
   target_link_libraries(halo_selftest PRIVATE radiance::abi ${CMAKE_DL_LIBS} ${RAD_HIP_RUNTIME})
+  if(WIN32 AND TARGET radiance::win_compat)
+    target_link_libraries(halo_selftest PRIVATE radiance::win_compat)
+  endif()
   target_include_directories(halo_selftest PRIVATE ${CMAKE_SOURCE_DIR}/libr4d)
   set_target_properties(halo_selftest PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
   install(TARGETS halo_selftest RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
@@ -193,6 +210,9 @@ endif()
 if(TARGET libr4d)
   add_executable(halo_parity ${CMAKE_CURRENT_SOURCE_DIR}/halo_parity.cpp)
   target_link_libraries(halo_parity PRIVATE radiance::abi ${CMAKE_DL_LIBS})
+  if(WIN32 AND TARGET radiance::win_compat)
+    target_link_libraries(halo_parity PRIVATE radiance::win_compat)
+  endif()
   set_target_properties(halo_parity PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 endif()
 

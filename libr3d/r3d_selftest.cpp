@@ -1179,7 +1179,7 @@ struct Case {
  */
 static void check_lanes() {
     std::printf("== lane helpers\n");
-    auto run = (int (*)(long, long))dlsym(g_h, "r3d_lanes_check");
+    auto run = (int (*)(int64_t, int64_t))dlsym(g_h, "r3d_lanes_check");
     if (!run) { skip("r3d_lanes_check is not in this plugin"); return; }
 #ifndef RAD_HAVE_HIP
     skip("built without HIP: the lane helpers are not checked");
@@ -1208,7 +1208,7 @@ static void check_lanes() {
     const size_t bytes = (size_t)NF * NT * sizeof(double);
     StDevBuf d;
     if (!d.alloc(bytes)) { skip("no device for the lane helpers"); return; }
-    if (run((long)(uintptr_t)d.p, 0) != 0) {
+    if (run((int64_t)(uintptr_t)d.p, 0) != 0) {
         fail("r3d_lanes_check refused to launch");
         return;
     }
@@ -4415,7 +4415,7 @@ static void check_router_gemm_numerics() {
  * row must match this byte for byte. */
 static int router_m64_composed(const RadArgs* a, RadStream s)
 {
-    typedef int (*GemmFn)(long, long, long, int, int, int, int, int, int, int, int, long, long, int);
+    typedef int (*GemmFn)(int64_t, int64_t, int64_t, int, int, int, int, int, int, int, int, int64_t, int64_t, int);
     typedef int (*SkFn)(long long, long long);
     auto gemm = (GemmFn)dlsym(g_h, "r3d_gemm_nt_bf16_m64_wmma");
     auto sk_of = (SkFn)dlsym(g_h, "r3dh_router_m64_sk");
@@ -4430,15 +4430,15 @@ static int router_m64_composed(const RadArgs* a, RadStream s)
     const int sk = sk_of(K, ne);
     moenum::R3dDevBuf sc;
     if (!sc.alloc((size_t)sk * M * ne * 4, false)) return -2;
-    int rc = gemm((long)(uintptr_t)A.data, (long)(uintptr_t)B.data, (long)(uintptr_t)L.data, M, ne,
-                  K, 0, 0, sk, 8, 0, (long)(uintptr_t)sc.p, (long)(uintptr_t)s, 0);
+    int rc = gemm((int64_t)(uintptr_t)A.data, (int64_t)(uintptr_t)B.data, (int64_t)(uintptr_t)L.data, M, ne,
+                  K, 0, 0, sk, 8, 0, (int64_t)(uintptr_t)sc.p, (int64_t)(uintptr_t)s, 0);
     if (rc == 0 && GB.data) {
         const int skg = sk_of(K, 1);
         moenum::R3dDevBuf sg;
         if (!sg.alloc((size_t)skg * M * 4, false)) rc = -2;
         else {
-            rc = gemm((long)(uintptr_t)A.data, (long)(uintptr_t)GB.data, (long)(uintptr_t)G.data, M,
-                      1, K, 0, 1, skg, 8, 0, (long)(uintptr_t)sg.p, (long)(uintptr_t)s, 0);
+            rc = gemm((int64_t)(uintptr_t)A.data, (int64_t)(uintptr_t)GB.data, (int64_t)(uintptr_t)G.data, M,
+                      1, K, 0, 1, skg, 8, 0, (int64_t)(uintptr_t)sg.p, (int64_t)(uintptr_t)s, 0);
             hipDeviceSynchronize();
         }
     }

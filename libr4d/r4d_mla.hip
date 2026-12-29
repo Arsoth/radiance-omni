@@ -17,7 +17,7 @@
 
 namespace {
 struct ProjectMeta {
-    long xr, xh, wp, yr, yh;
+    int64_t xr, xh, wp, yr, yh;
     int rows, heads, w_stride, w_offset;
 };
 /* Absorption streams adjacent latent columns; expansion reduces a contiguous weight row. R rows
@@ -32,18 +32,18 @@ __global__ void project_absorb_rows(const uint16_t* x, const uint16_t* w, uint16
     if (col >= 512) return;
     const uint16_t* xr[R];
 #pragma unroll
-    for (int r = 0; r < R; ++r) xr[r] = x + (long)min(r0 + r, m.rows - 1) * m.xr + head * m.xh;
+    for (int r = 0; r < R; ++r) xr[r] = x + (int64_t)min(r0 + r, m.rows - 1) * m.xr + head * m.xh;
     float sum[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) sum[r] = 0;
     for (int j = 0; j < HD; ++j) {
-        const float wv = bf16_to_f32(w[((long)head * m.w_stride + m.w_offset + j) * m.wp + col]);
+        const float wv = bf16_to_f32(w[((int64_t)head * m.w_stride + m.w_offset + j) * m.wp + col]);
 #pragma unroll
         for (int r = 0; r < R; ++r) sum[r] = fmaf(bf16_to_f32(xr[r][j]), wv, sum[r]);
     }
 #pragma unroll
     for (int r = 0; r < R; ++r)
-        if (r0 + r < m.rows) y[(long)(r0 + r) * m.yr + head * m.yh + col] = f32_to_bf16(sum[r]);
+        if (r0 + r < m.rows) y[(int64_t)(r0 + r) * m.yr + head * m.yh + col] = f32_to_bf16(sum[r]);
 }
 template <int R, int HD>
 __global__ void project_expand_rows(const uint16_t* x, const uint16_t* w, uint16_t* y,
@@ -52,8 +52,8 @@ __global__ void project_expand_rows(const uint16_t* x, const uint16_t* w, uint16
               r0 = blockIdx.z * R;
     const uint16_t* xr[R];
 #pragma unroll
-    for (int r = 0; r < R; ++r) xr[r] = x + (long)min(r0 + r, m.rows - 1) * m.xr + head * m.xh;
-    const uint16_t* const wr = w + ((long)head * m.w_stride + m.w_offset + col) * m.wp;
+    for (int r = 0; r < R; ++r) xr[r] = x + (int64_t)min(r0 + r, m.rows - 1) * m.xr + head * m.xh;
+    const uint16_t* const wr = w + ((int64_t)head * m.w_stride + m.w_offset + col) * m.wp;
     float sum[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) sum[r] = 0;
@@ -69,7 +69,7 @@ __global__ void project_expand_rows(const uint16_t* x, const uint16_t* w, uint16
         if (lane == r) mine = sum[r];
     }
     if (lane < R && r0 + lane < m.rows)
-        y[(long)(r0 + lane) * m.yr + head * m.yh + col] = f32_to_bf16(mine);
+        y[(int64_t)(r0 + lane) * m.yr + head * m.yh + col] = f32_to_bf16(mine);
 }
 int project_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3) return RAD_E_INVAL;
@@ -78,10 +78,10 @@ int project_body(const RadArgs* a, RadStream stream) {
     const char* mode = r4d_gets(a, "mode");
     const bool absorb = mode && !std::strcmp(mode, "absorb"),
                expand = mode && !std::strcmp(mode, "expand");
-    const long h = r4d_geti_or(a, "heads", 0), hd = r4d_geti_or(a, "head_dim", 0);
-    const long ws = r4d_geti_or(a, "w_stride", 2 * hd),
+    const int64_t h = r4d_geti_or(a, "heads", 0), hd = r4d_geti_or(a, "head_dim", 0);
+    const int64_t ws = r4d_geti_or(a, "w_stride", 2 * hd),
                wo = r4d_geti_or(a, "w_offset", expand ? hd : 0);
-    auto heads_view = [&](RadTensor& t, long width) {
+    auto heads_view = [&](RadTensor& t, int64_t width) {
         if (h > 0 && t.rank == 2 && t.shape[1] == h * width) {
             t.rank = 3;
             t.shape[1] = h;
@@ -139,7 +139,7 @@ constexpr int64_t matrix_scratch_bytes = 2048ll * PART * 4;
  * aligned), 1 the element-wise key load. */
 int g_mla_matrix_form = 0;
 struct Meta {
-    long qr, qh, kp, kt, bp, bc, lp, orr, oh;
+    int64_t qr, qh, kp, kt, bp, bc, lp, orr, oh;
     int rows, heads, blocks, bs, pages, splits;
     float scale;
 };
@@ -205,7 +205,7 @@ __device__ __forceinline__ uint16_t elem(const uint8_t* p) {
  * `mla_attn` (Paged = false). */
 constexpr int RD = 64;
 struct PagedMeta {
-    long qr, qh, rr, rh, kp, kt, bp, bc, orr, oh, gr;
+    int64_t qr, qh, rr, rh, kp, kt, bp, bc, orr, oh, gr;
     int rows, heads, seqs, blocks, bs, pages, splits;
     float scale;
 };
@@ -218,12 +218,12 @@ __device__ __forceinline__ void paged_store(uint16_t* out, const uint16_t* gate,
                                             int r, int head, int lane, const float (&value)[16],
                                             float den) {
     float g = 1.0f;
-    if (gate) g = bf16_to_f32(f32_to_bf16(1.0f / (1.0f + expf(-bf16_to_f32(gate[(long)r * m.gr + head])))));
+    if (gate) g = bf16_to_f32(f32_to_bf16(1.0f / (1.0f + expf(-bf16_to_f32(gate[(int64_t)r * m.gr + head])))));
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
         float v = den > 0 ? value[j] / den : 0;
         if (gate) v = bf16_to_f32(f32_to_bf16(v)) * g;
-        out[(long)r * m.orr + (long)head * m.oh + lane * 16 + j] = f32_to_bf16(v);
+        out[(int64_t)r * m.orr + (int64_t)head * m.oh + lane * 16 + j] = f32_to_bf16(v);
     }
 }
 template <bool Paged, typename K, typename M>
@@ -240,23 +240,23 @@ __global__ __launch_bounds__(128) void attend(const uint16_t* q, const uint16_t*
         const int qlen = cu[s + 1] - cu[s], i = r - cu[s];
         live = min(max(len_or_used[s] - qlen + i + 1, 0), m.blocks * m.bs);
     } else {
-        live = min(max(len_or_used[(long)r * m.lp], 0), m.blocks * m.bs);
+        live = min(max(len_or_used[(int64_t)r * m.lp], 0), m.blocks * m.bs);
     }
-    const int begin = (int)((long)live * split / m.splits),
-              end = (int)((long)live * (split + 1) / m.splits);
+    const int begin = (int)((int64_t)live * split / m.splits),
+              end = (int)((int64_t)live * (split + 1) / m.splits);
     float query[16], value[16] = {};
-    load_latent(q + (long)r * m.qr + (long)head * m.qh + lane * 16, query);
+    load_latent(q + (int64_t)r * m.qr + (int64_t)head * m.qh + lane * 16, query);
     float rq0 = 0, rq1 = 0;
     if constexpr (Paged) {
-        const uint16_t* const qp = qrot + (long)r * m.rr + (long)head * m.rh + lane * 2;
+        const uint16_t* const qp = qrot + (int64_t)r * m.rr + (int64_t)head * m.rh + lane * 2;
         rq0 = bf16_to_f32(qp[0]);
         rq1 = bf16_to_f32(qp[1]);
     }
     float max_score = -INFINITY, den = 0;
     for (int token = begin; token < end; ++token) {
-        const int page = bt[(long)s * m.bp + (token / m.bs) * m.bc];
+        const int page = bt[(int64_t)s * m.bp + (token / m.bs) * m.bc];
         if (page < 0 || page >= m.pages) continue;
-        const K* const row = kv + (long)page * m.kp + (token % m.bs) * m.kt;
+        const K* const row = kv + (int64_t)page * m.kp + (token % m.bs) * m.kt;
         float key[16];
         load_latent(row + lane * 16, key);
         float score = 0;
@@ -284,11 +284,11 @@ __global__ __launch_bounds__(128) void attend(const uint16_t* q, const uint16_t*
         } else {
 #pragma unroll
             for (int j = 0; j < 16; ++j)
-                out[(long)r * m.orr + (long)head * m.oh + lane * 16 + j] =
+                out[(int64_t)r * m.orr + (int64_t)head * m.oh + lane * 16 + j] =
                     f32_to_bf16(den > 0 ? value[j] / den : 0);
         }
     } else {
-        float* dst = scratch + (((long)r * m.heads + head) * m.splits + split) * PART;
+        float* dst = scratch + (((int64_t)r * m.heads + head) * m.splits + split) * PART;
 #pragma unroll
         for (int j = 0; j < 16; ++j) dst[lane * 16 + j] = value[j];
         if (!lane) {
@@ -302,7 +302,7 @@ __global__ __launch_bounds__(128) void merge(const float* scratch, const uint16_
                                              uint16_t* out, M m) {
     const int lane = threadIdx.x & 31, head = blockIdx.y * 4 + (threadIdx.x >> 5), r = blockIdx.x;
     if (head >= m.heads) return;
-    const float* src = scratch + ((long)r * m.heads + head) * m.splits * PART;
+    const float* src = scratch + ((int64_t)r * m.heads + head) * m.splits * PART;
     float max_score = -INFINITY;
     for (int s = 0; s < m.splits; ++s)
         if (src[s * PART + D + 1] > 0) max_score = fmaxf(max_score, src[s * PART + D]);
@@ -320,7 +320,7 @@ __global__ __launch_bounds__(128) void merge(const float* scratch, const uint16_
     } else {
 #pragma unroll
         for (int j = 0; j < 16; ++j)
-            out[(long)r * m.orr + (long)head * m.oh + lane * 16 + j] =
+            out[(int64_t)r * m.orr + (int64_t)head * m.oh + lane * 16 + j] =
                 f32_to_bf16(den > 0 ? value[j] / den : 0);
     }
 }
@@ -331,9 +331,9 @@ __global__ __launch_bounds__(128) void merge(const float* scratch, const uint16_
  * table. A history shorter than the count leaves splits empty; they exit at once and merge_paged
  * skips them. */
 /* The rows the scratch serves at full split: a verify at depth 31. */
-constexpr long kPagedRows = 32;
-int paged_splits(long heads) { return (int)std::min(16l, (256 + heads - 1) / heads); }
-int64_t paged_scratch_bytes(long rows, long heads) {
+constexpr int64_t kPagedRows = 32;
+int paged_splits(int64_t heads) { return (int)std::min<int64_t>(16LL, (256 + heads - 1) / heads); }
+int64_t paged_scratch_bytes(int64_t rows, int64_t heads) {
     return std::min(rows, kPagedRows) * heads * paged_splits(heads) * PART * 4;
 }
 /* Operands: q [M, heads, 512], q_rope [M, heads, 64], kv [pages, 1, bs, >= 576], block_table
@@ -344,9 +344,9 @@ int paged_body(const RadArgs* a, RadStream stream) {
     RadTensor q = a->t[0], qr = a->t[1], o = a->t[7];
     const auto &kv = a->t[2], &bt = a->t[3], &su = a->t[4], &cu = a->t[5];
     const RadTensor* gate = r4d_opt(a, 6);
-    const long heads = r4d_geti_or(a, "heads", 0), bs = r4d_geti_or(a, "block_size", 0);
+    const int64_t heads = r4d_geti_or(a, "heads", 0), bs = r4d_geti_or(a, "block_size", 0);
     const float scale = (float)r4d_getf(a, "scale", 0);
-    auto heads_view = [&](RadTensor& t, long width) {
+    auto heads_view = [&](RadTensor& t, int64_t width) {
         if (heads > 0 && t.rank == 2 && t.shape[1] == heads * width) {
             t.rank = 3;
             t.shape[1] = heads;
@@ -383,12 +383,12 @@ int paged_body(const RadArgs* a, RadStream stream) {
         return RAD_E_SHAPE;
     /* The split comes from the head count alone (paged_splits). Only a batch whose partials the
      * scratch cannot hold takes fewer, as many as fit. */
-    const long rows = q.shape[0], slots = a->scratch ? a->scratch_bytes / (PART * 4) : 0;
+    const int64_t rows = q.shape[0], slots = a->scratch ? a->scratch_bytes / (PART * 4) : 0;
     int splits = paged_splits(heads);
-    if (rows * heads * splits > slots) splits = (int)std::max(1l, slots / (rows * heads));
+    if (rows * heads * splits > slots) splits = (int)std::max<int64_t>(1LL, slots / (rows * heads));
     const PagedMeta m{ q.stride[0],  q.stride[1],     qr.stride[0],       qr.stride[1],
                        kv.stride[0], kv.stride[2],    bt.stride[0],       bt.stride[1],
-                       o.stride[0],  o.stride[1],     gate ? (long)gate->stride[0] : 0L,
+                       o.stride[0],  o.stride[1],     gate ? (int64_t)gate->stride[0] : 0LL,
                        (int)q.shape[0], (int)heads,  (int)su.shape[0],   (int)bt.shape[1],
                        (int)bs,      (int)kv.shape[0], splits,           scale };
     const uint16_t* gp = gate ? (const uint16_t*)gate->data : nullptr;
@@ -428,16 +428,16 @@ __global__ __launch_bounds__(128) void attend_paged_tile(const uint16_t* q,
         prob_hi[16 * 24], prob_lo[16 * 24];
     __shared__ float score[16 * 16], maximum[16], denominator[16], alpha[16];
     __shared__ int live[16], seq_of[16], pass_seq[16], passes;
-    __shared__ long source[16];
+    __shared__ int64_t source[16];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int t0 = blockIdx.x * 16, head = blockIdx.y;
     for (int j = tid; j < 16 * 512; j += 128) {
         const int row = j / 512, col = j % 512, at = t0 + row;
-        query[row * 520 + col] = at < m.rows ? q[(long)at * m.qr + (long)head * m.qh + col] : 0;
+        query[row * 520 + col] = at < m.rows ? q[(int64_t)at * m.qr + (int64_t)head * m.qh + col] : 0;
     }
     for (int j = tid; j < 16 * 64; j += 128) {
         const int row = j / 64, col = j % 64, at = t0 + row;
-        rope[row * 72 + col] = at < m.rows ? qrot[(long)at * m.rr + (long)head * m.rh + col] : 0;
+        rope[row * 72 + col] = at < m.rows ? qrot[(int64_t)at * m.rr + (int64_t)head * m.rh + col] : 0;
     }
     if (tid < 16) {
         maximum[tid] = -INFINITY;
@@ -481,10 +481,10 @@ __global__ __launch_bounds__(128) void attend_paged_tile(const uint16_t* q,
             if (tid < 16) {
                 const int token = base + tid, blk = token / m.bs;
                 const int page = token < span && blk < m.blocks
-                                     ? bt[(long)s * m.bp + (long)blk * m.bc]
+                                     ? bt[(int64_t)s * m.bp + (int64_t)blk * m.bc]
                                      : -1;
                 source[tid] = page >= 0 && page < m.pages
-                                  ? (long)page * m.kp + (token % m.bs) * m.kt
+                                  ? (int64_t)page * m.kp + (token % m.bs) * m.kt
                                   : -1;
             }
             __syncthreads();
@@ -495,7 +495,7 @@ __global__ __launch_bounds__(128) void attend_paged_tile(const uint16_t* q,
 #pragma unroll
                 for (int j = 0; j < 9; ++j) {
                     const int flat = tid + j * 128;
-                    const long at = source[flat / 72];
+                    const int64_t at = source[flat / 72];
                     part[j] = load8(kv + (at >= 0 ? at : 0) + (flat % 72) * 8);
                     if (at < 0) part[j] = make_uint4(0, 0, 0, 0);
                 }
@@ -581,7 +581,7 @@ __global__ __launch_bounds__(128) void attend_paged_tile(const uint16_t* q,
             const int at = t0 + (lane >> 4) * 8 + j;
             g[j] = at < m.rows
                        ? bf16_to_f32(f32_to_bf16(
-                             1.0f / (1.0f + expf(-bf16_to_f32(gate[(long)at * m.gr + head])))))
+                             1.0f / (1.0f + expf(-bf16_to_f32(gate[(int64_t)at * m.gr + head])))))
                        : 1;
         }
     }
@@ -596,14 +596,14 @@ __global__ __launch_bounds__(128) void attend_paged_tile(const uint16_t* q,
                           ? value[nt][j] / denominator[(lane >> 4) * 8 + j]
                           : 0;
             if (gate) v = bf16_to_f32(f32_to_bf16(v)) * g[j];
-            out[(long)at * m.orr + (long)head * m.oh + col] = f32_to_bf16(v);
+            out[(int64_t)at * m.orr + (int64_t)head * m.oh + col] = f32_to_bf16(v);
         }
     }
 }
 /* The decode row serves every launch whose rows the speculative verifier holds to the single-row
  * decodes bit for bit, so the tile refuses M under this floor: a verify at depth kPagedRows - 1
  * (31 rows) clears it with room. */
-constexpr long kTileFloor = 64;
+constexpr int64_t kTileFloor = 64;
 /* The tile row's launcher: the operand contract is the decode row's whole contract (paged_body
  * above), one page table a sequence and the gate optional, plus the M floor. The cache goes out
  * as 16-byte loads only where the tensor is aligned for it, the matrix row's rule. */
@@ -612,9 +612,9 @@ int tile_body(const RadArgs* a, RadStream stream) {
     RadTensor q = a->t[0], qr = a->t[1], o = a->t[7];
     const auto &kv = a->t[2], &bt = a->t[3], &su = a->t[4], &cu = a->t[5];
     const RadTensor* gate = r4d_opt(a, 6);
-    const long heads = r4d_geti_or(a, "heads", 0), bs = r4d_geti_or(a, "block_size", 0);
+    const int64_t heads = r4d_geti_or(a, "heads", 0), bs = r4d_geti_or(a, "block_size", 0);
     const float scale = (float)r4d_getf(a, "scale", 0);
-    auto heads_view = [&](RadTensor& t, long width) {
+    auto heads_view = [&](RadTensor& t, int64_t width) {
         if (heads > 0 && t.rank == 2 && t.shape[1] == heads * width) {
             t.rank = 3;
             t.shape[1] = heads;
@@ -652,7 +652,7 @@ int tile_body(const RadArgs* a, RadStream stream) {
     if (q.shape[0] < kTileFloor) return RAD_E_SHAPE;
     const PagedMeta m{ q.stride[0],   q.stride[1],      qr.stride[0],      qr.stride[1],
                        kv.stride[0],  kv.stride[2],     bt.stride[0],      bt.stride[1],
-                       o.stride[0],   o.stride[1],      gate ? (long)gate->stride[0] : 0L,
+                       o.stride[0],   o.stride[1],      gate ? (int64_t)gate->stride[0] : 0LL,
                        (int)q.shape[0], (int)heads,     (int)su.shape[0],  (int)bt.shape[1],
                        (int)bs,       (int)kv.shape[0], 1,                 scale };
     const uint16_t* gp = gate ? (const uint16_t*)gate->data : nullptr;
@@ -679,7 +679,7 @@ int tile_body(const RadArgs* a, RadStream stream) {
  * rows, or on a missing page, expands to zero, so a partial block leaves no stale bytes in a
  * reused scratch page. */
 struct ExpandMeta {
-    long kp, kt, wp, spg, hs, rr, bp;  /* cache page/row, weight, scratch and block-table row strides */
+    int64_t kp, kt, wp, spg, hs, rr, bp;  /* cache page/row, weight, scratch and block-table row strides */
     int rows, heads, bs, pages, bt_blocks, bc, offset, seq;
     int pps;                       /* the pages one sequence slot owns of the scratch */
     int* eo;                       /* the per-sequence block extent, written by one thread each */
@@ -722,7 +722,7 @@ struct ExpandShared {
     static constexpr int kTok = 16 * MB;
     alignas(16) v8s xs[kTok][16];
     const uint16_t* xptr[kTok];
-    long ooff[kTok];
+    int64_t ooff[kTok];
     uint8_t ok[kTok];
     uint8_t write[kTok];
 };
@@ -731,7 +731,7 @@ struct ExpandShared {
  * Caller populates sm.{xptr, ooff, ok, write} and executes lds_barrier() before entry.
  * Ascending k = 0..511 in 32 WMMA steps keeps rounding batch-invariant across MB=1 and MB=4. */
 template <int MB, bool VEC>
-__device__ __forceinline__ void expand_wmma_core(const uint16_t* __restrict__ w, long wp,
+__device__ __forceinline__ void expand_wmma_core(const uint16_t* __restrict__ w, int64_t wp,
                                                  uint16_t* __restrict__ ob, int head,
                                                  ExpandShared<MB>& sm) {
     constexpr int kTok = 16 * MB;
@@ -741,9 +741,9 @@ __device__ __forceinline__ void expand_wmma_core(const uint16_t* __restrict__ w,
     const int l16 = lane & 15;
     const int lhi = lane >> 4;
 
-    const uint16_t* const wb = w + ((long)head * 256 + (long)wave * 32) * wp;
-    const uint16_t* const wp0 = wb + (long)l16 * wp + 8 * lhi;
-    const uint16_t* const wp1 = wb + (long)(16 + l16) * wp + 8 * lhi;
+    const uint16_t* const wb = w + ((int64_t)head * 256 + (int64_t)wave * 32) * wp;
+    const uint16_t* const wp0 = wb + (int64_t)l16 * wp + 8 * lhi;
+    const uint16_t* const wp1 = wb + (int64_t)(16 + l16) * wp + 8 * lhi;
     const int out_col0 = (wave < 4) ? (wave * 32) : (256 + (wave - 4) * 32);
 
     v8f acc[2][MB];
@@ -865,7 +865,7 @@ __global__ __launch_bounds__(256) void expand_kv_wmma(const uint16_t* __restrict
     const int head = (int)blockIdx.y;
     const int seq = (int)blockIdx.z;
 
-    const int* const bt_s = bt + (long)seq * m.bp;
+    const int* const bt_s = bt + (int64_t)seq * m.bp;
     const int su_s = su[seq];
 
     /* The block's live rows for this sequence, written once so the scratch's seqused is exact;
@@ -880,14 +880,14 @@ __global__ __launch_bounds__(256) void expand_kv_wmma(const uint16_t* __restrict
             const int srow = m.offset + row;
             const int blk = bs16 ? (srow >> 4) : (srow / m.bs);
             const int in_blk = bs16 ? (srow & 15) : (srow % m.bs);
-            const int page = (srow < su_s && blk < m.bt_blocks) ? bt_s[(long)blk * m.bc] : -1;
+            const int page = (srow < su_s && blk < m.bt_blocks) ? bt_s[(int64_t)blk * m.bc] : -1;
             const bool ok = (srow < su_s && page >= 0 && page < m.pages);
             const int opg = bs16 ? (row >> 4) : (row / m.bs);
             const int orw = bs16 ? (row & 15) : (row % m.bs);
             sm.write[tid] = 1;
             sm.ok[tid] = ok ? 1 : 0;
-            sm.xptr[tid] = ok ? (kv + (long)page * m.kp + (long)in_blk * m.kt) : nullptr;
-            sm.ooff[tid] = (long)opg * m.spg + (long)orw * m.rr;
+            sm.xptr[tid] = ok ? (kv + (int64_t)page * m.kp + (int64_t)in_blk * m.kt) : nullptr;
+            sm.ooff[tid] = (int64_t)opg * m.spg + (int64_t)orw * m.rr;
         } else {
             sm.write[tid] = 0;
             sm.ok[tid] = 0;
@@ -897,7 +897,7 @@ __global__ __launch_bounds__(256) void expand_kv_wmma(const uint16_t* __restrict
     }
     lds_barrier();
 
-    uint16_t* const ob = out + (long)seq * m.pps * m.spg + (long)head * m.hs;
+    uint16_t* const ob = out + (int64_t)seq * m.pps * m.spg + (int64_t)head * m.hs;
     expand_wmma_core<MB, VEC>(w, m.wp, ob, head, sm);
 }
 /* Operands: kv [pages, 1, block_size, >= 576], block_table [seq, blocks], seqused [seq], w
@@ -914,7 +914,7 @@ int expand_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 7) return RAD_E_INVAL;
     const auto &kv = a->t[0], &bt = a->t[1], &su = a->t[2], &w = a->t[3], &o = a->t[4],
                 &off = a->t[5], &eo = a->t[6];
-    const long heads = r4d_geti_or(a, "heads", 0), bs = r4d_geti_or(a, "block_size", 0),
+    const int64_t heads = r4d_geti_or(a, "heads", 0), bs = r4d_geti_or(a, "block_size", 0),
                M = r4d_geti_or(a, "M", 0);
     if (kv.dtype != RAD_BF16 || bt.dtype != RAD_I32 || su.dtype != RAD_I32 || w.dtype != RAD_BF16 ||
         o.dtype != RAD_BF16 || off.dtype != RAD_I32 || eo.dtype != RAD_I32)
@@ -923,12 +923,12 @@ int expand_body(const RadArgs* a, RadStream stream) {
         return RAD_E_INVAL;
     if (off.rank != 1 || off.shape[0] != 2 || !r4d_contig(&off)) return RAD_E_SHAPE;
     const int32_t* offp = (const int32_t*)off.data;
-    const long offset = offp[0];  /* the per-issue block start */
-    const long rows   = offp[1];  /* the block's rows this issue expands */
+    const int64_t offset = offp[0];  /* the per-issue block start */
+    const int64_t rows   = offp[1];  /* the block's rows this issue expands */
     /* The out is the scratch page, page first: [pages, heads, block_size, 512]. The op expands
      * M rows of each sequence's block into that sequence's slot (pages_per_slot pages at the
      * front of the page axis); the extent array is written once per sequence. */
-    long spg = 0, hs = 0, rr = 0;
+    int64_t spg = 0, hs = 0, rr = 0;
     int64_t P = 0, pps = 0;
     if (o.rank != 4) return RAD_E_SHAPE;
     P   = o.shape[0];
@@ -941,7 +941,7 @@ int expand_body(const RadArgs* a, RadStream stream) {
     pps = P / slots;
     if (M < 1 || M > 65535 || rows < 1 || rows > M || r4d_geti_or(a, "latent_dim", 0) != D ||
         r4d_geti_or(a, "rope_dim", 0) != RD || heads < 1 || heads > 64 || bs < 1 || bs > 256 ||
-        offset < 0 || offset > (long)INT_MAX - rows || ns > 65535 ||
+        offset < 0 || offset > (int64_t)INT_MAX - rows || ns > 65535 ||
         kv.rank != 4 || kv.shape[0] < 1 || kv.shape[0] > INT_MAX || kv.shape[1] != 1 ||
         kv.shape[2] != bs || kv.shape[3] < D + RD || kv.stride[3] != 1 || kv.stride[2] < D + RD ||
         kv.stride[0] < bs * kv.stride[2] || bt.rank != 2 || bt.shape[1] < 1 ||
@@ -984,24 +984,24 @@ int expand_body(const RadArgs* a, RadStream stream) {
  * BF16 by the row, so its rounding is the value itself; the gate's sigmoid is rounded to BF16
  * before the product, as in paged_store. */
 struct GateMeta {
-    long xr, xh, gr, orr, oh;
+    int64_t xr, xh, gr, orr, oh;
 };
 __global__ void gate_slice(const uint16_t* x, const uint16_t* gate, uint16_t* out, GateMeta m) {
     const int c = threadIdx.x, head = blockIdx.y, r = blockIdx.x;
     const float g = gate
                         ? bf16_to_f32(f32_to_bf16(
-                              1.0f / (1.0f + expf(-bf16_to_f32(gate[(long)r * m.gr + head])))))
+                              1.0f / (1.0f + expf(-bf16_to_f32(gate[(int64_t)r * m.gr + head])))))
                         : 1.0f;
-    out[(long)r * m.orr + (long)head * m.oh + c] =
-        f32_to_bf16(bf16_to_f32(x[(long)r * m.xr + (long)head * m.xh + c]) * g);
+    out[(int64_t)r * m.orr + (int64_t)head * m.oh + c] =
+        f32_to_bf16(bf16_to_f32(x[(int64_t)r * m.xr + (int64_t)head * m.xh + c]) * g);
 }
 /* Operands: x [M, heads, >= 128], gate [M, >= heads] (optional), out [M, heads, 128]. */
 int gate_slice_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3) return RAD_E_INVAL;
     RadTensor x = a->t[0], o = a->t[2];
     const RadTensor* gate = r4d_opt(a, 1);
-    const long heads = r4d_geti_or(a, "heads", 0), in_dim = r4d_geti_or(a, "in_dim", 0);
-    auto heads_view = [&](RadTensor& t, long width) {
+    const int64_t heads = r4d_geti_or(a, "heads", 0), in_dim = r4d_geti_or(a, "in_dim", 0);
+    auto heads_view = [&](RadTensor& t, int64_t width) {
         if (width > 0 && t.rank == 2 && t.shape[1] == heads * width) {
             t.rank = 3;
             t.shape[1] = heads;
@@ -1023,7 +1023,7 @@ int gate_slice_body(const RadArgs* a, RadStream stream) {
         (gate && (gate->rank != 2 || gate->shape[0] != x.shape[0] || gate->shape[1] < heads ||
                   gate->stride[1] != 1)))
         return RAD_E_SHAPE;
-    const GateMeta m{ x.stride[0], x.stride[1], gate ? (long)gate->stride[0] : 0L, o.stride[0],
+    const GateMeta m{ x.stride[0], x.stride[1], gate ? (int64_t)gate->stride[0] : 0LL, o.stride[0],
                       o.stride[1] };
     return R4D_EMIT(stream, gate_slice, dim3((int)x.shape[0], (int)heads), dim3(128), 0,
                     (const uint16_t*)x.data, gate ? (const uint16_t*)gate->data : nullptr,
@@ -1032,20 +1032,20 @@ int gate_slice_body(const RadArgs* a, RadStream stream) {
 /* The query pack of decompressed MLA prefill: the step's query rows in the padded head layout
  * [nope 128 | rope 64 | 0 64] per head, from the absorbed path's two projections. The pad
  * columns stay zero, so the 256-wide score is the 192-wide dot product. */
-__global__ void q_pack(const uint16_t* nope, const uint16_t* rope, uint16_t* out, long nr, long rr,
-                       long orr) {
+__global__ void q_pack(const uint16_t* nope, const uint16_t* rope, uint16_t* out, int64_t nr, int64_t rr,
+                       int64_t orr) {
     const int r = blockIdx.x, h = blockIdx.y, c = threadIdx.x;
     uint16_t v = 0;
-    if (c < 128) v = nope[(long)r * nr + (long)h * 128 + c];
-    else if (c < 192) v = rope[(long)r * rr + (long)h * 64 + (c - 128)];
-    out[(long)r * orr + (long)h * 256 + c] = v;
+    if (c < 128) v = nope[(int64_t)r * nr + (int64_t)h * 128 + c];
+    else if (c < 192) v = rope[(int64_t)r * rr + (int64_t)h * 64 + (c - 128)];
+    out[(int64_t)r * orr + (int64_t)h * 256 + c] = v;
 }
 /* Operands: q_nope [M, heads*128], q_rope [M, heads*64], out [M, heads*256] or [M, heads, 256]. */
 int q_pack_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3) return RAD_E_INVAL;
     const RadTensor& n = a->t[0], &rp = a->t[1];
     RadTensor o = a->t[2];
-    const long heads = r4d_geti_or(a, "heads", 0);
+    const int64_t heads = r4d_geti_or(a, "heads", 0);
     if (n.dtype != RAD_BF16 || rp.dtype != RAD_BF16 || o.dtype != RAD_BF16) return RAD_E_DTYPE;
     if (!n.data || !rp.data || !o.data) return RAD_E_INVAL;
     if (o.rank == 3 && o.shape[1] == heads && o.shape[2] == 256 && o.stride[2] == 1 &&
@@ -1062,7 +1062,7 @@ int q_pack_body(const RadArgs* a, RadStream stream) {
         return RAD_E_SHAPE;
     return R4D_EMIT(stream, q_pack, dim3((int)n.shape[0], (int)heads), dim3(256), 0,
                     (const uint16_t*)n.data, (const uint16_t*)rp.data, (uint16_t*)o.data,
-                    (long)n.stride[0], (long)rp.stride[0], (long)o.stride[0]);
+                    (int64_t)n.stride[0], (int64_t)rp.stride[0], (int64_t)o.stride[0]);
 }
 /* The dense expand of the decompressed chain: the step's own rows, still in the arch's row
  * buffer (the normed latent 512 | the rotated key 64), through kv_b into the scratch page,
@@ -1073,17 +1073,17 @@ int q_pack_body(const RadArgs* a, RadStream stream) {
  * the scratch's identity page table [seq, pages], entry (s, p) = s * pps + p for p < pps and
  * -1 past the slot; the chain's first op writes it, the partials read it as the block table. */
 struct ExpandRowsMeta {
-    long xr, wp, spg, hs, rr;  /* row pitch, weight pitch, the out's page, head and row strides */
+    int64_t xr, wp, spg, hs, rr;  /* row pitch, weight pitch, the out's page, head and row strides */
     int rows, heads, bs, nslot, pps;  /* rows: the batch rows; nslot: the sequences */
-    long rps;                       /* the rows one slot holds, pps * bs */
+    int64_t rps;                       /* the rows one slot holds, pps * bs */
     const int* cu;                  /* [nslot+1] the batch row of each sequence's first row */
 };
 /* The scratch's identity page table, entry (s, p) the physical page s's slot owns (s * pps + p),
  * or -1 past the slot so an out-of-slot lookup is masked rather than aliasing another slot. */
-__global__ __launch_bounds__(256) void pages_fill(int* __restrict__ tbl, long n, long P, int pps) {
-    const long i = (long)blockIdx.x * 256 + (long)threadIdx.x;
+__global__ __launch_bounds__(256) void pages_fill(int* __restrict__ tbl, int64_t n, int64_t P, int pps) {
+    const int64_t i = (int64_t)blockIdx.x * 256 + (int64_t)threadIdx.x;
     if (i < n) {
-        const long p = i % P;
+        const int64_t p = i % P;
         tbl[i] = p < pps ? (int)((i / P) * pps + p) : -1;
     }
 }
@@ -1113,15 +1113,15 @@ __global__ __launch_bounds__(256) void expand_rows_wmma(const uint16_t* __restri
                 else hi = mid;
             }
             const int s = lo;
-            const long j = (long)row - (long)m.cu[s];
+            const int64_t j = (int64_t)row - (int64_t)m.cu[s];
             const bool on = (j >= 0 && j < m.rps);
             sm.write[tid] = on ? 1 : 0;
             sm.ok[tid] = on ? 1 : 0;
-            sm.xptr[tid] = on ? (x + (long)row * m.xr) : nullptr;
+            sm.xptr[tid] = on ? (x + (int64_t)row * m.xr) : nullptr;
             if (on) {
-                const long opg = bs16 ? (j >> 4) : (j / m.bs);
-                const long orw = bs16 ? (j & 15) : (j % m.bs);
-                sm.ooff[tid] = (long)s * m.pps * m.spg + opg * m.spg + orw * m.rr;
+                const int64_t opg = bs16 ? (j >> 4) : (j / m.bs);
+                const int64_t orw = bs16 ? (j & 15) : (j % m.bs);
+                sm.ooff[tid] = (int64_t)s * m.pps * m.spg + opg * m.spg + orw * m.rr;
             } else {
                 sm.ooff[tid] = 0;
             }
@@ -1134,7 +1134,7 @@ __global__ __launch_bounds__(256) void expand_rows_wmma(const uint16_t* __restri
     }
     lds_barrier();
 
-    uint16_t* const ob = out + (long)head * m.hs;
+    uint16_t* const ob = out + (int64_t)head * m.hs;
     expand_wmma_core<MB, VEC>(w, m.wp, ob, head, sm);
 }
 /* Operands: x [M, >= latent + rope] bf16 (the arch's row buffer, the batch's rows), w
@@ -1147,13 +1147,13 @@ int expand_rows_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 4) return RAD_E_INVAL;
     const RadTensor& x = a->t[0], &w = a->t[1], &cu = a->t[2], &o = a->t[3];
     const RadTensor* tbl = r4d_opt(a, 4);
-    const long heads = r4d_geti_or(a, "heads", 0), bs = r4d_geti_or(a, "block_size", 0),
+    const int64_t heads = r4d_geti_or(a, "heads", 0), bs = r4d_geti_or(a, "block_size", 0),
                band = r4d_geti_or(a, "M", 0);
     if (x.dtype != RAD_BF16 || w.dtype != RAD_BF16 || cu.dtype != RAD_I32 || o.dtype != RAD_BF16)
         return RAD_E_DTYPE;
     if (tbl && tbl->dtype != RAD_I32) return RAD_E_DTYPE;
     if (!x.data || !w.data || !cu.data || !o.data) return RAD_E_INVAL;
-    long spg = 0, hs = 0, rr = 0;
+    int64_t spg = 0, hs = 0, rr = 0;
     int64_t P = 0, ns = 0, pps = 0;
     if (cu.rank != 1 || cu.shape[0] < 2 || !r4d_contig(&cu)) return RAD_E_SHAPE;
     ns  = cu.shape[0] - 1;
@@ -1162,7 +1162,7 @@ int expand_rows_body(const RadArgs* a, RadStream stream) {
     spg = o.stride[0];
     hs  = o.stride[1];
     rr  = o.stride[2];
-    const long slots = r4d_geti_or(a, "slots", 0);
+    const int64_t slots = r4d_geti_or(a, "slots", 0);
     if (ns > 65535 || slots < 1 || slots > 65535 || ns > slots || P % slots) return RAD_E_SHAPE;
     pps = P / slots;
     /* The engine's issue geometry collapses the M range to the band's high; the batch's row
@@ -1170,7 +1170,7 @@ int expand_rows_body(const RadArgs* a, RadStream stream) {
     if (x.rank != 2 || x.shape[0] < 1 || x.shape[0] > 65535 || x.shape[1] < D + RD ||
         x.stride[1] != 1)
         return RAD_E_SHAPE;
-    const long M = x.shape[0];
+    const int64_t M = x.shape[0];
     if (band > 0 && M > band || r4d_geti_or(a, "latent_dim", 0) != D ||
         r4d_geti_or(a, "rope_dim", 0) != RD || heads < 1 || heads > 64 || bs < 1 || bs > 256 ||
         w.rank != 2 || w.shape[0] != heads * 256 || w.shape[1] != D ||
@@ -1180,7 +1180,7 @@ int expand_rows_body(const RadArgs* a, RadStream stream) {
         (tbl && (tbl->rank != 2 || tbl->shape[0] != ns || tbl->shape[1] != P || !r4d_contig(tbl))))
         return RAD_E_SHAPE;
     const ExpandRowsMeta m{ x.stride[0], w.stride[0], spg, hs, rr, (int)M, (int)heads, (int)bs,
-                            (int)ns, (int)pps, (long)pps * bs, (const int*)cu.data };
+                            (int)ns, (int)pps, (int64_t)pps * bs, (const int*)cu.data };
     const bool vec = r4d_aligned(x.data, 16) && (x.stride[0] % 8 == 0) &&
                      r4d_aligned(w.data, 16) && (w.stride[0] % 8 == 0) &&
                      r4d_aligned(o.data, 16) && (spg % 8 == 0) && (hs % 8 == 0) && (rr % 8 == 0);
@@ -1200,7 +1200,7 @@ int expand_rows_body(const RadArgs* a, RadStream stream) {
     }
     if (rc != RAD_OK) return rc;
     return tbl ? R4D_EMIT(stream, pages_fill, dim3((unsigned)((ns * P + 255) / 256)), dim3(256), 0,
-                          (int*)tbl->data, (long)ns * P, P, (int)pps)
+                          (int*)tbl->data, (int64_t)ns * P, P, (int)pps)
                : RAD_OK;
 }
 /* Heads are the matrix rows, so all sixteen share each latent load even when
@@ -1236,27 +1236,27 @@ __global__ __launch_bounds__(128) void attend_matrix(const uint16_t* q, const K*
     __shared__ __align__(16) uint16_t query[16 * 520], keys[16 * 520], prob_hi[16 * 24],
         prob_lo[16 * 24];
     __shared__ float score[16 * 16], maximum[16], denominator[16], alpha[16];
-    __shared__ long source[16];
-    __shared__ long own[PAIR ? 32 : 1];
+    __shared__ int64_t source[16];
+    __shared__ int64_t own[PAIR ? 32 : 1];
     __shared__ short pair_of[UNION ? kUnionBlocks : 1], only_b[UNION ? kUnionBlocks : 1];
     __shared__ int union_count[UNION ? 4 : 1], union_end;
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int r = PAIR ? blockIdx.x * 2 : blockIdx.x, h0 = blockIdx.y * (PAIR ? 8 : 16),
               split = blockIdx.z;
-    int live = min(max(len[(long)r * m.lp], 0), m.blocks * m.bs), live_pair[2] = { live, 0 };
+    int live = min(max(len[(int64_t)r * m.lp], 0), m.blocks * m.bs), live_pair[2] = { live, 0 };
     if constexpr (PAIR) {
-        if (r + 1 < m.rows) live_pair[1] = min(max(len[(long)(r + 1) * m.lp], 0), m.blocks * m.bs);
+        if (r + 1 < m.rows) live_pair[1] = min(max(len[(int64_t)(r + 1) * m.lp], 0), m.blocks * m.bs);
         live = max(live_pair[0], live_pair[1]);
     }
     for (int j = tid; j < 16 * 512; j += 128) {
         if constexpr (PAIR) {
             const int row = j / 512, request = r + row / 8;
             query[row * 520 + j % 512] =
-                request < m.rows ? q[(long)request * m.qr + (long)(h0 + row % 8) * m.qh + j % 512]
+                request < m.rows ? q[(int64_t)request * m.qr + (int64_t)(h0 + row % 8) * m.qh + j % 512]
                                  : 0;
         } else
             query[(j / 512) * 520 + j % 512] =
-                q[(long)r * m.qr + (long)(h0 + j / 512) * m.qh + j % 512];
+                q[(int64_t)r * m.qr + (int64_t)(h0 + j / 512) * m.qh + j % 512];
     }
     if (tid < 16) {
         maximum[tid] = -INFINITY;
@@ -1265,8 +1265,8 @@ __global__ __launch_bounds__(128) void attend_matrix(const uint16_t* q, const K*
     v8f value[8];
 #pragma unroll
     for (int nt = 0; nt < 8; ++nt) value[nt] = (v8f){ 0 };
-    const int* const bt_a = bt + (long)r * m.bp;
-    const int* const bt_b = bt + (long)(r + 1) * m.bp;
+    const int* const bt_a = bt + (int64_t)r * m.bp;
+    const int* const bt_b = bt + (int64_t)(r + 1) * m.bp;
     int blocks_a = 0;
     if constexpr (UNION) {
         /* The key tile is free until the first chunk: an open-addressed page -> lowest r entry
@@ -1285,7 +1285,7 @@ __global__ __launch_bounds__(128) void attend_matrix(const uint16_t* q, const K*
         if (!tid) union_end = live_pair[0];
         __syncthreads();
         for (int i = tid; i < blocks_a; i += 128) {
-            const int page = bt_a[(long)i * m.bc];
+            const int page = bt_a[(int64_t)i * m.bc];
             if (page < 0 || page >= m.pages) continue;
             for (unsigned at = union_slot(page);; at = (at + 1) & (kUnionSlots - 1)) {
                 const int seen = atomicCAS(&slot_page[at], -1, page);
@@ -1297,7 +1297,7 @@ __global__ __launch_bounds__(128) void attend_matrix(const uint16_t* q, const K*
         }
         __syncthreads();
         for (int j = tid; j < blocks_b; j += 128) {
-            const int page = bt_b[(long)j * m.bc];
+            const int page = bt_b[(int64_t)j * m.bc];
             int found = -1;
             if (page >= 0 && page < m.pages)
                 for (unsigned at = union_slot(page); slot_page[at] != -1;
@@ -1319,7 +1319,7 @@ __global__ __launch_bounds__(128) void attend_matrix(const uint16_t* q, const K*
             const int j = j0 + tid;
             bool only = false;
             if (j < blocks_b) {
-                const int page = bt_b[(long)j * m.bc];
+                const int page = bt_b[(int64_t)j * m.bc];
                 only = page >= 0 && page < m.pages && (match[j] < 0 || first_b[match[j]] != j);
             }
             const unsigned long long ballot = __ballot(only);
@@ -1343,21 +1343,21 @@ __global__ __launch_bounds__(128) void attend_matrix(const uint16_t* q, const K*
         }
         live = union_end;
     }
-    const int begin = (int)((long)live * split / m.splits),
-              end = (int)((long)live * (split + 1) / m.splits);
+    const int begin = (int)((int64_t)live * split / m.splits),
+              end = (int)((int64_t)live * (split + 1) / m.splits);
     __syncthreads();
     for (int start = begin; start < end; start += 16) {
         bool second = false;
         if constexpr (UNION) {
             if (tid < 16) {
                 const int token = start + tid, entry = token / m.bs, offset = token % m.bs;
-                long row[2] = { -1, -1 };
+                int64_t row[2] = { -1, -1 };
                 if (token < end) {
                     const int at_a = entry < blocks_a ? entry : -1;
                     const int at_b = entry < blocks_a ? pair_of[entry] : only_b[entry - blocks_a];
-                    const int page = at_a >= 0 ? bt_a[(long)at_a * m.bc] : bt_b[(long)at_b * m.bc];
+                    const int page = at_a >= 0 ? bt_a[(int64_t)at_a * m.bc] : bt_b[(int64_t)at_b * m.bc];
                     if (page >= 0 && page < m.pages) {
-                        const long at = (long)page * m.kp + offset * m.kt;
+                        const int64_t at = (int64_t)page * m.kp + offset * m.kt;
                         if (at_a >= 0 && at_a * m.bs + offset < live_pair[0]) row[0] = at;
                         if (at_b >= 0 && at_b * m.bs + offset < live_pair[1]) row[1] = at;
                     }
@@ -1371,13 +1371,13 @@ __global__ __launch_bounds__(128) void attend_matrix(const uint16_t* q, const K*
             bool conflict = false;
             if (tid < 16) {
                 const int token = start + tid;
-                long row[2];
+                int64_t row[2];
 #pragma unroll
                 for (int k = 0; k < 2; ++k) {
                     const int page = token < end && token < live_pair[k]
-                                         ? bt[(long)(r + k) * m.bp + (token / m.bs) * m.bc]
+                                         ? bt[(int64_t)(r + k) * m.bp + (token / m.bs) * m.bc]
                                          : -1;
-                    row[k] = page >= 0 && page < m.pages ? (long)page * m.kp + (token % m.bs) * m.kt
+                    row[k] = page >= 0 && page < m.pages ? (int64_t)page * m.kp + (token % m.bs) * m.kt
                                                          : -1;
                     own[k * 16 + tid] = row[k];
                 }
@@ -1392,9 +1392,9 @@ __global__ __launch_bounds__(128) void attend_matrix(const uint16_t* q, const K*
         } else {
             if (tid < 16) {
                 const int token = start + tid;
-                const int page = token < end ? bt[(long)r * m.bp + (token / m.bs) * m.bc] : -1;
+                const int page = token < end ? bt[(int64_t)r * m.bp + (token / m.bs) * m.bc] : -1;
                 source[tid] =
-                    page >= 0 && page < m.pages ? (long)page * m.kp + (token % m.bs) * m.kt : -1;
+                    page >= 0 && page < m.pages ? (int64_t)page * m.kp + (token % m.bs) * m.kt : -1;
             }
             __syncthreads();
         }
@@ -1402,7 +1402,7 @@ __global__ __launch_bounds__(128) void attend_matrix(const uint16_t* q, const K*
             if constexpr (PAIR)
                 if (pass) {
                     if (tid < 16) {
-                        const long first = own[tid], other = own[16 + tid];
+                        const int64_t first = own[tid], other = own[16 + tid];
                         source[tid] = first >= 0 && other >= 0 && first != other ? other : -1;
                     }
                     __syncthreads();
@@ -1414,7 +1414,7 @@ __global__ __launch_bounds__(128) void attend_matrix(const uint16_t* q, const K*
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     const int flat = tid + j * 128;
-                    const long at = source[flat >> 6];
+                    const int64_t at = source[flat >> 6];
                     part[j] = load8(kv + (at >= 0 ? at : 0) + (flat & 63) * 8);
                     if (at < 0) part[j] = make_uint4(0, 0, 0, 0);
                 }
@@ -1499,17 +1499,17 @@ __global__ __launch_bounds__(128) void attend_matrix(const uint16_t* q, const K*
             if (PAIR && request >= m.rows) continue;
             if (m.splits == 1) {
                 const float den = denominator[row];
-                out[(long)request * m.orr + (long)head * m.oh + col] =
+                out[(int64_t)request * m.orr + (int64_t)head * m.oh + col] =
                     f32_to_bf16(den > 0 ? value[nt][j] / den : 0);
             } else
-                scratch[(((long)request * m.heads + head) * m.splits + split) * PART + col] =
+                scratch[(((int64_t)request * m.heads + head) * m.splits + split) * PART + col] =
                     value[nt][j];
         }
     }
     if (m.splits > 1 && tid < 16) {
         const int request = PAIR ? r + tid / 8 : r, head = PAIR ? h0 + tid % 8 : h0 + tid;
         if (!PAIR || request < m.rows) {
-            float* dst = scratch + (((long)request * m.heads + head) * m.splits + split) * PART;
+            float* dst = scratch + (((int64_t)request * m.heads + head) * m.splits + split) * PART;
             dst[D] = maximum[tid];
             dst[D + 1] = denominator[tid];
         }
@@ -1517,7 +1517,7 @@ __global__ __launch_bounds__(128) void attend_matrix(const uint16_t* q, const K*
     if (STATS && !tid) {
         const int whole = max(live_pair[0], live_pair[1]);
         const int raster =
-            (int)((long)whole * (split + 1) / m.splits) - (int)((long)whole * split / m.splits);
+            (int)((int64_t)whole * (split + 1) / m.splits) - (int)((int64_t)whole * split / m.splits);
         const unsigned long long chunks = (unsigned long long)(end - begin + 15) / 16;
         atomicAdd(&g_mla_stats[0], chunks);
         atomicAdd(&g_mla_stats[2], (unsigned long long)(raster + 15) / 16);
@@ -1548,13 +1548,13 @@ __global__ __launch_bounds__(HG * 128) void attend_rows(const uint16_t* q, const
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, quarter = wave & 3,
               group = wave >> 2, r = blockIdx.x, split = blockIdx.z;
     const int head = blockIdx.y * 16 * HG + group * 16 + (lane & 15);
-    const int live = min(max(len[(long)r * m.lp], 0), m.blocks * m.bs);
-    const int begin = (int)((long)live * split / m.splits),
-              end = (int)((long)live * (split + 1) / m.splits);
+    const int live = min(max(len[(int64_t)r * m.lp], 0), m.blocks * m.bs);
+    const int begin = (int)((int64_t)live * split / m.splits),
+              end = (int)((int64_t)live * (split + 1) / m.splits);
     v8bf query[8];
     {
         const uint16_t* qp =
-            q + (long)r * m.qr + (long)head * m.qh + quarter * 128 + 4 * (lane >> 4);
+            q + (int64_t)r * m.qr + (int64_t)head * m.qh + quarter * 128 + 4 * (lane >> 4);
 #pragma unroll
         for (int s = 0; s < 8; ++s) {
             union {
@@ -1575,9 +1575,9 @@ __global__ __launch_bounds__(HG * 128) void attend_rows(const uint16_t* q, const
 #pragma unroll
         for (int j = 0; j < LOADS; ++j) {
             const int flat = tid + j * NT, token = start + (flat >> 6), piece = flat & 63;
-            const int page = token < end ? bt[(long)r * m.bp + (token / m.bs) * m.bc] : -1;
+            const int page = token < end ? bt[(int64_t)r * m.bp + (token / m.bs) * m.bc] : -1;
             const bool ok = page >= 0 && page < m.pages;
-            const long at = ok ? (long)page * m.kp + (token % m.bs) * m.kt + piece * 8 : 0;
+            const int64_t at = ok ? (int64_t)page * m.kp + (token % m.bs) * m.kt + piece * 8 : 0;
             if constexpr (WIDE) {
                 staged[j] = load8(kv + at);
                 if (!ok) staged[j] = make_uint4(0, 0, 0, 0);
@@ -1685,14 +1685,14 @@ __global__ __launch_bounds__(HG * 128) void attend_rows(const uint16_t* q, const
         for (int e = 0; e < 8; ++e) {
             const int col = quarter * 128 + mt * 16 + 8 * (lane >> 4) + e;
             if (m.splits == 1)
-                out[(long)r * m.orr + (long)head * m.oh + col] =
+                out[(int64_t)r * m.orr + (int64_t)head * m.oh + col] =
                     f32_to_bf16(run_den > 0 ? value[mt][e] / run_den : 0);
             else
-                scratch[(((long)r * m.heads + head) * m.splits + split) * PART + col] =
+                scratch[(((int64_t)r * m.heads + head) * m.splits + split) * PART + col] =
                     value[mt][e];
         }
     if (m.splits > 1 && !quarter && lane < 16) {
-        float* dst = scratch + (((long)r * m.heads + head) * m.splits + split) * PART;
+        float* dst = scratch + (((int64_t)r * m.heads + head) * m.splits + split) * PART;
         dst[D] = run_max;
         dst[D + 1] = run_den;
     }
@@ -1746,7 +1746,7 @@ int body(const RadArgs* a, RadStream stream) {
         return RAD_E_DTYPE;
     for (int i = 0; i < 5; ++i)
         if (!a->t[i].data) return RAD_E_INVAL;
-    const long heads = r4d_geti_or(a, "heads", 0), bs = r4d_geti_or(a, "block_size", 0);
+    const int64_t heads = r4d_geti_or(a, "heads", 0), bs = r4d_geti_or(a, "block_size", 0);
     const float scale = (float)r4d_getf(a, "scale", 0);
     if (r4d_geti_or(a, "latent_dim", 0) != D || heads < 1 || heads > 64 || bs < 1 || bs > 256 ||
         !std::isfinite(scale) || scale <= 0 || q.rank != 3 || q.shape[0] < 1 ||
@@ -1762,11 +1762,11 @@ int body(const RadArgs* a, RadStream stream) {
         return RAD_E_SHAPE;
     if (MATRIX && heads % 8) return RAD_E_UNSUPPORTED;
     const bool pair = MATRIX && heads % 16;
-    const long jobs = MATRIX ? (pair ? (q.shape[0] + 1) / 2 * (heads / 8) : q.shape[0] * heads / 16)
+    const int64_t jobs = MATRIX ? (pair ? (q.shape[0] + 1) / 2 * (heads / 8) : q.shape[0] * heads / 16)
                              : q.shape[0] * heads;
-    int splits = (int)std::min(MATRIX ? 64l : 16l, ((MATRIX ? 64 : 256) + jobs - 1) / jobs);
-    const long minimum = MATRIX ? 16 : 64;
-    splits = (int)std::max(1l, std::min((long)splits, (bt.shape[1] * bs + minimum - 1) / minimum));
+    int splits = (int)std::min<int64_t>(MATRIX ? 64LL : 16LL, ((MATRIX ? 64 : 256) + jobs - 1) / jobs);
+    const int64_t minimum = MATRIX ? 16 : 64;
+    splits = (int)std::max<int64_t>(1LL, std::min<int64_t>((int64_t)splits, (bt.shape[1] * bs + minimum - 1) / minimum));
     if (!a->scratch || a->scratch_bytes < (MATRIX ? matrix_scratch_bytes : scratch_bytes))
         splits = 1;
     // Vectors need every cache row on a sixteen-byte boundary.
@@ -1820,7 +1820,7 @@ int g_mla_rows_form = 0;
 /* Under it, a decode step's rows at one rank, a workgroup a row leaves the card mostly idle, and
  * the matrix row's four tiles a row and its splits are faster (r4d_selftest --case
  * mla_attn_rows_bf16, M 7: 0.5x). */
-constexpr long kRowsMin = 32;
+constexpr int64_t kRowsMin = 32;
 template <typename K = uint16_t>
 int rows_body(const RadArgs* a, RadStream stream) {
     constexpr uint32_t KV = sizeof(K) == 1 ? (uint32_t)RAD_F8E4M3 : (uint32_t)RAD_BF16;
@@ -1831,7 +1831,7 @@ int rows_body(const RadArgs* a, RadStream stream) {
         return RAD_E_DTYPE;
     for (int i = 0; i < 5; ++i)
         if (!a->t[i].data) return RAD_E_INVAL;
-    const long heads = r4d_geti_or(a, "heads", 0), bs = r4d_geti_or(a, "block_size", 0);
+    const int64_t heads = r4d_geti_or(a, "heads", 0), bs = r4d_geti_or(a, "block_size", 0);
     const float scale = (float)r4d_getf(a, "scale", 0);
     if (r4d_geti_or(a, "latent_dim", 0) != D || heads < 1 || heads > 64 || bs < 1 || bs > 256 ||
         !std::isfinite(scale) || scale <= 0 || q.rank != 3 || q.shape[0] < 1 ||
@@ -1849,12 +1849,12 @@ int rows_body(const RadArgs* a, RadStream stream) {
     const int form = g_mla_rows_form;
     if (form == 4 || (!form && q.shape[0] < kRowsMin)) return body<true, K>(a, stream);
     const int group_heads = heads % 64 || form == 2 ? 32 : 64;
-    const long rows = q.shape[0], groups = heads / group_heads, jobs = rows * groups;
+    const int64_t rows = q.shape[0], groups = heads / group_heads, jobs = rows * groups;
     /* Short batches split the history until 64 workgroups run, two to each of the R9700's 32
      * WGPs, as far as 16-token chunks and the scratch's 2048 partials allow. */
-    int splits = (int)std::min(64l, (64 + jobs - 1) / jobs);
-    splits = (int)std::max(1l, std::min((long)splits, (bt.shape[1] * bs + 15) / 16));
-    splits = (int)std::max(1l, std::min((long)splits, 2048 / (rows * heads)));
+    int splits = (int)std::min<int64_t>(64LL, (64 + jobs - 1) / jobs);
+    splits = (int)std::max<int64_t>(1LL, std::min<int64_t>((int64_t)splits, (bt.shape[1] * bs + 15) / 16));
+    splits = (int)std::max<int64_t>(1LL, std::min<int64_t>((int64_t)splits, 2048 / (rows * heads)));
     if (!a->scratch || a->scratch_bytes < matrix_scratch_bytes) splits = 1;
     const bool wide = form != 1 && !((uintptr_t)kv.data & 15) && !(kv.stride[0] % 8) &&
                       !(kv.stride[2] % 8);
@@ -1922,7 +1922,7 @@ extern "C" int r4d_rad_mla_attn_paged_tile(const RadArgs* a, RadStream stream) {
 extern "C" int64_t r4d_rad_mla_attn_scratch(const RadArgs*) { return scratch_bytes; }
 /* Sized at the band's top row count, at most kPagedRows (paged_splits). */
 extern "C" int64_t r4d_rad_mla_attn_paged_scratch(const RadArgs* a) {
-    const long heads = r4d_geti_or(a, "heads", 0), rows = r4d_geti_or(a, "M", kPagedRows);
+    const int64_t heads = r4d_geti_or(a, "heads", 0), rows = r4d_geti_or(a, "M", kPagedRows);
     if (heads < 1 || heads > 64 || rows < 1) return RAD_E_SHAPE;
     return paged_scratch_bytes(rows, heads);
 }

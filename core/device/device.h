@@ -904,6 +904,11 @@ int64_t rad_dev_vmem_committed(void);
 void rad_dev_flush_stamps(void);
 
 #if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+#ifdef _WIN32
+/* Windows pure-HIP backend replacing Linux HSA/AQL (core/device/hip_win32.cpp). Null when no
+ * AMD GPU is visible so the host backend runs cleanly. */
+const DeviceBackend* hip_win32_backend_if_present(void);
+#endif
 /* Null when the build has HIP but the machine shows no device, so a machine with ROCm installed
  * but no card runs the host backend instead of failing at the first hipMalloc. Configure decides
  * which kernels are compiled; this decides whether there is a card to run them. */

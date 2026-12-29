@@ -37,6 +37,12 @@
 #include <dirent.h>
 #include <stdio.h>
 #include <string.h>
+#if defined(_WIN32) && !defined(KTQI_NO_LIBR4D)
+#include <hip/hip_runtime_api.h>
+#ifdef __noinline__
+#undef __noinline__
+#endif
+#endif
 
 static void desc(RadOpdDesc* d, uint32_t dt, uint32_t rank, const int64_t* shape, uint32_t fill) {
     memset(d, 0, sizeof *d);
@@ -520,7 +526,29 @@ int ktqi_check_kfd_topology(const char* root) {
 int rad_plugin_open(void) {
     ktqi_ks_env_init();
     ktqi_moe_env_init();
+#ifdef _WIN32
+#ifndef KTQI_NO_LIBR4D
+    int n = 0;
+    if (hipGetDeviceCount(&n) != hipSuccess || n <= 0) {
+        (void)hipGetLastError();
+        return RAD_E_UNSUPPORTED;
+    }
+    for (int i = 0; i < n; ++i) {
+        hipDeviceProp_t p;
+        memset(&p, 0, sizeof p);
+        if (hipGetDeviceProperties(&p, i) == hipSuccess) {
+            if (strncmp(p.gcnArchName, "gfx12", 5) == 0) return RAD_OK;
+        } else {
+            (void)hipGetLastError();
+        }
+    }
+    return RAD_E_UNSUPPORTED;
+#else
+    return RAD_OK;
+#endif
+#else
     return ktqi_check_kfd_topology("/sys/class/kfd/kfd/topology/nodes");
+#endif
 }
 
 static const char* const k_opt_h_a8_vals[] = { "auto", "on", "off" };

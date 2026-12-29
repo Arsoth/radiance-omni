@@ -507,7 +507,7 @@ static int pick_i8v_sk_quant(int K, int N) {
     for (int s = 1; s <= 8 && 2 * s <= nu; ++s) {
         if (nu % s) continue;
         best = s;
-        if ((long)tiles * s >= kI8vWaves) break;
+        if ((int64_t)tiles * s >= kI8vWaves) break;
     }
     return best;
 }

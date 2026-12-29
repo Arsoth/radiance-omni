@@ -34,14 +34,14 @@ namespace {
 __device__ __forceinline__ void mtp_ss_kernel_body(const uint16_t* __restrict__ h,
                                                      const uint16_t* __restrict__ e,
                                                      float* __restrict__ ss,
-                                                     long n, int hc, long hrow, long erow) {
+                                                     int64_t n, int hc, int64_t hrow, int64_t erow) {
     __shared__ float red[8];
-    const long r = blockIdx.x;
+    const int64_t r = blockIdx.x;
     const int c = blockIdx.y;
-    const uint16_t* src = c < hc ? h + r * hrow + (long)c * n : e + r * erow;
+    const uint16_t* src = c < hc ? h + r * hrow + (int64_t)c * n : e + r * erow;
     const int tid = threadIdx.x;
     float acc = 0.0f;
-    for (long i = tid; i < n; i += 256) {
+    for (int64_t i = tid; i < n; i += 256) {
         const float v = bf16_to_f32(src[i]);
         acc += v * v;
     }
@@ -64,7 +64,7 @@ __global__ __launch_bounds__(256)
 void mtp_ss_kernel(const uint16_t* __restrict__ h,
                                                      const uint16_t* __restrict__ e,
                                                      float* __restrict__ ss,
-                                                     long n, int hc, long hrow, long erow) {
+                                                     int64_t n, int hc, int64_t hrow, int64_t erow) {
     if (CH::on) halo_chain_wait();
     mtp_ss_kernel_body(h, e, ss, n, hc, hrow, erow);
     if (CH::on) halo_chain_done();
@@ -78,11 +78,11 @@ __device__ __forceinline__ void mtp_norm_kernel_body(const uint16_t* __restrict_
                                                        const float* __restrict__ ss,
                                                        uint16_t* __restrict__ nh,
                                                        uint16_t* __restrict__ ne,
-                                                       long n, int hc, int flat,
-                                                       long hrow, long erow, float eps,
+                                                       int64_t n, int hc, int flat,
+                                                       int64_t hrow, int64_t erow, float eps,
                                                        float wadd) {
     __shared__ float sc_sh;
-    const long r = blockIdx.x;
+    const int64_t r = blockIdx.x;
     const int c = blockIdx.y;
     const int tid = threadIdx.x;
     if (tid == 0) {
@@ -103,12 +103,12 @@ __device__ __forceinline__ void mtp_norm_kernel_body(const uint16_t* __restrict_
     if (c == hc) {
         const uint16_t* src = e + r * erow;
         uint16_t* dst = ne + r * n;
-        for (long i = tid; i < n; i += 256)
+        for (int64_t i = tid; i < n; i += 256)
             dst[i] = f32_to_bf16(bf16_to_f32(src[i]) * sc * (we[i] + wadd));
     } else {
-        const uint16_t* src = h + r * hrow + (long)c * n;
+        const uint16_t* src = h + r * hrow + (int64_t)c * n;
         uint16_t* dst = nh + (r * hc + c) * n;
-        for (long i = tid; i < n; i += 256)
+        for (int64_t i = tid; i < n; i += 256)
             dst[i] = f32_to_bf16(bf16_to_f32(src[i]) * sc * (wh[c * n + i] + wadd));
     }
 }
@@ -123,8 +123,8 @@ void mtp_norm_kernel(const uint16_t* __restrict__ h,
                                                        const float* __restrict__ ss,
                                                        uint16_t* __restrict__ nh,
                                                        uint16_t* __restrict__ ne,
-                                                       long n, int hc, int flat,
-                                                       long hrow, long erow, float eps,
+                                                       int64_t n, int hc, int flat,
+                                                       int64_t hrow, int64_t erow, float eps,
                                                        float wadd) {
     if (CH::on) halo_chain_wait();
     mtp_norm_kernel_body(h, e, wh, we, ss, nh, ne, n, hc, flat, hrow, erow, eps, wadd);
@@ -134,10 +134,10 @@ void mtp_norm_kernel(const uint16_t* __restrict__ h,
 /* ---- decode one stored E4M3 plane to bf16: out[r][k] = e4m3(code) * scale[k / G] -------- */
 __global__ __launch_bounds__(256) void mtp_decode_f8_kernel(const uint8_t* __restrict__ src,
                                                             uint16_t* __restrict__ dst,
-                                                            long rows, long K, long G, long ld) {
-    const long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+                                                            int64_t rows, int64_t K, int64_t G, int64_t ld) {
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= rows * (K / 16)) return;
-    const long r = idx / (K / 16), chunk = idx % (K / 16);
+    const int64_t r = idx / (K / 16), chunk = idx % (K / 16);
     const uint8_t* rowp = src + r * ld;
     const float* scales = (const float*)(rowp + K);
     const uint4 raw = *(const uint4*)(rowp + chunk * 16);
@@ -145,7 +145,7 @@ __global__ __launch_bounds__(256) void mtp_decode_f8_kernel(const uint8_t* __res
     uint16_t* out = dst + r * K + chunk * 16;
 #pragma unroll
     for (int e = 0; e < 16; ++e) {
-        const long k = chunk * 16 + e;
+        const int64_t k = chunk * 16 + e;
         const unsigned code = (d[e >> 2] >> (8 * (e & 3))) & 0xffu;
         const float v = halo_fp8::e4m3_pk<false>((uint32_t)code).x;
         out[e] = f32_to_bf16(v * scales[k / G]);
@@ -156,10 +156,10 @@ __global__ __launch_bounds__(256) void mtp_decode_f8_kernel(const uint8_t* __res
 __global__ __launch_bounds__(256) void mtp_add_kernel(const uint16_t* __restrict__ tmp,
                                                       const uint16_t* __restrict__ fe,
                                                       uint16_t* __restrict__ x,
-                                                      long rows, long n, int hc, long xrow) {
-    const long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
+                                                      int64_t rows, int64_t n, int hc, int64_t xrow) {
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= rows * hc * n) return;
-    const long r = idx / (hc * n), rem = idx % (hc * n), i = rem % n;
+    const int64_t r = idx / (hc * n), rem = idx % (hc * n), i = rem % n;
     x[r * xrow + rem] = f32_to_bf16(bf16_to_f32(tmp[idx]) + bf16_to_f32(fe[r * n + i]));
 }
 
@@ -177,8 +177,8 @@ template <int RT>
 __device__ __forceinline__ void mtf_gemv_kernel_body(const uint16_t* __restrict__ ne,
                                                        const uint16_t* __restrict__ nh,
                                                        const uint8_t* __restrict__ fce,
-                                                       const uint8_t* __restrict__ fch, long ld,
-                                                       float* __restrict__ P, long pslice,
+                                                       const uint8_t* __restrict__ fch, int64_t ld,
+                                                       float* __restrict__ P, int64_t pslice,
                                                        int re, int rh, int n) {
     constexpr int NP = 128 + 8, NB = RT * 16 * NP;
     constexpr int LB = (2 * NB * 2 > 8 * RT * 8 * 32 * 4) ? 2 * NB * 2 : 8 * RT * 8 * 32 * 4;
@@ -189,7 +189,7 @@ __device__ __forceinline__ void mtf_gemv_kernel_body(const uint16_t* __restrict_
     const int R = mat ? rh : re;
     const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, col = lane & 15;
     const int sps = n / 128 / (int)gridDim.y, sub0 = s * sps;
-    const uint8_t* wrow = (mat ? fch : fce) + (long)(ct * 16 + col) * ld;
+    const uint8_t* wrow = (mat ? fch : fce) + (int64_t)(ct * 16 + col) * ld;
     const float* wsc = (const float*)(wrow + n);
 
     uint4 cw[kMtfSubMax];
@@ -197,7 +197,7 @@ __device__ __forceinline__ void mtf_gemv_kernel_body(const uint16_t* __restrict_
 #pragma unroll
     for (int i = 0; i < kMtfSubMax; ++i)
         if (i < sps) {
-            cw[i] = *(const uint4*)(wrow + (long)(sub0 + i) * 128 + wave * 16);
+            cw[i] = *(const uint4*)(wrow + (int64_t)(sub0 + i) * 128 + wave * 16);
             cs[i] = wsc[sub0 + i] * 256.0f;
         }
     v8f acc[RT];
@@ -209,13 +209,13 @@ __device__ __forceinline__ void mtf_gemv_kernel_body(const uint16_t* __restrict_
     for (int i = 0; i < kMtfSubMax; ++i) {
         if (i >= sps) break;
         uint16_t* nb = Nb + (i & 1) * NB;
-        const long k0 = (long)(sub0 + i) * 128 + sk;
+        const int64_t k0 = (int64_t)(sub0 + i) * 128 + sk;
 #pragma unroll
         for (int p = 0; p < RT; ++p) {
             const int r = sr + 16 * p;
             uint32_t ad[4] = { 0u, 0u, 0u, 0u };
             if (r < R) {
-                const uint4 v = *(const uint4*)(A + (long)r * n + k0);
+                const uint4 v = *(const uint4*)(A + (int64_t)r * n + k0);
                 const uint32_t w[4] = { v.x, v.y, v.z, v.w };
 #pragma unroll
                 for (int e = 0; e < 4; ++e)
@@ -247,14 +247,14 @@ __device__ __forceinline__ void mtf_gemv_kernel_body(const uint16_t* __restrict_
 #pragma unroll
         for (int e = 0; e < 8; ++e) red[((wave * RT + p) * 8 + e) * 32 + lane] = acc[p][e];
     __syncthreads();
-    float* Ps = P + (long)(mat * gridDim.y + s) * pslice;
+    float* Ps = P + (int64_t)(mat * gridDim.y + s) * pslice;
     for (int o = tid; o < RT * 8 * 32; o += 256) {
         const int p = o / 256, e = (o / 32) & 7, ln = o & 31;
         float v = red[((0 * RT + p) * 8 + e) * 32 + ln];
 #pragma unroll
         for (int w = 1; w < 8; ++w) v += red[((w * RT + p) * 8 + e) * 32 + ln];
         const int r = p * 16 + 2 * e + (ln >> 4);
-        if (r < R) Ps[(long)r * n + ct * 16 + (ln & 15)] = v;
+        if (r < R) Ps[(int64_t)r * n + ct * 16 + (ln & 15)] = v;
     }
 }
 
@@ -264,8 +264,8 @@ __global__ __launch_bounds__(256)
 void mtf_gemv_kernel(const uint16_t* __restrict__ ne,
                                                        const uint16_t* __restrict__ nh,
                                                        const uint8_t* __restrict__ fce,
-                                                       const uint8_t* __restrict__ fch, long ld,
-                                                       float* __restrict__ P, long pslice,
+                                                       const uint8_t* __restrict__ fch, int64_t ld,
+                                                       float* __restrict__ P, int64_t pslice,
                                                        int re, int rh, int n) {
     if (CH::on) halo_chain_wait();
     mtf_gemv_kernel_body<RT>(ne, nh, fce, fch, ld, P, pslice, re, rh, n);
@@ -273,16 +273,16 @@ void mtf_gemv_kernel(const uint16_t* __restrict__ ne,
 }
 
 /* x[r][k*n+i] = fc_h . nh[r][k] + fc_e . ne[r], each a sum of its slices in order. */
-__device__ __forceinline__ void mtf_finish_kernel_body(const float* __restrict__ P, long pslice,
-                                                         int S, uint16_t* __restrict__ x, long xrow,
+__device__ __forceinline__ void mtf_finish_kernel_body(const float* __restrict__ P, int64_t pslice,
+                                                         int S, uint16_t* __restrict__ x, int64_t xrow,
                                                          int rows, int n, int hc) {
-    const long idx = (long)blockIdx.x * 256 + threadIdx.x;
-    if (idx >= (long)rows * hc * n) return;
-    const long r = idx / ((long)hc * n), rem = idx - r * hc * n, k = rem / n, i = rem - k * n;
+    const int64_t idx = (int64_t)blockIdx.x * 256 + threadIdx.x;
+    if (idx >= (int64_t)rows * hc * n) return;
+    const int64_t r = idx / ((int64_t)hc * n), rem = idx - r * hc * n, k = rem / n, i = rem - k * n;
     float vh = 0.0f, ve = 0.0f;
     for (int s = 0; s < S; ++s) {
-        vh += P[(long)(S + s) * pslice + (r * hc + k) * n + i];
-        ve += P[(long)s * pslice + r * n + i];
+        vh += P[(int64_t)(S + s) * pslice + (r * hc + k) * n + i];
+        ve += P[(int64_t)s * pslice + r * n + i];
     }
     x[r * xrow + rem] = f32_to_bf16(vh + ve);
 }
@@ -290,8 +290,8 @@ __device__ __forceinline__ void mtf_finish_kernel_body(const float* __restrict__
 /* mtf_finish_kernel's chained form (halo_chain.h): the body above, bracketed so every block waits once and adds once. */
 template <class CH = HaloUnchained>
 __global__ __launch_bounds__(256)
-void mtf_finish_kernel(const float* __restrict__ P, long pslice,
-                                                         int S, uint16_t* __restrict__ x, long xrow,
+void mtf_finish_kernel(const float* __restrict__ P, int64_t pslice,
+                                                         int S, uint16_t* __restrict__ x, int64_t xrow,
                                                          int rows, int n, int hc) {
     if (CH::on) halo_chain_wait();
     mtf_finish_kernel_body(P, pslice, S, x, xrow, rows, n, hc);
@@ -532,8 +532,8 @@ extern "C" int halo_rad_mtp_enter(const RadArgs* a, RadStream s) {
                 (const float*)halo_p(wh), (const float*)halo_p(we), ssbuf, nh, ne,
                 n, (int)hc, ngroup == 1 ? 1 : 0, hrow, erow, eps, wadd);
             float* P = (float*)(scr + p.off_p);
-            const long pslice = (long)std::min<long long>(p.rows * hc, kMtfRows) * n;
-            const long ld = halo_hc8::row_bytes(n, halo_hc8::kDownGroup);
+            const int64_t pslice = (int64_t)std::min<long long>(p.rows * hc, kMtfRows) * n;
+            const int64_t ld = halo_hc8::row_bytes(n, halo_hc8::kDownGroup);
             const dim3 grid((unsigned)(n / 16), (unsigned)kMtfS, 2u);
     #define MTF(RT) mtf_gemv_kernel<RT, CH><<<grid, 256, 0, st>>>(ne, nh, (const uint8_t*)halo_p(fce), \
                 (const uint8_t*)halo_p(fch), ld, P, pslice, (int)rows, (int)(rows * hc), (int)n)
@@ -544,7 +544,7 @@ extern "C" int halo_rad_mtp_enter(const RadArgs* a, RadStream s) {
                 default: MTF(4); break;
             }
     #undef MTF
-            const long tot = rows * HN;
+            const int64_t tot = rows * HN;
             mtf_finish_kernel<CH><<<dim3((unsigned)((tot + 255) / 256)), 256, 0, st>>>(
                 P, pslice, kMtfS, (uint16_t*)halo_p(x), xrow, (int)rows, (int)n, (int)hc);
         };
@@ -554,9 +554,9 @@ extern "C" int halo_rad_mtp_enter(const RadArgs* a, RadStream s) {
     if (f8) {
         uint16_t* Whb = (uint16_t*)(scr + p.off_w);
         uint16_t* Web = Whb + (size_t)n * n;
-        const long ld = halo_hc8::row_bytes(n, halo_hc8::kDownGroup);
+        const int64_t ld = halo_hc8::row_bytes(n, halo_hc8::kDownGroup);
         auto dec = [&](const uint8_t* srcp, uint16_t* dstp) {
-            const long chunks = n * (n / 16);
+            const int64_t chunks = n * (n / 16);
             mtp_decode_f8_kernel<<<dim3((unsigned)((chunks + 255) / 256)), 256, 0, st>>>(
                 srcp, dstp, n, n, halo_hc8::kDownGroup, ld);
         };
@@ -583,7 +583,7 @@ extern "C" int halo_rad_mtp_enter(const RadArgs* a, RadStream s) {
                         (int)n, (int)n, (int)n, st) != 0)
         return HALO_NO(RAD_E_DEVICE);
 
-    const long tot = rows * HN;
+    const int64_t tot = rows * HN;
     mtp_add_kernel<<<dim3((unsigned)((tot + 255) / 256)), 256, 0, st>>>(
         tmp, fe, (uint16_t*)halo_p(x), rows, n, (int)hc, xrow);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;

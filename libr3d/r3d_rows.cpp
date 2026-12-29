@@ -43,6 +43,12 @@
 
 #include "r3d_plugin.h"
 #include "rad_op_schemas.h"
+#ifdef _WIN32
+#include <hip/hip_runtime_api.h>
+#ifdef __noinline__
+#undef __noinline__
+#endif
+#endif
 #include "r3d_i8_gemm_rows.h"
 #include "rad_abi_layout.h"
 #include "rad_row_macros.h"
@@ -690,8 +696,8 @@ extern "C" void halo_cfg_ar(const RadArgs* a, R3dhArCfg* out) {
 extern "C" int halo_cfg_ar_tail(const RadArgs* a) {
     return TUNE(a, tHaloArQ84, "tail");
 }
-extern "C" long halo_cfg_ar_ts_min(const RadArgs* a) {
-    return (long)tune_i(a, tHaloAr, NELEM(tHaloAr), "ts_min");
+extern "C" int64_t halo_cfg_ar_ts_min(const RadArgs* a) {
+    return (int64_t)tune_i(a, tHaloAr, NELEM(tHaloAr), "ts_min");
 }
 
 /* rmsnorm_quant_i8 at decode heights: the fused all-reduce + junction (r3dh_rmsnorm_quant_i8.hip)
@@ -5913,6 +5919,22 @@ extern "C" int rad_plugin_uses_generic(void) { return 1; }
  * open, so a container without /dev/kfd sees the CPU node alone; with no topology at all there is
  * no card, and the library declines too. */
 extern "C" int rad_plugin_open(void) {
+#ifdef _WIN32
+    int n = 0;
+    if (hipGetDeviceCount(&n) != hipSuccess || n <= 0) {
+        (void)hipGetLastError();
+        return RAD_E_UNSUPPORTED;
+    }
+    for (int i = 0; i < n; ++i) {
+        hipDeviceProp_t p{};
+        if (hipGetDeviceProperties(&p, i) == hipSuccess) {
+            if (std::strncmp(p.gcnArchName, "gfx11", 5) == 0) return RAD_OK;
+        } else {
+            (void)hipGetLastError();
+        }
+    }
+    return RAD_E_UNSUPPORTED;
+#else
     if (::access("/dev/kfd", R_OK | W_OK) != 0) return RAD_E_UNSUPPORTED;
     const char* root = "/sys/class/kfd/kfd/topology/nodes";
     DIR* d = opendir(root);
@@ -5932,4 +5954,5 @@ extern "C" int rad_plugin_open(void) {
     }
     closedir(d);
     return gfx11 ? RAD_OK : RAD_E_UNSUPPORTED;
+#endif
 }

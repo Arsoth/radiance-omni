@@ -205,15 +205,15 @@ __global__ __launch_bounds__(1024) void halo_logits_gemm_bf16_wmma_kernel(
 
 // grid = ceil(ceil(N/16)/WV) x ceil(ceil(M/16)/MB) blocks; block = WV*SK waves. MT = MB is
 // compile-time so the accumulators are sized exactly.
-static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, int WV, int SK,
-                                 int MB, long stream, bool chain);
-void halo_gemm_bf16_nt_m64(long a, long w, long c, int M, int K, int N, int WV, int SK, int MB,
-                          long stream) {
+static void gemm_bf16_m64_launch(int64_t a, int64_t w, int64_t c, int M, int K, int N, int WV, int SK,
+                                 int MB, int64_t stream, bool chain);
+void halo_gemm_bf16_nt_m64(int64_t a, int64_t w, int64_t c, int M, int K, int N, int WV, int SK, int MB,
+                          int64_t stream) {
   gemm_bf16_m64_launch(a, w, c, M, K, N, WV, SK, MB, stream, false);
 }
 /* `chain`: the chained form (halo_rad_gemm_bf16_m64 passes the row's parameter; M <= 64 always). */
-static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, int WV, int SK,
-                                 int MB, long stream, bool chain) {
+static void gemm_bf16_m64_launch(int64_t a, int64_t w, int64_t c, int M, int K, int N, int WV, int SK,
+                                 int MB, int64_t stream, bool chain) {
   if (M < 1 || M > HALO_GEMM64_MAX_M) throw std::runtime_error("halo gemm_bf16_nt_m64: M out of range");
   if (K % (SK * 16)) throw std::runtime_error("halo gemm_bf16_nt_m64: K must be divisible by SK*16");
   if (WV * SK * WAVE32 > 1024) throw std::runtime_error("halo gemm_bf16_nt_m64: threads/block > 1024");
@@ -260,7 +260,7 @@ extern "C" int halo_rad_gemm_bf16_m64(const RadArgs* a, RadStream s) {
     HALO_TRY("gemm_bf16_nt_m64",
         gemm_bf16_m64_launch(halo_addr(g.a), halo_addr(g.b), halo_addr(g.y),
                              (int)g.M, (int)g.K, (int)g.N, c.wv, c.sk, c.mb,
-                             (long)(uintptr_t)s, halo_geti_or(a, "chain", 0) != 0));
+                             (int64_t)(uintptr_t)s, halo_geti_or(a, "chain", 0) != 0));
     return hipGetLastError() == hipSuccess ? RAD_OK : HALO_NO(RAD_E_DEVICE);
 }
 
@@ -268,12 +268,12 @@ extern "C" int halo_rad_gemm_bf16_m64(const RadArgs* a, RadStream s) {
 // Raw launcher (libr4d's r4d_logits_gemm_bf16_wmma): the band and dense-row checks, then the
 // WV = 8 / SK = 1 launch. The fragment loader's weight offset is 32-bit unsigned, so a head above
 // 2^32-1 elements is refused here and the row falls through.
-extern "C" int halo_logits_gemm_bf16_wmma(long a, long w, long c, int M, int K, int N, int a_ld,
-                                         int c_ld, long stream) {
+extern "C" int halo_logits_gemm_bf16_wmma(int64_t a, int64_t w, int64_t c, int M, int K, int N, int a_ld,
+                                         int c_ld, int64_t stream) {
   if (!a || !w || !c) return -1;
   if (M < 17 || M > 64 || K <= 0 || N <= 0) return -2;
   if (K % 16) return -3;
-  if ((long)N * K > 0xFFFFFFFFL) return -3;
+  if ((int64_t)N * K > 0xFFFFFFFFLL) return -3;
   if ((a_ld && a_ld != K) || (c_ld && c_ld != N)) return -3;   // dense rows only
   const int WV = 8, SK = 1, MT = (M + 15) / 16;
   const int ntiles = (N + 15) / 16;
@@ -317,7 +317,7 @@ extern "C" int halo_rad_logits_gemm_bf16_wmma(const RadArgs* a, RadStream s) {
     if (x_ld != n_embd || y_ld != n_vocab) return HALO_NO(RAD_E_STRIDE);   // dense rows only
     if (!halo_aligned(x->data, 16) || !halo_aligned(w->data, 16)) return HALO_NO(RAD_E_ALIGN);
     return halo_logits_gemm_bf16_wmma(halo_addr(x), halo_addr(w), halo_addr(y), (int)M, (int)n_embd,
-                                     (int)n_vocab, 0, 0, (long)(uintptr_t)s) == 0 ? RAD_OK
+                                     (int)n_vocab, 0, 0, (int64_t)(uintptr_t)s) == 0 ? RAD_OK
                                                                                   : RAD_E_DEVICE;
 }
 

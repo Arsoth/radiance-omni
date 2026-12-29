@@ -82,14 +82,14 @@ __device__ __forceinline__ float mhc_wave_sum(float v) { return wave_sum(v); }
 
 // [rows, cols] with a unit inner stride; the row pitch is stride[0]. [rows, cols] of any inner
 // stride (the few f32 coefficients a row of mhc_mix writes).
-bool mhc_mat(const RadTensor& t, uint32_t dt, long rows, long cols) {
+bool mhc_mat(const RadTensor& t, uint32_t dt, int64_t rows, int64_t cols) {
     return t.data && t.dtype == dt && t.rank == 2 && t.shape[0] == rows && t.shape[1] == cols &&
            t.stride[1] == 1 && t.stride[0] >= cols;
 }
-bool mhc_mat_s(const RadTensor& t, uint32_t dt, long rows, long cols) {
+bool mhc_mat_s(const RadTensor& t, uint32_t dt, int64_t rows, int64_t cols) {
     return t.data && t.dtype == dt && t.rank == 2 && t.shape[0] == rows && t.shape[1] == cols;
 }
-unsigned mhc_grid_rows(long rows) { return (unsigned)(rows < 65535 ? rows : 65535); }
+unsigned mhc_grid_rows(int64_t rows) { return (unsigned)(rows < 65535 ? rows : 65535); }
 
 /* ==================================================================== mhc_mix
  * The mHC projection, gates and Sinkhorn mixing: 1024-column chunk partials in scratch (a wave
@@ -100,22 +100,22 @@ constexpr int kMixCols = 1024;
 
 struct MixOut {
     const float* scale;
-    long sst;
+    int64_t sst;
     const float* base;
-    long bst;
+    int64_t bst;
     float* pre;
-    long prp, prs;
+    int64_t prp, prs;
     float* post;
-    long pop, pos;
+    int64_t pop, pos;
     float* comb;
-    long cp, cs;
+    int64_t cp, cs;
     int width, iters;
     float eps, heps;
 };
 
 template <int HC, int R>
-__device__ __forceinline__ void mix_chunk(const uint16_t* h, long hp, const float* fn, long fp,
-                                          int width, long r0, int nr, int chunk, int lane,
+__device__ __forceinline__ void mix_chunk(const uint16_t* h, int64_t hp, const float* fn, int64_t fp,
+                                          int width, int64_t r0, int nr, int chunk, int lane,
                                           float (&acc)[HC * (HC + 2) + 1][R]) {
     constexpr int MIX = HC * (HC + 2);
 #pragma unroll
@@ -131,7 +131,7 @@ __device__ __forceinline__ void mix_chunk(const uint16_t* h, long hp, const floa
         for (int r = 0; r < R; ++r) v[r] = in && r < nr ? mhc_bf(h[(r0 + r) * hp + col]) : 0.0f;
 #pragma unroll
         for (int j = 0; j < MIX; ++j) {
-            const float w = in ? fn[(long)j * fp + col] : 0.0f;
+            const float w = in ? fn[(int64_t)j * fp + col] : 0.0f;
 #pragma unroll
             for (int r = 0; r < R; ++r) acc[j][r] += v[r] * w;
         }
@@ -154,12 +154,12 @@ __device__ __forceinline__ MixPre<HC> mix_pre(int lane, const MixOut& o) {
     p.s1 = o.scale[o.sst];
     p.s2 = o.scale[2 * o.sst];
     const int jl = lane < HC ? lane : 0;
-    p.bpre = o.base[(long)jl * o.bst];
-    p.bpost = o.base[(long)(HC + jl) * o.bst];
+    p.bpre = o.base[(int64_t)jl * o.bst];
+    p.bpost = o.base[(int64_t)(HC + jl) * o.bst];
 #pragma unroll
     for (int u = 0; u < NE; ++u) {
         const int e = lane + 32 * u;
-        p.bc[u] = o.base[(long)(2 * HC + (e < NN ? e : 0)) * o.bst];
+        p.bc[u] = o.base[(int64_t)(2 * HC + (e < NN ? e : 0)) * o.bst];
     }
     return p;
 }
@@ -168,7 +168,7 @@ __device__ __forceinline__ MixPre<HC> mix_pre(int lane, const MixOut& o) {
 // owns one. Every lane must enter: the gathers are shuffles.
 template <int HC>
 __device__ __forceinline__ void mix_finish(const float (&d)[(HC * (HC + 2) + 32) / 32], int lane,
-                                           long row, const MixOut& o, const MixPre<HC>& pr) {
+                                           int64_t row, const MixOut& o, const MixPre<HC>& pr) {
     constexpr int MIX = HC * (HC + 2), Q = (MIX + 32) / 32, NN = HC * HC, NE = (NN + 31) / 32;
     const float sq = __shfl(d[MIX / 32], MIX % 32, 32);
     const float inv = 1.0f / sqrtf(sq / (float)o.width + o.eps);
@@ -263,7 +263,7 @@ __device__ __forceinline__ void mix_finish(const float (&d)[(HC * (HC + 2) + 32)
 #pragma unroll
     for (int u = 0; u < NE; ++u) {
         const int e = lane + 32 * u;
-        if (e < NN) o.comb[row * o.cp + (long)e * o.cs] = c[u];
+        if (e < NN) o.comb[row * o.cp + (int64_t)e * o.cs] = c[u];
     }
 }
 
@@ -276,9 +276,9 @@ __device__ __forceinline__ void mix_finish(const float (&d)[(HC * (HC + 2) + 32)
 constexpr int kMixSteps = 8;
 
 template <int HC, int R, int WV, int TS>
-__global__ __launch_bounds__(32 * WV) void mix_split_kernel(const uint16_t* h, long hp,
-                                                            const float* fn, long fp, float* part,
-                                                            int width, int chunks, long rows) {
+__global__ __launch_bounds__(32 * WV) void mix_split_kernel(const uint16_t* h, int64_t hp,
+                                                            const float* fn, int64_t fp, float* part,
+                                                            int width, int chunks, int64_t rows) {
     constexpr int MIX = HC * (HC + 2), S = MIX + 1, JW = (MIX + WV - 1) / WV;
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, chunk = blockIdx.x;
     const int c0 = chunk * kMixCols;
@@ -286,10 +286,10 @@ __global__ __launch_bounds__(32 * WV) void mix_split_kernel(const uint16_t* h, l
 #pragma unroll
     for (int q = 0; q < JW; ++q) {
         const int j = wave + WV * q;
-        wr[q] = fn + (long)(j < MIX ? j : 0) * fp;
+        wr[q] = fn + (int64_t)(j < MIX ? j : 0) * fp;
     }
-    for (long g = blockIdx.y; g * R < rows; g += gridDim.y) {
-        const long r0 = g * R;
+    for (int64_t g = blockIdx.y; g * R < rows; g += gridDim.y) {
+        const int64_t r0 = g * R;
         const int nr = (int)(rows - r0 < R ? rows - r0 : R);
         const uint16_t* hr[R];
 #pragma unroll
@@ -354,10 +354,10 @@ __global__ __launch_bounds__(32 * WV) void mix_split_kernel(const uint16_t* h, l
 }
 
 template <int HC>
-__device__ __forceinline__ void mix_finish_run(const float* part, int chunks, MixOut o, long rows) {
+__device__ __forceinline__ void mix_finish_run(const float* part, int chunks, MixOut o, int64_t rows) {
     constexpr int MIX = HC * (HC + 2), Q = (MIX + 32) / 32, CU = 32;
     const int lane = threadIdx.x & 31;
-    const long row = (long)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int64_t row = (int64_t)blockIdx.x * 4 + (threadIdx.x >> 5);
     if (row >= rows) return;
     const MixPre<HC> pr = mix_pre<HC>(lane, o);
     const bool vec = (chunks & 3) == 0 && ((uintptr_t)part & 15) == 0;
@@ -397,17 +397,17 @@ __device__ __forceinline__ void mix_finish_run(const float* part, int chunks, Mi
 }
 template <int HC>
 __global__ __launch_bounds__(128) void mix_finish_kernel(const float* part, int chunks, MixOut o,
-                                                         long rows) {
+                                                         int64_t rows) {
     mix_finish_run<HC>(part, chunks, o, rows);
 }
 
 // Without scratch: one wave a row, the chunks in order, the same partials and the same sums.
 template <int HC>
-__device__ __forceinline__ void mix_fused_run(const uint16_t* h, long hp, const float* fn, long fp,
-                                              int chunks, MixOut o, long rows) {
+__device__ __forceinline__ void mix_fused_run(const uint16_t* h, int64_t hp, const float* fn, int64_t fp,
+                                              int chunks, MixOut o, int64_t rows) {
     constexpr int MIX = HC * (HC + 2), Q = (MIX + 32) / 32;
     const int lane = threadIdx.x & 31;
-    const long row = (long)blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int64_t row = (int64_t)blockIdx.x * 4 + (threadIdx.x >> 5);
     if (row >= rows) return;
     const MixPre<HC> pr = mix_pre<HC>(lane, o);
     float tot[MIX + 1];
@@ -430,18 +430,18 @@ __device__ __forceinline__ void mix_fused_run(const uint16_t* h, long hp, const 
     mix_finish<HC>(d, lane, row, o, pr);
 }
 template <int HC>
-__global__ __launch_bounds__(128) void mix_fused_kernel(const uint16_t* h, long hp, const float* fn,
-                                                        long fp, int chunks, MixOut o, long rows) {
+__global__ __launch_bounds__(128) void mix_fused_kernel(const uint16_t* h, int64_t hp, const float* fn,
+                                                        int64_t fp, int chunks, MixOut o, int64_t rows) {
     mix_fused_run<HC>(h, hp, fn, fp, chunks, o, rows);
 }
 
-long mix_chunks(long width) { return (width + kMixCols - 1) / kMixCols; }
+int64_t mix_chunks(int64_t width) { return (width + kMixCols - 1) / kMixCols; }
 
 template <int HC>
-int mix_emit(RadStream stream, const RadTensor& h, const RadTensor& fn, const MixOut& o, long rows,
+int mix_emit(RadStream stream, const RadTensor& h, const RadTensor& fn, const MixOut& o, int64_t rows,
              void* scratch, int64_t scratch_bytes) {
     constexpr int MIX = HC * (HC + 2);
-    const long chunks = mix_chunks(o.width);
+    const int64_t chunks = mix_chunks(o.width);
     const int64_t need = (int64_t)rows * chunks * (MIX + 1) * (int64_t)sizeof(float);
     const unsigned fin = (unsigned)((rows + 3) / 4);
     if (scratch && scratch_bytes >= need) {
@@ -455,8 +455,8 @@ int mix_emit(RadStream stream, const RadTensor& h, const RadTensor& fn, const Mi
     do {                                                                                       \
         mix_split_kernel<HC, RS, 8, TS>                                                       \
             <<<dim3((unsigned)chunks, mhc_grid_rows((rows + (RS) - 1) / (RS))), dim3(256),    \
-              0, (hipStream_t)stream>>>((const uint16_t*)h.data, (long)h.stride[0],           \
-                                        (const float*)fn.data, (long)fn.stride[0], part,      \
+              0, (hipStream_t)stream>>>((const uint16_t*)h.data, (int64_t)h.stride[0],           \
+                                        (const float*)fn.data, (int64_t)fn.stride[0], part,      \
                                         o.width, (int)chunks, rows);                           \
         if (hipGetLastError() != hipSuccess) rc = RAD_E_DEVICE;                                \
     } while (0)
@@ -470,32 +470,32 @@ int mix_emit(RadStream stream, const RadTensor& h, const RadTensor& fn, const Mi
         return RAD_OK;
     }
     MHC_EMIT(stream, (mix_fused_kernel<HC>), dim3(fin), dim3(128),
-             (const uint16_t*)h.data, (long)h.stride[0], (const float*)fn.data,
-             (long)fn.stride[0], (int)chunks, o, rows);
+             (const uint16_t*)h.data, (int64_t)h.stride[0], (const float*)fn.data,
+             (int64_t)fn.stride[0], (int)chunks, o, rows);
     return RAD_OK;
 }
 
-bool mix_params(const RadArgs* a, long* n, long* hc, long* iters, float* eps, float* heps) {
-    *n = (long)r3d_geti_or(a, "n", 0);
-    *hc = (long)r3d_geti_or(a, "hc", 0);
-    *iters = (long)r3d_geti_or(a, "iterations", 0);
+bool mix_params(const RadArgs* a, int64_t* n, int64_t* hc, int64_t* iters, float* eps, float* heps) {
+    *n = (int64_t)r3d_geti_or(a, "n", 0);
+    *hc = (int64_t)r3d_geti_or(a, "hc", 0);
+    *iters = (int64_t)r3d_geti_or(a, "iterations", 0);
     *eps = (float)r3d_getf(a, "eps", 0);
     *heps = (float)r3d_getf(a, "hc_eps", 0);
     return *n > 0 && *hc >= 2 && *hc <= 8 && *iters >= 1 && *iters <= 256 &&
-           *hc * *n <= (1L << 30) && std::isfinite(*eps) && std::isfinite(*heps) && *eps > 0 &&
+           *hc * *n <= (1LL << 30) && std::isfinite(*eps) && std::isfinite(*heps) && *eps > 0 &&
            *heps >= 0;
 }
 
 int mhc_mix_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 7) return RAD_E_INVAL;
-    long n, hc, iters;
+    int64_t n, hc, iters;
     float eps, heps;
     if (!mix_params(a, &n, &hc, &iters, &eps, &heps)) return R3D_NO(RAD_E_SHAPE);
     const RadTensor &h = a->t[0], &fn = a->t[1], &sc = a->t[2], &bs = a->t[3];
     const RadTensor &pre = a->t[4], &post = a->t[5], &comb = a->t[6];
-    const long width = hc * n, mix = hc * (hc + 2);
+    const int64_t width = hc * n, mix = hc * (hc + 2);
     if (h.rank != 2 || h.shape[0] < 1) return R3D_NO(RAD_E_SHAPE);
-    const long rows = h.shape[0];
+    const int64_t rows = h.shape[0];
     if (h.dtype != RAD_BF16 || fn.dtype != RAD_F32 || sc.dtype != RAD_F32 || bs.dtype != RAD_F32 ||
         pre.dtype != RAD_F32 || post.dtype != RAD_F32 || comb.dtype != RAD_F32)
         return R3D_NO(RAD_E_DTYPE);
@@ -506,18 +506,18 @@ int mhc_mix_body(const RadArgs* a, RadStream stream) {
         return R3D_NO(RAD_E_SHAPE);
     MixOut o;
     o.scale = (const float*)sc.data;
-    o.sst = (long)sc.stride[0];
+    o.sst = (int64_t)sc.stride[0];
     o.base = (const float*)bs.data;
-    o.bst = (long)bs.stride[0];
+    o.bst = (int64_t)bs.stride[0];
     o.pre = (float*)pre.data;
-    o.prp = (long)pre.stride[0];
-    o.prs = (long)pre.stride[1];
+    o.prp = (int64_t)pre.stride[0];
+    o.prs = (int64_t)pre.stride[1];
     o.post = (float*)post.data;
-    o.pop = (long)post.stride[0];
-    o.pos = (long)post.stride[1];
+    o.pop = (int64_t)post.stride[0];
+    o.pos = (int64_t)post.stride[1];
     o.comb = (float*)comb.data;
-    o.cp = (long)comb.stride[0];
-    o.cs = (long)comb.stride[1];
+    o.cp = (int64_t)comb.stride[0];
+    o.cs = (int64_t)comb.stride[1];
     o.width = (int)width;
     o.iters = (int)iters;
     o.eps = eps;
@@ -537,34 +537,34 @@ int mhc_mix_body(const RadArgs* a, RadStream stream) {
 /* ==================================================================== mhc_collapse
  * One column a thread (eight with 16-byte rows), the streams summed from zero in order. */
 
-__device__ __forceinline__ void collapse_run(const uint16_t* h, long hp, const float* pre, long pp,
-                                             long ps, uint16_t* x, long xp, int n,
-                                             int hc, long rows) {
+__device__ __forceinline__ void collapse_run(const uint16_t* h, int64_t hp, const float* pre, int64_t pp,
+                                             int64_t ps, uint16_t* x, int64_t xp, int n,
+                                             int hc, int64_t rows) {
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i >= n) return;
-    for (long r = blockIdx.y; r < rows; r += gridDim.y) {
+    for (int64_t r = blockIdx.y; r < rows; r += gridDim.y) {
         float v = 0;
-        for (int j = 0; j < hc; ++j) v += pre[r * pp + j * ps] * mhc_bf(h[r * hp + (long)j * n + i]);
+        for (int j = 0; j < hc; ++j) v += pre[r * pp + j * ps] * mhc_bf(h[r * hp + (int64_t)j * n + i]);
         x[r * xp + i] = mhc_bf16(v);
     }
 }
-__global__ __launch_bounds__(256) void collapse_kernel(const uint16_t* h, long hp,
-                                                       const float* pre, long pp, long ps,
-                                                       uint16_t* x, long xp, int n,
-                                                       int hc, long rows) {
+__global__ __launch_bounds__(256) void collapse_kernel(const uint16_t* h, int64_t hp,
+                                                       const float* pre, int64_t pp, int64_t ps,
+                                                       uint16_t* x, int64_t xp, int n,
+                                                       int hc, int64_t rows) {
     collapse_run(h, hp, pre, pp, ps, x, xp, n, hc, rows);
 }
 
-__device__ __forceinline__ void collapse_vec_run(const uint16_t* h, long hp, const float* pre,
-                                                 long pp, long ps, uint16_t* x, long xp, int n,
-                                                 int hc, long rows) {
+__device__ __forceinline__ void collapse_vec_run(const uint16_t* h, int64_t hp, const float* pre,
+                                                 int64_t pp, int64_t ps, uint16_t* x, int64_t xp, int n,
+                                                 int hc, int64_t rows) {
     const int i = (blockIdx.x * 256 + threadIdx.x) * 8;
     if (i >= n) return;
-    for (long r = blockIdx.y; r < rows; r += gridDim.y) {
+    for (int64_t r = blockIdx.y; r < rows; r += gridDim.y) {
         float v[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
         for (int j = 0; j < hc; ++j) {
             const float pj = pre[r * pp + j * ps];
-            const uint4 q = *reinterpret_cast<const uint4*>(h + r * hp + (long)j * n + i);
+            const uint4 q = *reinterpret_cast<const uint4*>(h + r * hp + (int64_t)j * n + i);
             const uint32_t w[4] = { q.x, q.y, q.z, q.w };
 #pragma unroll
             for (int e = 0; e < 8; ++e) v[e] += pj * mhc_bf((uint16_t)(w[e >> 1] >> (16 * (e & 1))));
@@ -576,20 +576,20 @@ __device__ __forceinline__ void collapse_vec_run(const uint16_t* h, long hp, con
         *reinterpret_cast<uint4*>(x + r * xp + i) = uint4{ o[0], o[1], o[2], o[3] };
     }
 }
-__global__ __launch_bounds__(256) void collapse_vec_kernel(const uint16_t* h, long hp,
-                                                           const float* pre, long pp, long ps,
-                                                           uint16_t* x, long xp, int n,
-                                                           int hc, long rows) {
+__global__ __launch_bounds__(256) void collapse_vec_kernel(const uint16_t* h, int64_t hp,
+                                                           const float* pre, int64_t pp, int64_t ps,
+                                                           uint16_t* x, int64_t xp, int n,
+                                                           int hc, int64_t rows) {
     collapse_vec_run(h, hp, pre, pp, ps, x, xp, n, hc, rows);
 }
 
 int mhc_collapse_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 3) return RAD_E_INVAL;
-    const long n = (long)r3d_geti_or(a, "n", 0), hc = (long)r3d_geti_or(a, "hc", 0);
+    const int64_t n = (int64_t)r3d_geti_or(a, "n", 0), hc = (int64_t)r3d_geti_or(a, "hc", 0);
     if (n <= 0 || hc < 2 || hc > 8 || hc * n > INT_MAX) return R3D_NO(RAD_E_SHAPE);
     const RadTensor &h = a->t[0], &pre = a->t[1], &x = a->t[2];
     if (h.rank != 2 || h.shape[0] < 1) return R3D_NO(RAD_E_SHAPE);
-    const long rows = h.shape[0];
+    const int64_t rows = h.shape[0];
     if (h.dtype != RAD_BF16 || pre.dtype != RAD_F32 || x.dtype != RAD_BF16)
         return R3D_NO(RAD_E_DTYPE);
     if (!mhc_mat(h, RAD_BF16, rows, hc * n) || !mhc_mat_s(pre, RAD_F32, rows, hc) ||
@@ -601,15 +601,15 @@ int mhc_collapse_body(const RadArgs* a, RadStream stream) {
     if (n % 8 == 0 && al16(h) && al16(x))
         MHC_EMIT(stream, collapse_vec_kernel,
                  dim3((unsigned)((n / 8 + 255) / 256), mhc_grid_rows(rows)), dim3(256),
-                 (const uint16_t*)h.data, (long)h.stride[0], (const float*)pre.data,
-                 (long)pre.stride[0], (long)pre.stride[1], (uint16_t*)x.data,
-                 (long)x.stride[0], (int)n, (int)hc, rows);
+                 (const uint16_t*)h.data, (int64_t)h.stride[0], (const float*)pre.data,
+                 (int64_t)pre.stride[0], (int64_t)pre.stride[1], (uint16_t*)x.data,
+                 (int64_t)x.stride[0], (int)n, (int)hc, rows);
     else
         MHC_EMIT(stream, collapse_kernel,
                  dim3((unsigned)((n + 255) / 256), mhc_grid_rows(rows)), dim3(256),
-                 (const uint16_t*)h.data, (long)h.stride[0], (const float*)pre.data,
-                 (long)pre.stride[0], (long)pre.stride[1], (uint16_t*)x.data,
-                 (long)x.stride[0], (int)n, (int)hc, rows);
+                 (const uint16_t*)h.data, (int64_t)h.stride[0], (const float*)pre.data,
+                 (int64_t)pre.stride[0], (int64_t)pre.stride[1], (uint16_t*)x.data,
+                 (int64_t)x.stride[0], (int)n, (int)hc, rows);
     return RAD_OK;
 }
 
@@ -641,8 +641,8 @@ __device__ __forceinline__ float fz_block_sum(float v, float* lds) {
  * (n <= kFzCols * THR) the collapsed values and gains stay in registers across the barrier, else
  * the second pass re-reads what this thread stored. HCM: streams loaded a column (4 or 8). */
 template <bool WF32, uint32_t THR, int HCM>
-__device__ __forceinline__ void collapse_norm_run(const uint16_t* __restrict__ h, long hp,
-                                                  const float* __restrict__ pre, long pp, long pst,
+__device__ __forceinline__ void collapse_norm_run(const uint16_t* __restrict__ h, int64_t hp,
+                                                  const float* __restrict__ pre, int64_t pp, int64_t pst,
                                                   uint16_t* __restrict__ x, uint32_t x_ld,
                                                   const void* __restrict__ w,
                                                   uint16_t* __restrict__ y, uint32_t y_ld,
@@ -651,12 +651,12 @@ __device__ __forceinline__ void collapse_norm_run(const uint16_t* __restrict__ h
     __shared__ float lds[THR / kFzWave];
     const uint32_t m = blockIdx.x;
     if (m >= M) return;
-    const uint16_t* __restrict__ hr = h + (long)m * hp;
-    const float* __restrict__ pr = pre + (long)m * pp;
+    const uint16_t* __restrict__ hr = h + (int64_t)m * hp;
+    const float* __restrict__ pr = pre + (int64_t)m * pp;
     uint16_t* __restrict__ xr = x + (size_t)m * x_ld;
     float pj[HCM];
 #pragma unroll
-    for (int j = 0; j < HCM; ++j) pj[j] = pr[(long)(j < hc ? j : hc - 1) * pst];
+    for (int j = 0; j < HCM; ++j) pj[j] = pr[(int64_t)(j < hc ? j : hc - 1) * pst];
     const bool one = n <= (uint32_t)kFzCols * THR;
     float xv[kFzCols], gv[kFzCols];
     float ss = 0.0f;
@@ -667,7 +667,7 @@ __device__ __forceinline__ void collapse_norm_run(const uint16_t* __restrict__ h
         for (int c = 0; c < kFzCols; ++c) {
             const uint32_t i = min(i0 + (uint32_t)c * THR, n - 1);
 #pragma unroll
-            for (int j = 0; j < HCM; ++j) hv[c][j] = hr[(long)(j < hc ? j : hc - 1) * n + i];
+            for (int j = 0; j < HCM; ++j) hv[c][j] = hr[(int64_t)(j < hc ? j : hc - 1) * n + i];
             gv[c] = WF32 ? ((const float*)w)[i] : mhc_bf16_to_f32(((const uint16_t*)w)[i]);
         }
 #pragma unroll
@@ -713,9 +713,9 @@ __device__ __forceinline__ void collapse_norm_run(const uint16_t* __restrict__ h
     }
 }
 template <bool WF32, uint32_t THR, int HCM>
-__global__ __launch_bounds__(THR) void collapse_norm_kernel(const uint16_t* __restrict__ h, long hp,
-                                                            const float* __restrict__ pre, long pp,
-                                                            long pst, uint16_t* __restrict__ x,
+__global__ __launch_bounds__(THR) void collapse_norm_kernel(const uint16_t* __restrict__ h, int64_t hp,
+                                                            const float* __restrict__ pre, int64_t pp,
+                                                            int64_t pst, uint16_t* __restrict__ x,
                                                             uint32_t x_ld,
                                                             const void* __restrict__ w,
                                                             uint16_t* __restrict__ y, uint32_t y_ld,
@@ -731,27 +731,27 @@ __global__ __launch_bounds__(THR) void collapse_norm_kernel(const uint16_t* __re
  * stored values; the norm is collapse_norm_kernel's. */
 template <bool WF32, uint32_t THR, int HCM>
 __device__ __forceinline__ void post_collapse_norm_run(
-    const uint16_t* __restrict__ xin, long xp, const uint16_t* __restrict__ h, long hp,
-    const float* __restrict__ post, long ptp, const float* __restrict__ comb, long cbp,
-    uint16_t* __restrict__ out, long op, const float* __restrict__ pre, long pp, long pst,
+    const uint16_t* __restrict__ xin, int64_t xp, const uint16_t* __restrict__ h, int64_t hp,
+    const float* __restrict__ post, int64_t ptp, const float* __restrict__ comb, int64_t cbp,
+    uint16_t* __restrict__ out, int64_t op, const float* __restrict__ pre, int64_t pp, int64_t pst,
     uint16_t* __restrict__ x, uint32_t x_ld, const void* __restrict__ w, uint16_t* __restrict__ y,
     uint32_t y_ld, uint32_t n, int hc, float eps, float wadd, float mult, uint32_t M) {
     __shared__ float lds[THR / kFzWave];
     const uint32_t m = blockIdx.x;
     if (m >= M) return;
-    const uint16_t* __restrict__ xir = xin + (long)m * xp;
-    const uint16_t* __restrict__ hr = h + (long)m * hp;
-    uint16_t* __restrict__ orow = out + (long)m * op;
-    const float* __restrict__ pr = pre + (long)m * pp;
+    const uint16_t* __restrict__ xir = xin + (int64_t)m * xp;
+    const uint16_t* __restrict__ hr = h + (int64_t)m * hp;
+    uint16_t* __restrict__ orow = out + (int64_t)m * op;
+    const float* __restrict__ pr = pre + (int64_t)m * pp;
     uint16_t* __restrict__ xr = x + (size_t)m * x_ld;
     float pj[HCM], pk[HCM], cb[HCM][HCM];
 #pragma unroll
     for (int k = 0; k < HCM; ++k) {
         const int kk = k < hc ? k : hc - 1;
-        pj[k] = pr[(long)kk * pst];
-        pk[k] = post[(long)m * ptp + kk];
+        pj[k] = pr[(int64_t)kk * pst];
+        pk[k] = post[(int64_t)m * ptp + kk];
 #pragma unroll
-        for (int j = 0; j < HCM; ++j) cb[j][k] = comb[(long)m * cbp + (j < hc ? j : hc - 1) * hc + kk];
+        for (int j = 0; j < HCM; ++j) cb[j][k] = comb[(int64_t)m * cbp + (j < hc ? j : hc - 1) * hc + kk];
     }
     const bool one = n <= (uint32_t)kFzCols * THR;
     float xv[kFzCols], gv[kFzCols];
@@ -763,7 +763,7 @@ __device__ __forceinline__ void post_collapse_norm_run(
         for (int c = 0; c < kFzCols; ++c) {
             const uint32_t i = min(i0 + (uint32_t)c * THR, n - 1);
 #pragma unroll
-            for (int j = 0; j < HCM; ++j) hv[c][j] = hr[(long)(j < hc ? j : hc - 1) * n + i];
+            for (int j = 0; j < HCM; ++j) hv[c][j] = hr[(int64_t)(j < hc ? j : hc - 1) * n + i];
             xi[c] = xir[i];
             gv[c] = WF32 ? ((const float*)w)[i] : mhc_bf16_to_f32(((const uint16_t*)w)[i]);
         }
@@ -780,7 +780,7 @@ __device__ __forceinline__ void post_collapse_norm_run(
                     if (j < hc) u += cb[j][k] * mhc_bf16_to_f32((uint16_t)hv[c][j]);
                 u += pk[k] * mhc_bf16_to_f32((uint16_t)xi[c]);
                 const uint16_t o = mhc_f32_to_bf16(u);
-                if (i < n) orow[(long)k * n + i] = o;
+                if (i < n) orow[(int64_t)k * n + i] = o;
                 v += pj[k] * mhc_bf(o);
             }
             const uint16_t b = mhc_bf16(v);
@@ -820,9 +820,9 @@ __device__ __forceinline__ void post_collapse_norm_run(
 }
 template <bool WF32, uint32_t THR, int HCM>
 __global__ __launch_bounds__(THR) void post_collapse_norm_kernel(
-    const uint16_t* __restrict__ xin, long xp, const uint16_t* __restrict__ h, long hp,
-    const float* __restrict__ post, long ptp, const float* __restrict__ comb, long cbp,
-    uint16_t* __restrict__ out, long op, const float* __restrict__ pre, long pp, long pst,
+    const uint16_t* __restrict__ xin, int64_t xp, const uint16_t* __restrict__ h, int64_t hp,
+    const float* __restrict__ post, int64_t ptp, const float* __restrict__ comb, int64_t cbp,
+    uint16_t* __restrict__ out, int64_t op, const float* __restrict__ pre, int64_t pp, int64_t pst,
     uint16_t* __restrict__ x, uint32_t x_ld, const void* __restrict__ w, uint16_t* __restrict__ y,
     uint32_t y_ld, uint32_t n, int hc, float eps, float wadd, float mult, uint32_t M) {
     post_collapse_norm_run<WF32, THR, HCM>(xin, xp, h, hp, post, ptp, comb, cbp, out, op, pre, pp,
@@ -832,12 +832,12 @@ __global__ __launch_bounds__(THR) void post_collapse_norm_kernel(
 // h [M, hc*n], pre [M, hc] f32, x [M, n] (the collapsed row, stored), w, y (rows as rmsnorm).
 int collapse_norm_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 5) return RAD_E_INVAL;
-    const long n = (long)r3d_geti_or(a, "n", 0), hc = (long)r3d_geti_or(a, "hc", 0);
+    const int64_t n = (int64_t)r3d_geti_or(a, "n", 0), hc = (int64_t)r3d_geti_or(a, "hc", 0);
     if (n <= 0 || hc < 2 || hc > 8 || hc * n > INT_MAX) return R3D_NO(RAD_E_SHAPE);
     const RadTensor &h = a->t[0], &pre = a->t[1], &x = a->t[2], &w = a->t[3], &y = a->t[4];
     if (!w.data || !y.data) return R3D_NO(RAD_E_INVAL);
     if (h.rank != 2 || h.shape[0] < 1) return R3D_NO(RAD_E_SHAPE);
-    const long rows = h.shape[0];
+    const int64_t rows = h.shape[0];
     if (h.dtype != RAD_BF16 || pre.dtype != RAD_F32 || x.dtype != RAD_BF16 || y.dtype != RAD_BF16)
         return R3D_NO(RAD_E_DTYPE);
     if (!mhc_mat(h, RAD_BF16, rows, hc * n) || !mhc_mat_s(pre, RAD_F32, rows, hc) ||
@@ -856,8 +856,8 @@ int collapse_norm_body(const RadArgs* a, RadStream stream) {
 #define FZ_CN(WF, T, HM)                                                                        \
     MHC_EMIT(stream, (collapse_norm_kernel<WF, T, HM>),                                        \
              dim3(r3d_mhc_cliff_rows((uint32_t)rows, 1, T / kFzWave)), dim3(T),                    \
-             (const uint16_t*)h.data, (long)h.stride[0], (const float*)pre.data,                \
-             (long)pre.stride[0], (long)pre.stride[1], (uint16_t*)x.data,                       \
+             (const uint16_t*)h.data, (int64_t)h.stride[0], (const float*)pre.data,                \
+             (int64_t)pre.stride[0], (int64_t)pre.stride[1], (uint16_t*)x.data,                       \
              (uint32_t)x.stride[0], (const void*)w.data, (uint16_t*)y.data, (uint32_t)y_ld,     \
              (uint32_t)n, (int)hc, eps, wadd, mult, (uint32_t)rows)
 #define FZ_CN_T(WF, HM)                                                                        \
@@ -879,13 +879,13 @@ int collapse_norm_body(const RadArgs* a, RadStream stream) {
  * checks: n <= 16384, out not h); pre, xc, w, y as mhc_collapse_rmsnorm. */
 int post_collapse_norm_body(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 9) return RAD_E_INVAL;
-    const long n = (long)r3d_geti_or(a, "n", 0), hc = (long)r3d_geti_or(a, "hc", 0);
+    const int64_t n = (int64_t)r3d_geti_or(a, "n", 0), hc = (int64_t)r3d_geti_or(a, "hc", 0);
     if (n <= 0 || n > 16384 || hc < 2 || hc > 8) return R3D_NO(RAD_E_SHAPE);
     const RadTensor &xi = a->t[0], &h = a->t[1], &po = a->t[2], &cb = a->t[3], &o = a->t[4];
     const RadTensor &pre = a->t[5], &x = a->t[6], &w = a->t[7], &y = a->t[8];
     if (!w.data || !y.data) return R3D_NO(RAD_E_INVAL);
     if (xi.rank != 2 || xi.shape[0] < 1 || xi.shape[0] > 65535) return R3D_NO(RAD_E_SHAPE);
-    const long rows = xi.shape[0];
+    const int64_t rows = xi.shape[0];
     if (xi.dtype != RAD_BF16 || h.dtype != RAD_BF16 || po.dtype != RAD_F32 || cb.dtype != RAD_F32 ||
         o.dtype != RAD_BF16 || pre.dtype != RAD_F32 || x.dtype != RAD_BF16 || y.dtype != RAD_BF16)
         return R3D_NO(RAD_E_DTYPE);
@@ -907,10 +907,10 @@ int post_collapse_norm_body(const RadArgs* a, RadStream stream) {
 #define FZ_PCN(WF, T, HM)                                                                       \
     MHC_EMIT(stream, (post_collapse_norm_kernel<WF, T, HM>),                                   \
              dim3(r3d_mhc_cliff_rows((uint32_t)rows, 1, T / kFzWave)), dim3(T),                    \
-             (const uint16_t*)xi.data, (long)xi.stride[0], (const uint16_t*)h.data,             \
-             (long)h.stride[0], (const float*)po.data, (long)po.stride[0],                      \
-             (const float*)cb.data, (long)cb.stride[0], (uint16_t*)o.data, (long)o.stride[0],   \
-             (const float*)pre.data, (long)pre.stride[0], (long)pre.stride[1],                  \
+             (const uint16_t*)xi.data, (int64_t)xi.stride[0], (const uint16_t*)h.data,             \
+             (int64_t)h.stride[0], (const float*)po.data, (int64_t)po.stride[0],                      \
+             (const float*)cb.data, (int64_t)cb.stride[0], (uint16_t*)o.data, (int64_t)o.stride[0],   \
+             (const float*)pre.data, (int64_t)pre.stride[0], (int64_t)pre.stride[1],                  \
              (uint16_t*)x.data, (uint32_t)x.stride[0], (const void*)w.data, (uint16_t*)y.data,  \
              (uint32_t)y_ld, (uint32_t)n, (int)hc, eps, wadd, mult, (uint32_t)rows)
 #define FZ_PCN_T(WF, HM)                                                                       \
@@ -936,7 +936,7 @@ extern "C" int64_t r3d_rad_mhc_mix_scratch(const RadArgs* a) {
     const long long M = r3d_geti_or(a, "M", 0), n = r3d_geti_or(a, "n", 0);
     const long long hc = r3d_geti_or(a, "hc", 0);
     if (M < 1 || n < 1 || hc < 2 || hc > 8 || hc * n > (1LL << 30)) return 0;
-    return (int64_t)(M * mix_chunks((long)(hc * n)) * (hc * (hc + 2) + 1) * (long long)sizeof(float));
+    return (int64_t)(M * mix_chunks((int64_t)(hc * n)) * (hc * (hc + 2) + 1) * (long long)sizeof(float));
 }
 extern "C" int r3d_rad_mhc_collapse(const RadArgs* a, RadStream s) { return mhc_collapse_body(a, s); }
 extern "C" int r3d_rad_mhc_collapse_rmsnorm(const RadArgs* a, RadStream s) {

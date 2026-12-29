@@ -292,6 +292,10 @@ rad_add_plugin(libr4d kernels
   GPU_TARGETS ${R4D_GPU_TARGETS}
   INCLUDES    ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(libr4d PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../kernelcommon)
+target_compile_definitions(libr4d PRIVATE RAD_HAVE_HIP=1)
+if(WIN32 AND RAD_HIP_RUNTIME)
+  target_link_libraries(libr4d PRIVATE ${RAD_HIP_RUNTIME})
+endif()
 if(R4D_HAVE_GGML)
   target_compile_definitions(libr4d PRIVATE R4D_HAVE_GGML=1)
   target_include_directories(libr4d PRIVATE ${R4D_GGML_DIR})
@@ -303,6 +307,9 @@ endif()
 add_executable(r4d_selftest ${CMAKE_CURRENT_SOURCE_DIR}/r4d_selftest.cpp)
 # Links the HIP runtime to allocate the device buffers it feeds the kernels.
 target_link_libraries(r4d_selftest PRIVATE radiance::abi ${CMAKE_DL_LIBS} ${RAD_HIP_RUNTIME})
+if(WIN32 AND TARGET radiance::win_compat)
+  target_link_libraries(r4d_selftest PRIVATE radiance::win_compat)
+endif()
 target_include_directories(r4d_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 set_target_properties(r4d_selftest PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 # Installed beside the tools, so the image can run the rows' own card checks without a build tree:

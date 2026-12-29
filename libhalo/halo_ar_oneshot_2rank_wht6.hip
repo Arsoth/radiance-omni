@@ -8,10 +8,10 @@
 #include "halo_ar_oneshot_2rank_wht6.h"
 #include <cstring>
 
-void halo_ar_oneshot_2rank_wht6(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
-                               long seq_ctrs, long loc_pack, long slot_stride_bytes,
-                               long scale_off_bytes, long inp, long out, long n_elem, long dtype,
-                               long stream, long nblocks, long nthreads, long drain, long acq) {
+void halo_ar_oneshot_2rank_wht6(int64_t peer_scratch, int64_t my_scratch, int64_t peer_flags, int64_t my_flags,
+                               int64_t seq_ctrs, int64_t loc_pack, int64_t slot_stride_bytes,
+                               int64_t scale_off_bytes, int64_t inp, int64_t out, int64_t n_elem, int64_t dtype,
+                               int64_t stream, int64_t nblocks, int64_t nthreads, int64_t drain, int64_t acq) {
   halo_ar_wht6_launch(peer_scratch, my_scratch, peer_flags, my_flags, seq_ctrs, loc_pack,
                      slot_stride_bytes, scale_off_bytes, inp, out, n_elem, dtype, stream, nblocks,
                      nthreads, drain, acq);
@@ -60,9 +60,9 @@ static constexpr int kWht6FusedCG = 8;
 // The rows block b's chunks of `ce` elements touch: [row_lo, row_lo + nrow).
 __device__ __forceinline__ void wht6_block_rows(int c0, int c1, int ce, int n_groups, int n,
                                                 int& row_lo, int& nrow) {
-  const long e0 = (long)c0 * ce;
-  long e1 = (long)c1 * ce;
-  if (e1 > (long)n_groups * GROUP) e1 = (long)n_groups * GROUP;
+  const int64_t e0 = (int64_t)c0 * ce;
+  int64_t e1 = (int64_t)c1 * ce;
+  if (e1 > (int64_t)n_groups * GROUP) e1 = (int64_t)n_groups * GROUP;
   row_lo = (int)(e0 / n);
   nrow = e1 > e0 ? (int)((e1 - 1) / n) - row_lo + 1 : 0;
 }
@@ -72,8 +72,8 @@ __global__ void halo_ar_hc_write_wht6_kernel(
     unsigned short* __restrict__ y, char* peer_scratch, const char* my_scratch, char* loc_pack,
     unsigned int* peer_flags, unsigned int* my_flags, unsigned int* seq_ctrs,
     const unsigned short* __restrict__ inj, unsigned short* __restrict__ h, int n, int hc,
-    long irow, long hrow, int n_groups, int n_chunks, long slot_stride_bytes,
-    long scale_off_bytes, int drain, int acq, unsigned int nbw, HaloArGather G, int rows_max,
+    int64_t irow, int64_t hrow, int n_groups, int n_chunks, int64_t slot_stride_bytes,
+    int64_t scale_off_bytes, int drain, int acq, unsigned int nbw, HaloArGather G, int rows_max,
     long long* gate, unsigned int* gate_ctr) {
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
   const int lane = tid & (WAVE - 1), wid = tid / WAVE, nwarp = nt / WAVE;
@@ -108,19 +108,19 @@ __global__ void halo_ar_hc_write_wht6_kernel(
       }
     }
     for (int x = tid; x < nrow * K; x += nt)
-      s_w[x] = bf2f(G.ew[(long)(row_lo + x / K) * G.ew_ld + x % K]);
+      s_w[x] = bf2f(G.ew[(int64_t)(row_lo + x / K) * G.ew_ld + x % K]);
     if (G.sh)
       for (int r = tid; r < nrow; r += nt) {
-        const float v0 = bf2f(G.sg[(long)(row_lo + r) * G.sg_ld]);
+        const float v0 = bf2f(G.sg[(int64_t)(row_lo + r) * G.sg_ld]);
         s_g[r] = G.sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
       }
     __syncthreads();
   }
 
-  const auto ld = [&](long off, float* v) {
+  const auto ld = [&](int64_t off, float* v) {
     int4 q;
     if (GATHER) {
-      const int row = (int)(off / n), i0 = (int)(off - (long)row * n);
+      const int row = (int)(off / n), i0 = (int)(off - (int64_t)row * n);
       q = halo_ar_gather_word<false>(G, nullptr, s_i, s_w, s_g, row, row - row_lo, i0);
     } else {
       q = *reinterpret_cast<const int4*>(y + off);
@@ -129,13 +129,13 @@ __global__ void halo_ar_hc_write_wht6_kernel(
 #pragma unroll
     for (int i = 0; i < EPL; ++i) v[i] = bf2f(e[i]);
   };
-  const auto st = [&](long off, const float* v) {
+  const auto st = [&](int64_t off, const float* v) {
     int4 q;
     __hip_bfloat16* e = reinterpret_cast<__hip_bfloat16*>(&q);
 #pragma unroll
     for (int i = 0; i < EPL; ++i) rd_from_f(v[i], e[i]);
     *reinterpret_cast<int4*>(y + off) = q;
-    const int row = (int)(off / n), i0 = (int)(off - (long)row * n);
+    const int row = (int)(off / n), i0 = (int)(off - (int64_t)row * n);
     halo_ar_hc_write_word(inj, h, row, i0, n, hc, irow, hrow,
                          reinterpret_cast<const unsigned short*>(&q));
   };
@@ -155,13 +155,13 @@ __global__ void halo_ar_hc_write_wht6_kernel(
     wht6_reduce_chunk<CG>(st, c, n_groups, lane, lig, gw, w.m_pay, w.m_sc, w.l_pay, w.l_sc);
 }
 
-int halo_ar_hc_write_wht6(long peer_scratch, long my_scratch, long peer_flags, long my_flags,
-                         long seq_ctrs, long loc_pack, long slot_stride_bytes,
-                         long scale_off_bytes, long y, long inj, long h, long M, long n, long hc,
-                         long irow, long hrow, long ye, long ew, long sorted, long sh, long sg,
-                         long ye_ld, long ew_ld, long sh_ld, long sg_ld, long top_k, long sig,
-                         long stream_i, long nblocks, long nthreads, long drain, long acq,
-                         long gate, long gate_ctr) {
+int halo_ar_hc_write_wht6(int64_t peer_scratch, int64_t my_scratch, int64_t peer_flags, int64_t my_flags,
+                         int64_t seq_ctrs, int64_t loc_pack, int64_t slot_stride_bytes,
+                         int64_t scale_off_bytes, int64_t y, int64_t inj, int64_t h, int64_t M, int64_t n, int64_t hc,
+                         int64_t irow, int64_t hrow, int64_t ye, int64_t ew, int64_t sorted, int64_t sh, int64_t sg,
+                         int64_t ye_ld, int64_t ew_ld, int64_t sh_ld, int64_t sg_ld, int64_t top_k, int64_t sig,
+                         int64_t stream_i, int64_t nblocks, int64_t nthreads, int64_t drain, int64_t acq,
+                         int64_t gate, int64_t gate_ctr) {
   hipStream_t st = (hipStream_t)stream_i;
   if (n <= 0 || M <= 0 || n % 8 || hc < 1 || hrow % 8) return -1;
   if ((M * n) % GROUP) return -1;
@@ -181,7 +181,7 @@ int halo_ar_hc_write_wht6(long peer_scratch, long my_scratch, long peer_flags, l
   size_t lds = 0;
   if (gather) {
     for (;;) {
-      const long cpb = (n_chunks + nb - 1) / nb;
+      const int64_t cpb = (n_chunks + nb - 1) / nb;
       rows_max = (int)((cpb * ce - 1) / n + 2);
       lds = (size_t)rows_max * (size_t)top_k * 8 + (size_t)rows_max * 4;
       if (lds <= kWht6TableBytes || nb >= n_chunks) break;

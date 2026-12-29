@@ -221,12 +221,12 @@ __device__ __forceinline__ void halo_gdp_update_body(GdpArgs g) {
   const int na = g.acc ? g.acc[s] : 1;
   const int rcol = g.verify && !g.anchor ? na - 1 : 0;
   if (rcol < 0 || rcol >= g.iw) return;
-  const int read = g.sidx[(long)s * g.is0 + (long)rcol * g.is1];
-  const int fac = g.anchor ? g.sidx[(long)s * g.is0 + 3L * g.is1] : -1;
-  unsigned short* o_head = g.o + (long)h * g.V;
+  const int read = g.sidx[(int64_t)s * g.is0 + (int64_t)rcol * g.is1];
+  const int fac = g.anchor ? g.sidx[(int64_t)s * g.is0 + 3LL * g.is1] : -1;
+  unsigned short* o_head = g.o + (int64_t)h * g.V;
   if (read < 0 || (g.anchor && fac < 0)) {
     if (part == 0)
-      for (int t = b0; t < e0; ++t) o_head[(long)t * g.op + e] = 0;
+      for (int t = b0; t < e0; ++t) o_head[(int64_t)t * g.op + e] = 0;
     return;
   }
   if (read >= g.slots || fac >= g.slots) return;
@@ -237,29 +237,29 @@ __device__ __forceinline__ void halo_gdp_update_body(GdpArgs g) {
   float S[32];
   const float neg_ea = -expf(g.alog[h]), dtb = g.dtb[h];
   for (int t = b0; t < e0; ++t) {
-    const unsigned short* v_base = g.v + (long)t * g.vp + (long)h * n * g.V;
-    const unsigned short* b_base = g.b + (long)t * g.bp + h * n;
+    const unsigned short* v_base = g.v + (int64_t)t * g.vp + (int64_t)h * n * g.V;
+    const unsigned short* b_base = g.b + (int64_t)t * g.bp + h * n;
     float vv[GMAXN], bt[GMAXN];
 #pragma unroll
     for (int j = 0; j < GMAXN; ++j) {
       vv[j] = j < n ? bf16w_lo(ldg_u16(v_base + j * g.V + e)) : 0.f;
       bt[j] = j < n ? gdp_sigmoidf(bf16w_lo(ldg_u16(b_base + j))) : 0.f;
     }
-    const float ax = bf16w_lo(ldg_u16(g.a + (long)t * g.ap + h));
+    const float ax = bf16w_lo(ldg_u16(g.a + (int64_t)t * g.ap + h));
     const int z0 = w, z1 = w + (UTHR / 32);
     uint2 kq0 = make_uint2(0u, 0u), kq1 = make_uint2(0u, 0u);
     if (z0 <= n) {
-      const unsigned short* src = z0 < n ? g.k + (long)t * g.kp + (long)(h * n + z0) * GKD
-                                         : g.q + (long)t * g.qp + (long)h * GKD;
+      const unsigned short* src = z0 < n ? g.k + (int64_t)t * g.kp + (int64_t)(h * n + z0) * GKD
+                                         : g.q + (int64_t)t * g.qp + (int64_t)h * GKD;
       kq0 = *(const uint2*)(src + lane * 4);
     }
     if (z1 <= n) {
-      const unsigned short* src = z1 < n ? g.k + (long)t * g.kp + (long)(h * n + z1) * GKD
-                                         : g.q + (long)t * g.qp + (long)h * GKD;
+      const unsigned short* src = z1 < n ? g.k + (int64_t)t * g.kp + (int64_t)(h * n + z1) * GKD
+                                         : g.q + (int64_t)t * g.qp + (int64_t)h * GKD;
       kq1 = *(const uint2*)(src + lane * 4);
     }
     if (t == b0) {
-      const float* sh = g.state + (long)read * g.ss0 + (long)h * g.ss1;
+      const float* sh = g.state + (int64_t)read * g.ss0 + (int64_t)h * g.ss1;
 #pragma unroll
       for (int m = 0; m < 8; ++m) {
         const float4 x = warm ? *(const float4*)(sh + row_off + 16 * m)
@@ -299,11 +299,11 @@ __device__ __forceinline__ void halo_gdp_update_body(GdpArgs g) {
         p1 = __builtin_fmaf(S[4 * m + 7], q1.w, p1);
       }
       const float o = halo_xor_sum<UROWL>(p0 + p1);
-      if (part == 0) o_head[(long)t * g.op + e] = bf_rne(o);
+      if (part == 0) o_head[(int64_t)t * g.op + e] = bf_rne(o);
     }
     if (g.anchor) {
-      if ((long)(t - b0 + 1) * R <= (long)g.V * GKD) {
-        float* rb = g.state + (long)fac * g.ss0 + (long)h * g.ss1 + (long)(t - b0) * R;
+      if ((int64_t)(t - b0 + 1) * R <= (int64_t)g.V * GKD) {
+        float* rb = g.state + (int64_t)fac * g.ss0 + (int64_t)h * g.ss1 + (int64_t)(t - b0) * R;
         if (sl == 0 && tid == 0) rb[0] = gdec;
         for (int j = 0; j < n; ++j) {
           float* kb = rb + 1 + j * (GKD + g.V + 1);
@@ -316,9 +316,9 @@ __device__ __forceinline__ void halo_gdp_update_body(GdpArgs g) {
     }
     const int wcol = g.verify ? t - b0 : 0;
     if (!g.anchor && (g.verify || t + 1 == e0) && wcol < g.iw) {
-      const int wr = g.sidx[(long)s * g.is0 + (long)wcol * g.is1];
+      const int wr = g.sidx[(int64_t)s * g.is0 + (int64_t)wcol * g.is1];
       if (wr >= 0 && wr < g.slots) {
-        float* sh = g.state + (long)wr * g.ss0 + (long)h * g.ss1;
+        float* sh = g.state + (int64_t)wr * g.ss0 + (int64_t)h * g.ss1;
 #pragma unroll
         for (int m = 0; m < 8; ++m)
           *(float4*)(sh + row_off + 16 * m) =
@@ -343,16 +343,16 @@ __device__ __forceinline__ void halo_gdp_replay_body(GdpArgs g) {
   const int part = tid & (UROWL - 1), e = sl * GVS + (tid >> 2);
   const int b0 = g.cu[s], e0 = g.cu[s + 1];
   if (e0 <= b0) return;
-  const int anc = g.sidx[(long)s * g.is0], fac = g.sidx[(long)s * g.is0 + 3L * g.is1];
+  const int anc = g.sidx[(int64_t)s * g.is0], fac = g.sidx[(int64_t)s * g.is0 + 3LL * g.is1];
   if (anc < 0 || anc >= g.slots || fac < 0 || fac >= g.slots) return;
   const bool warm = !g.init || g.init[s] != 0;
   const int n = g.n, R = 1 + n * (GKD + g.V + 1);
-  const int max_rec = (int)((long)g.V * GKD / R);
+  const int max_rec = (int)((int64_t)g.V * GKD / R);
   int na = g.acc ? g.acc[s] : 1;
   if (na < 0) na = 0;
   if (na > max_rec) na = max_rec;
   const int row_off = e * GKD + 4 * part;
-  float* a_head = g.state + (long)anc * g.ss0 + (long)h * g.ss1;
+  float* a_head = g.state + (int64_t)anc * g.ss0 + (int64_t)h * g.ss1;
   float S[32];
 #pragma unroll
   for (int m = 0; m < 8; ++m) {
@@ -361,9 +361,9 @@ __device__ __forceinline__ void halo_gdp_replay_body(GdpArgs g) {
     S[4 * m] = x.x; S[4 * m + 1] = x.y; S[4 * m + 2] = x.z; S[4 * m + 3] = x.w;
   }
   if (warm) {
-    const float* fb = g.state + (long)fac * g.ss0 + (long)h * g.ss1;
+    const float* fb = g.state + (int64_t)fac * g.ss0 + (int64_t)h * g.ss1;
     for (int i = 0; i < na; ++i) {
-      const float* rb = fb + (long)i * R;
+      const float* rb = fb + (int64_t)i * R;
       const float alpha = gdp_expf(rb[0]);
       float vj[GMAXN], bt[GMAXN];
 #pragma unroll
@@ -533,8 +533,8 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
   if (len <= 0 || g.iw < (g.anchor ? 4 : 1)) return;
   const int rcol = (g.verify && !g.anchor && g.acc) ? g.acc[s] - 1 : 0;
   if (rcol < 0 || rcol >= g.iw) return;
-  const int anc = g.sidx[(long)s * g.is0 + (long)rcol * g.is1];
-  const int fac = g.anchor ? g.sidx[(long)s * g.is0 + 3L * g.is1] : 0;
+  const int anc = g.sidx[(int64_t)s * g.is0 + (int64_t)rcol * g.is1];
+  const int fac = g.anchor ? g.sidx[(int64_t)s * g.is0 + 3LL * g.is1] : 0;
   const int cslot = FUSE_CONV ? (g.cidx ? g.cidx[s] : s) : 0;
   const bool dead = anc < 0 || (g.anchor && fac < 0) || (FUSE_CONV && cslot < 0);
   [[maybe_unused]] int coff = 0;
@@ -553,14 +553,14 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
   if (dead) {
     const GdpKarg kd0 = gdp_karg();
     for (int idx = tid; idx < len * 64; idx += THR)
-      kd0->o[(long)(b0 + (idx >> 6)) * kd0->op + (long)h * 64 + (idx & 63)] = 0;
+      kd0->o[(int64_t)(b0 + (idx >> 6)) * kd0->op + (int64_t)h * 64 + (idx & 63)] = 0;
   } else {
     const int n = (HN > 0) ? HN : g.n;
     const int ct0 = len < kChunk ? len : kChunk;
     const GdpKarg k0 = gdp_karg();
     const bool warm = !k0->init || k0->init[s] != 0;
     const int R = 1 + n * (GKD + 64 + 1);
-    const int max_rec = (int)((long)64 * GKD / R);
+    const int max_rec = (int)((int64_t)64 * GKD / R);
     int na = k0->anchor ? (k0->acc ? k0->acc[s] : 1) : 0;
     if (na < 0) na = 0;
     if (na > max_rec) na = max_rec;
@@ -570,7 +570,7 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
     float S[kCols];
     auto load_S = [&]() __attribute__((always_inline)) {
       const GdpKarg ks = gdp_karg();
-      const float* arow = ks->state + (long)anc * ks->ss0 + (long)h * ks->ss1 + (long)e * GKD;
+      const float* arow = ks->state + (int64_t)anc * ks->ss0 + (int64_t)h * ks->ss1 + (int64_t)e * GKD;
 #pragma unroll
       for (int m = 0; m < kF4; ++m) {
         const float4 x = warm ? *(const float4*)(arow + 4 * (part + kRowL * m))
@@ -585,10 +585,10 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
     if constexpr (FUSE_AB) {
       const GdpKarg k1 = gdp_karg();
       const int ab0 = len < kAbBatch ? len : kAbBatch;
-      const unsigned short* wa = k1->ab_w + (long)h * k1->ab_wp;
-      const unsigned short* wb0 = k1->ab_w + (long)(k1->H + h * n) * k1->ab_wp;
+      const unsigned short* wa = k1->ab_w + (int64_t)h * k1->ab_wp;
+      const unsigned short* wb0 = k1->ab_w + (int64_t)(k1->H + h * n) * k1->ab_wp;
       if (ab0 == 1) {
-        const unsigned short* x_row = k1->in_x + (long)b0 * k1->in_xp;
+        const unsigned short* x_row = k1->in_x + (int64_t)b0 * k1->in_xp;
         if (k1->ab_aligned && w * 32 * 8 >= k1->K_in) {
           if (lane == 0) {
 #pragma unroll
@@ -607,7 +607,7 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
 #pragma unroll
               for (int j = 0; j < kMaxN; ++j)
                 wv[1 + j] = (HN > 0 || j < n)
-                                ? *(const halo_u32x4*)(wb0 + (long)j * k1->ab_wp + k)
+                                ? *(const halo_u32x4*)(wb0 + (int64_t)j * k1->ab_wp + k)
                                 : halo_u32x4{ 0u, 0u, 0u, 0u };
               const float xf0 = bf16w_lo(xv[0]), xf1 = bf16w_hi(xv[0]);
               const float xf2 = bf16w_lo(xv[1]), xf3 = bf16w_hi(xv[1]);
@@ -636,7 +636,7 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
               for (int j = 0; j < kMaxN; ++j)
                 if (HN > 0 || j < n)
                   acc1[1 + j] = __builtin_fmaf(
-                      xv, bf16w_lo(ldg_u16(wb0 + (long)j * k1->ab_wp + k)), acc1[1 + j]);
+                      xv, bf16w_lo(ldg_u16(wb0 + (int64_t)j * k1->ab_wp + k)), acc1[1 + j]);
             }
           }
 #pragma unroll
@@ -648,7 +648,7 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
           }
         }
       } else {
-        const unsigned short* x_base = k1->in_x + (long)b0 * k1->in_xp;
+        const unsigned short* x_base = k1->in_x + (int64_t)b0 * k1->in_xp;
         if (k1->ab_aligned && w * 32 * 8 >= k1->K_in) {
           if (lane == 0) {
 #pragma unroll
@@ -670,14 +670,14 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
               halo_u32x4 xv[kAbBatch];
 #pragma unroll
               for (int c = 0; c < kAbBatch; ++c)
-                xv[c] = c < ab0 ? *(const halo_u32x4*)(x_base + (long)c * k1->in_xp + k)
+                xv[c] = c < ab0 ? *(const halo_u32x4*)(x_base + (int64_t)c * k1->in_xp + k)
                                 : halo_u32x4{ 0u, 0u, 0u, 0u };
               halo_u32x4 wv[1 + kMaxN];
               wv[0] = *(const halo_u32x4*)(wa + k);
 #pragma unroll
               for (int j = 0; j < kMaxN; ++j)
                 wv[1 + j] = (HN > 0 || j < n)
-                                ? *(const halo_u32x4*)(wb0 + (long)j * k1->ab_wp + k)
+                                ? *(const halo_u32x4*)(wb0 + (int64_t)j * k1->ab_wp + k)
                                 : halo_u32x4{ 0u, 0u, 0u, 0u };
 #pragma unroll
               for (int c = 0; c < kAbBatch; ++c) {
@@ -708,7 +708,7 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
               float xv[kAbBatch];
 #pragma unroll
               for (int c = 0; c < kAbBatch; ++c)
-                xv[c] = c < ab0 ? bf16w_lo(ldg_u16(x_base + (long)c * k1->in_xp + k)) : 0.f;
+                xv[c] = c < ab0 ? bf16w_lo(ldg_u16(x_base + (int64_t)c * k1->in_xp + k)) : 0.f;
               const float w0 = bf16w_lo(ldg_u16(wa + k));
 #pragma unroll
               for (int c = 0; c < kAbBatch; ++c)
@@ -716,7 +716,7 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
 #pragma unroll
               for (int j = 0; j < kMaxN; ++j) {
                 if (HN > 0 || j < n) {
-                  const float wj = bf16w_lo(ldg_u16(wb0 + (long)j * k1->ab_wp + k));
+                  const float wj = bf16w_lo(ldg_u16(wb0 + (int64_t)j * k1->ab_wp + k));
 #pragma unroll
                   for (int c = 0; c < kAbBatch; ++c)
                     if (c < ab0) acc[c][1 + j] = __builtin_fmaf(xv[c], wj, acc[c][1 + j]);
@@ -745,11 +745,11 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
     // ---- Helper: stage replay records [i0, i0 + rc) into sm.rep
     auto stage_rep = [&](int i0, int rc) __attribute__((always_inline)) {
       const GdpKarg krp = gdp_karg();
-      const float* fb = krp->state + (long)fac * krp->ss0 + (long)h * krp->ss1;
+      const float* fb = krp->state + (int64_t)fac * krp->ss0 + (int64_t)h * krp->ss1;
       const int total_k = rc * n;
       for (int idx = kh; idx < total_k; idx += kKGrp) {
         const int ci = gdp_divn<HN>(idx, n), j = idx - ci * n;
-        const float* kb = fb + (long)(i0 + ci) * R + 1 + (long)j * (GKD + 64 + 1);
+        const float* kb = fb + (int64_t)(i0 + ci) * R + 1 + (int64_t)j * (GKD + 64 + 1);
         sm.rep.kn[ci][j][kd] = kb[kd];
       }
       const int total_vv = total_k * kRows;
@@ -757,13 +757,13 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
         const int el = idx & (kRows - 1);
         const int cj = idx >> kRowsShift;
         const int ci = gdp_divn<HN>(cj, n), j = cj - ci * n;
-        const float* kb = fb + (long)(i0 + ci) * R + 1 + (long)j * (GKD + 64 + 1);
+        const float* kb = fb + (int64_t)(i0 + ci) * R + 1 + (int64_t)j * (GKD + 64 + 1);
         sm.rep.vv[ci][j][el] = kb[GKD + el];
       }
-      if (tid < rc) sm.rep.alpha[tid] = gdp_expf(fb[(long)(i0 + tid) * R]);
+      if (tid < rc) sm.rep.alpha[tid] = gdp_expf(fb[(int64_t)(i0 + tid) * R]);
       if (tid < total_k) {
         const int ci = gdp_divn<HN>(tid, n), j = tid - ci * n;
-        sm.rep.bt[ci][j] = fb[(long)(i0 + ci) * R + 1 + (long)j * (GKD + 64 + 1) + GKD + 64];
+        sm.rep.bt[ci][j] = fb[(int64_t)(i0 + ci) * R + 1 + (int64_t)j * (GKD + 64 + 1) + GKD + 64];
       }
     };
 
@@ -777,25 +777,25 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
           const int v_idx = w;
           const int d0 = lane * 4;
           const int qk_ch0 = (v_idx < n ? (q_dim + (h * n + v_idx) * GKD) : (h * GKD)) + d0;
-          const uint2 cw0 = *(const uint2*)(kq->cw + (long)(qk_ch0 + 0) * kq->cw_ld);
-          const uint2 cw1 = *(const uint2*)(kq->cw + (long)(qk_ch0 + 1) * kq->cw_ld);
-          const uint2 cw2 = *(const uint2*)(kq->cw + (long)(qk_ch0 + 2) * kq->cw_ld);
-          const uint2 cw3 = *(const uint2*)(kq->cw + (long)(qk_ch0 + 3) * kq->cw_ld);
-          unsigned short* cs0 = kq->cstate + (long)cslot * kq->cs0 + (long)qk_ch0 * kq->cs1;
+          const uint2 cw0 = *(const uint2*)(kq->cw + (int64_t)(qk_ch0 + 0) * kq->cw_ld);
+          const uint2 cw1 = *(const uint2*)(kq->cw + (int64_t)(qk_ch0 + 1) * kq->cw_ld);
+          const uint2 cw2 = *(const uint2*)(kq->cw + (int64_t)(qk_ch0 + 2) * kq->cw_ld);
+          const uint2 cw3 = *(const uint2*)(kq->cw + (int64_t)(qk_ch0 + 3) * kq->cw_ld);
+          unsigned short* cs0 = kq->cstate + (int64_t)cslot * kq->cs0 + (int64_t)qk_ch0 * kq->cs1;
           const int cs1 = kq->cs1, cs2 = kq->cs2;
           const int qk_pitch = (v_idx < n) ? kq->kp : kq->qp;
           const unsigned short* qk_src =
-              (v_idx < n ? kq->k + (long)(h * n + v_idx) * GKD : kq->q + (long)h * GKD) + d0;
+              (v_idx < n ? kq->k + (int64_t)(h * n + v_idx) * GKD : kq->q + (int64_t)h * GKD) + d0;
 
           uint2 uh0 = make_uint2(0u, 0u), uh1 = make_uint2(0u, 0u), uh2 = make_uint2(0u, 0u);
           if (t0 == 0) {
             if (warm) {
-              const long co0 = (long)coff * cs2;
-              const long co1 = co0 + cs2, co2 = co0 + 2L * cs2;
+              const int64_t co0 = (int64_t)coff * cs2;
+              const int64_t co1 = co0 + cs2, co2 = co0 + 2LL * cs2;
               unsigned short* d_0 = cs0;
               unsigned short* d_1 = cs0 + cs1;
-              unsigned short* d_2 = cs0 + 2L * cs1;
-              unsigned short* d_3 = cs0 + 3L * cs1;
+              unsigned short* d_2 = cs0 + 2LL * cs1;
+              unsigned short* d_3 = cs0 + 3LL * cs1;
               uh0 = make_uint2(ldg_u16(d_0 + co0) | (ldg_u16(d_1 + co0) << 16),
                                ldg_u16(d_2 + co0) | (ldg_u16(d_3 + co0) << 16));
               uh1 = make_uint2(ldg_u16(d_0 + co1) | (ldg_u16(d_1 + co1) << 16),
@@ -804,24 +804,24 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
                                ldg_u16(d_2 + co2) | (ldg_u16(d_3 + co2) << 16));
             }
           } else {
-            uh0 = *(const uint2*)(qk_src + (long)(b0 + t0 - 3) * qk_pitch);
-            uh1 = *(const uint2*)(qk_src + (long)(b0 + t0 - 2) * qk_pitch);
-            uh2 = *(const uint2*)(qk_src + (long)(b0 + t0 - 1) * qk_pitch);
+            uh0 = *(const uint2*)(qk_src + (int64_t)(b0 + t0 - 3) * qk_pitch);
+            uh1 = *(const uint2*)(qk_src + (int64_t)(b0 + t0 - 2) * qk_pitch);
+            uh2 = *(const uint2*)(qk_src + (int64_t)(b0 + t0 - 1) * qk_pitch);
           }
-          uint2 cur = *(const uint2*)(qk_src + (long)(b0 + t0) * qk_pitch);
+          uint2 cur = *(const uint2*)(qk_src + (int64_t)(b0 + t0) * qk_pitch);
           if (t0 == 0 && has_acc) {
             cs0[0] = (unsigned short)(uh1.x & 0xffffu);
             cs0[cs2] = (unsigned short)(uh2.x & 0xffffu);
             cs0[cs1] = (unsigned short)(uh1.x >> 16);
-            cs0[(long)cs1 + cs2] = (unsigned short)(uh2.x >> 16);
-            cs0[2L * cs1] = (unsigned short)(uh1.y & 0xffffu);
-            cs0[2L * cs1 + cs2] = (unsigned short)(uh2.y & 0xffffu);
-            cs0[3L * cs1] = (unsigned short)(uh1.y >> 16);
-            cs0[3L * cs1 + cs2] = (unsigned short)(uh2.y >> 16);
+            cs0[(int64_t)cs1 + cs2] = (unsigned short)(uh2.x >> 16);
+            cs0[2LL * cs1] = (unsigned short)(uh1.y & 0xffffu);
+            cs0[2LL * cs1 + cs2] = (unsigned short)(uh2.y & 0xffffu);
+            cs0[3LL * cs1] = (unsigned short)(uh1.y >> 16);
+            cs0[3LL * cs1 + cs2] = (unsigned short)(uh2.y >> 16);
           }
           for (int ti = 0; ti < ct; ++ti) {
             const uint2 nxt =
-                (ti + 1 < ct) ? *(const uint2*)(qk_src + (long)(b0 + t0 + ti + 1) * qk_pitch)
+                (ti + 1 < ct) ? *(const uint2*)(qk_src + (int64_t)(b0 + t0 + ti + 1) * qk_pitch)
                               : make_uint2(0u, 0u);
             const float a0 = bf16w_lo(uh0.x) * bf16w_lo(cw0.x) + bf16w_lo(uh1.x) * bf16w_hi(cw0.x) +
                              bf16w_lo(uh2.x) * bf16w_lo(cw0.y) + bf16w_lo(cur.x) * bf16w_hi(cw0.y);
@@ -842,27 +842,27 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
             if (lane == 0)
               sm.upd.r[ti][v_idx] = (v_idx < n ? 1.0f : kq->scale) * rsqrtf(ss + kq->eps);
             if (has_acc && (2 + t0 + ti) < kq->cslen) {
-              const long wo = (long)(2 + t0 + ti) * cs2;
+              const int64_t wo = (int64_t)(2 + t0 + ti) * cs2;
               cs0[wo] = (unsigned short)(cur.x & 0xffffu);
               cs0[cs1 + wo] = (unsigned short)(cur.x >> 16);
-              cs0[2L * cs1 + wo] = (unsigned short)(cur.y & 0xffffu);
-              cs0[3L * cs1 + wo] = (unsigned short)(cur.y >> 16);
+              cs0[2LL * cs1 + wo] = (unsigned short)(cur.y & 0xffffu);
+              cs0[3LL * cs1 + wo] = (unsigned short)(cur.y >> 16);
             }
             uh0 = uh1; uh1 = uh2; uh2 = cur; cur = nxt;
           }
           if (!has_acc && t0 + ct == len) {
             cs0[0] = (unsigned short)(uh0.x & 0xffffu);
             cs0[cs2] = (unsigned short)(uh1.x & 0xffffu);
-            cs0[2L * cs2] = (unsigned short)(uh2.x & 0xffffu);
+            cs0[2LL * cs2] = (unsigned short)(uh2.x & 0xffffu);
             cs0[cs1] = (unsigned short)(uh0.x >> 16);
-            cs0[(long)cs1 + cs2] = (unsigned short)(uh1.x >> 16);
-            cs0[(long)cs1 + 2L * cs2] = (unsigned short)(uh2.x >> 16);
-            cs0[2L * cs1] = (unsigned short)(uh0.y & 0xffffu);
-            cs0[2L * cs1 + cs2] = (unsigned short)(uh1.y & 0xffffu);
-            cs0[2L * cs1 + 2L * cs2] = (unsigned short)(uh2.y & 0xffffu);
-            cs0[3L * cs1] = (unsigned short)(uh0.y >> 16);
-            cs0[3L * cs1 + cs2] = (unsigned short)(uh1.y >> 16);
-            cs0[3L * cs1 + 2L * cs2] = (unsigned short)(uh2.y >> 16);
+            cs0[(int64_t)cs1 + cs2] = (unsigned short)(uh1.x >> 16);
+            cs0[(int64_t)cs1 + 2LL * cs2] = (unsigned short)(uh2.x >> 16);
+            cs0[2LL * cs1] = (unsigned short)(uh0.y & 0xffffu);
+            cs0[2LL * cs1 + cs2] = (unsigned short)(uh1.y & 0xffffu);
+            cs0[2LL * cs1 + 2LL * cs2] = (unsigned short)(uh2.y & 0xffffu);
+            cs0[3LL * cs1] = (unsigned short)(uh0.y >> 16);
+            cs0[3LL * cs1 + cs2] = (unsigned short)(uh1.y >> 16);
+            cs0[3LL * cs1 + 2LL * cs2] = (unsigned short)(uh2.y >> 16);
           }
         } else {
           const GdpKarg kv = gdp_karg();
@@ -873,43 +873,43 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
               const int vj_idx = vw >> 1;
               const int ve = ((vw & 1) << 5) | lane;
               const int cv_ch = kv->H * (1 + n) * GKD + h * n * 64 + vj_idx * 64 + ve;
-              const uint2 vw_c = *(const uint2*)(kv->cw + (long)cv_ch * kv->cw_ld);
+              const uint2 vw_c = *(const uint2*)(kv->cw + (int64_t)cv_ch * kv->cw_ld);
               const float vw0 = bf16w_lo(vw_c.x), vw1 = bf16w_hi(vw_c.x);
               const float vw2 = bf16w_lo(vw_c.y), vw3 = bf16w_hi(vw_c.y);
-              unsigned short* v_dst = kv->cstate + (long)cslot * kv->cs0 + (long)cv_ch * kv->cs1;
-              const unsigned short* v_src = kv->v + (long)(h * n + vj_idx) * 64 + ve;
+              unsigned short* v_dst = kv->cstate + (int64_t)cslot * kv->cs0 + (int64_t)cv_ch * kv->cs1;
+              const unsigned short* v_src = kv->v + (int64_t)(h * n + vj_idx) * 64 + ve;
               uint32_t uh0 = 0u, uh1 = 0u, uh2 = 0u;
               if (t0 == 0) {
                 if (warm) {
-                  const unsigned short* vh = v_dst + (long)coff * kv->cs2;
+                  const unsigned short* vh = v_dst + (int64_t)coff * kv->cs2;
                   uh0 = ldg_u16(vh);
                   uh1 = ldg_u16(vh + kv->cs2);
-                  uh2 = ldg_u16(vh + 2L * kv->cs2);
+                  uh2 = ldg_u16(vh + 2LL * kv->cs2);
                 }
               } else {
-                uh0 = ldg_u16(v_src + (long)(b0 + t0 - 3) * kv->vp);
-                uh1 = ldg_u16(v_src + (long)(b0 + t0 - 2) * kv->vp);
-                uh2 = ldg_u16(v_src + (long)(b0 + t0 - 1) * kv->vp);
+                uh0 = ldg_u16(v_src + (int64_t)(b0 + t0 - 3) * kv->vp);
+                uh1 = ldg_u16(v_src + (int64_t)(b0 + t0 - 2) * kv->vp);
+                uh2 = ldg_u16(v_src + (int64_t)(b0 + t0 - 1) * kv->vp);
               }
-              uint32_t cur = ldg_u16(v_src + (long)(b0 + t0) * kv->vp);
+              uint32_t cur = ldg_u16(v_src + (int64_t)(b0 + t0) * kv->vp);
               if (t0 == 0 && has_acc) {
                 v_dst[0] = (unsigned short)uh1;
                 v_dst[kv->cs2] = (unsigned short)uh2;
               }
               for (int ti = 0; ti < ct; ++ti) {
                 const uint32_t nxt =
-                    (ti + 1 < ct) ? ldg_u16(v_src + (long)(b0 + t0 + ti + 1) * kv->vp) : 0u;
+                    (ti + 1 < ct) ? ldg_u16(v_src + (int64_t)(b0 + t0 + ti + 1) * kv->vp) : 0u;
                 const float acc = bf16w_lo(uh0) * vw0 + bf16w_lo(uh1) * vw1 +
                                   bf16w_lo(uh2) * vw2 + bf16w_lo(cur) * vw3;
                 sm.upd.vv[ti][vj_idx][ve] = bf_rne(gdp_siluf(acc));
                 if (has_acc && (2 + t0 + ti) < kv->cslen)
-                  v_dst[(long)(2 + t0 + ti) * kv->cs2] = (unsigned short)cur;
+                  v_dst[(int64_t)(2 + t0 + ti) * kv->cs2] = (unsigned short)cur;
                 uh0 = uh1; uh1 = uh2; uh2 = cur; cur = nxt;
               }
               if (!has_acc && t0 + ct == len) {
                 v_dst[0] = (unsigned short)uh0;
                 v_dst[kv->cs2] = (unsigned short)uh1;
-                v_dst[2L * kv->cs2] = (unsigned short)uh2;
+                v_dst[2LL * kv->cs2] = (unsigned short)uh2;
               }
             }
           } else {
@@ -918,39 +918,39 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
             const int cs1 = kv->cs1, cs2 = kv->cs2;
             for (int vj_idx = w - (n + 1); vj_idx < n; vj_idx += v_stride) {
               const int cv_ch0 = kv->H * (1 + n) * GKD + h * n * 64 + vj_idx * 64 + ve0;
-              const uint2 cw0 = *(const uint2*)(kv->cw + (long)(cv_ch0 + 0) * kv->cw_ld);
-              const uint2 cw1 = *(const uint2*)(kv->cw + (long)(cv_ch0 + 1) * kv->cw_ld);
-              unsigned short* vd0 = kv->cstate + (long)cslot * kv->cs0 + (long)cv_ch0 * cs1;
-              const unsigned short* v_src = kv->v + (long)(h * n + vj_idx) * 64 + ve0;
+              const uint2 cw0 = *(const uint2*)(kv->cw + (int64_t)(cv_ch0 + 0) * kv->cw_ld);
+              const uint2 cw1 = *(const uint2*)(kv->cw + (int64_t)(cv_ch0 + 1) * kv->cw_ld);
+              unsigned short* vd0 = kv->cstate + (int64_t)cslot * kv->cs0 + (int64_t)cv_ch0 * cs1;
+              const unsigned short* v_src = kv->v + (int64_t)(h * n + vj_idx) * 64 + ve0;
               uint32_t uh0 = 0u, uh1 = 0u, uh2 = 0u;
               if (t0 == 0) {
                 if (warm) {
-                  const long co0 = (long)coff * cs2;
-                  const long co1 = co0 + cs2, co2 = co0 + 2L * cs2;
+                  const int64_t co0 = (int64_t)coff * cs2;
+                  const int64_t co1 = co0 + cs2, co2 = co0 + 2LL * cs2;
                   uh0 = ldg_u16(vd0 + co0) | (ldg_u16(vd0 + cs1 + co0) << 16);
                   uh1 = ldg_u16(vd0 + co1) | (ldg_u16(vd0 + cs1 + co1) << 16);
                   uh2 = ldg_u16(vd0 + co2) | (ldg_u16(vd0 + cs1 + co2) << 16);
                 }
               } else {
-                const unsigned short* r0 = v_src + (long)(b0 + t0 - 3) * kv->vp;
-                const unsigned short* r1 = v_src + (long)(b0 + t0 - 2) * kv->vp;
-                const unsigned short* r2 = v_src + (long)(b0 + t0 - 1) * kv->vp;
+                const unsigned short* r0 = v_src + (int64_t)(b0 + t0 - 3) * kv->vp;
+                const unsigned short* r1 = v_src + (int64_t)(b0 + t0 - 2) * kv->vp;
+                const unsigned short* r2 = v_src + (int64_t)(b0 + t0 - 1) * kv->vp;
                 uh0 = ldg_u16(r0) | (ldg_u16(r0 + 1) << 16);
                 uh1 = ldg_u16(r1) | (ldg_u16(r1 + 1) << 16);
                 uh2 = ldg_u16(r2) | (ldg_u16(r2 + 1) << 16);
               }
-              const unsigned short* rc0_p = v_src + (long)(b0 + t0) * kv->vp;
+              const unsigned short* rc0_p = v_src + (int64_t)(b0 + t0) * kv->vp;
               uint32_t cur = ldg_u16(rc0_p) | (ldg_u16(rc0_p + 1) << 16);
               if (t0 == 0 && has_acc) {
                 vd0[0] = (unsigned short)(uh1 & 0xffffu);
                 vd0[cs2] = (unsigned short)(uh2 & 0xffffu);
                 vd0[cs1] = (unsigned short)(uh1 >> 16);
-                vd0[(long)cs1 + cs2] = (unsigned short)(uh2 >> 16);
+                vd0[(int64_t)cs1 + cs2] = (unsigned short)(uh2 >> 16);
               }
               for (int ti = 0; ti < ct; ++ti) {
                 uint32_t nxt = 0u;
                 if (ti + 1 < ct) {
-                  const unsigned short* np = v_src + (long)(b0 + t0 + ti + 1) * kv->vp;
+                  const unsigned short* np = v_src + (int64_t)(b0 + t0 + ti + 1) * kv->vp;
                   nxt = ldg_u16(np) | (ldg_u16(np + 1) << 16);
                 }
                 const float a0 = bf16w_lo(uh0) * bf16w_lo(cw0.x) + bf16w_lo(uh1) * bf16w_hi(cw0.x) +
@@ -961,7 +961,7 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
                 const unsigned short ob1 = bf_rne(gdp_siluf(a1));
                 *(uint32_t*)&sm.upd.vv[ti][vj_idx][ve0] = (uint32_t)ob0 | ((uint32_t)ob1 << 16);
                 if (has_acc && (2 + t0 + ti) < kv->cslen) {
-                  const long wo = (long)(2 + t0 + ti) * cs2;
+                  const int64_t wo = (int64_t)(2 + t0 + ti) * cs2;
                   vd0[wo] = (unsigned short)(cur & 0xffffu);
                   vd0[cs1 + wo] = (unsigned short)(cur >> 16);
                 }
@@ -970,10 +970,10 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
               if (!has_acc && t0 + ct == len) {
                 vd0[0] = (unsigned short)(uh0 & 0xffffu);
                 vd0[cs2] = (unsigned short)(uh1 & 0xffffu);
-                vd0[2L * cs2] = (unsigned short)(uh2 & 0xffffu);
+                vd0[2LL * cs2] = (unsigned short)(uh2 & 0xffffu);
                 vd0[cs1] = (unsigned short)(uh0 >> 16);
-                vd0[(long)cs1 + cs2] = (unsigned short)(uh1 >> 16);
-                vd0[(long)cs1 + 2L * cs2] = (unsigned short)(uh2 >> 16);
+                vd0[(int64_t)cs1 + cs2] = (unsigned short)(uh1 >> 16);
+                vd0[(int64_t)cs1 + 2LL * cs2] = (unsigned short)(uh2 >> 16);
               }
             }
           }
@@ -985,8 +985,8 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
         while (vi >= np1) { vi -= np1; ++ti; }
         for (; ti < ct;) {
           const unsigned short* src =
-              vi < n ? ku->k + (long)(b0 + t0 + ti) * ku->kp + (long)(h * n + vi) * GKD
-                     : ku->q + (long)(b0 + t0 + ti) * ku->qp + (long)h * GKD;
+              vi < n ? ku->k + (int64_t)(b0 + t0 + ti) * ku->kp + (int64_t)(h * n + vi) * GKD
+                     : ku->q + (int64_t)(b0 + t0 + ti) * ku->qp + (int64_t)h * GKD;
           const uint2 wv = *(const uint2*)(src + lane * 4);
           *(uint2*)&sm.upd.kq[ti][vi][lane * 4] = wv;
           const float x0 = bf16w_lo(wv.x), x1 = bf16w_hi(wv.x);
@@ -1002,7 +1002,7 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
           const int cj = idx >> kRowsShift;
           const int v_ti = gdp_divn<HN>(cj, n), j = cj - v_ti * n;
           sm.upd.vv[v_ti][j][ve] = (unsigned short)ldg_u16(
-              ku->v + (long)(b0 + t0 + v_ti) * ku->vp + (long)(h * n + j) * 64 + ve);
+              ku->v + (int64_t)(b0 + t0 + v_ti) * ku->vp + (int64_t)(h * n + j) * 64 + ve);
         }
       }
 
@@ -1012,13 +1012,13 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
           const GdpKarg kab = gdp_karg();
           const int t = b0 + t0 + a_ti;
           if (a_r == 0) {
-            const float ax = bf16w_lo(ldg_u16(kab->a + (long)t * kab->ap + h));
+            const float ax = bf16w_lo(ldg_u16(kab->a + (int64_t)t * kab->ap + h));
             const float gd = fmaxf(-expf(kab->alog[h]) * softplus20(ax + kab->dtb[h]), kab->lower);
             sm.upd.gdec[a_ti] = gd;
             sm.upd.alpha[a_ti] = gdp_expf(gd);
           } else {
             sm.upd.bt[a_ti][a_r - 1] =
-                gdp_sigmoidf(bf16w_lo(ldg_u16(kab->b + (long)t * kab->bp + h * n + (a_r - 1))));
+                gdp_sigmoidf(bf16w_lo(ldg_u16(kab->b + (int64_t)t * kab->bp + h * n + (a_r - 1))));
           }
         }
       }
@@ -1052,11 +1052,11 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
         }
       }
       if (len > kAbBatch) {
-        const unsigned short* wa = k1r->ab_w + (long)h * k1r->ab_wp;
-        const unsigned short* wb0 = k1r->ab_w + (long)(k1r->H + h * n) * k1r->ab_wp;
+        const unsigned short* wa = k1r->ab_w + (int64_t)h * k1r->ab_wp;
+        const unsigned short* wb0 = k1r->ab_w + (int64_t)(k1r->H + h * n) * k1r->ab_wp;
         for (int ab_t = kAbBatch; ab_t < len; ++ab_t) {
           lds_barrier();
-          const unsigned short* x_row = k1r->in_x + (long)(b0 + ab_t) * k1r->in_xp;
+          const unsigned short* x_row = k1r->in_x + (int64_t)(b0 + ab_t) * k1r->in_xp;
           float acc1[1 + kMaxN];
 #pragma unroll
           for (int r = 0; r <= kMaxN; ++r) acc1[r] = 0.f;
@@ -1068,7 +1068,7 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
 #pragma unroll
               for (int j = 0; j < kMaxN; ++j)
                 wv[1 + j] = (HN > 0 || j < n)
-                                ? *(const halo_u32x4*)(wb0 + (long)j * k1r->ab_wp + k)
+                                ? *(const halo_u32x4*)(wb0 + (int64_t)j * k1r->ab_wp + k)
                                 : halo_u32x4{ 0u, 0u, 0u, 0u };
               const float xf0 = bf16w_lo(xv[0]), xf1 = bf16w_hi(xv[0]);
               const float xf2 = bf16w_lo(xv[1]), xf3 = bf16w_hi(xv[1]);
@@ -1097,7 +1097,7 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
               for (int j = 0; j < kMaxN; ++j)
                 if (HN > 0 || j < n)
                   acc1[1 + j] = __builtin_fmaf(
-                      xv, bf16w_lo(ldg_u16(wb0 + (long)j * k1r->ab_wp + k)), acc1[1 + j]);
+                      xv, bf16w_lo(ldg_u16(wb0 + (int64_t)j * k1r->ab_wp + k)), acc1[1 + j]);
             }
           }
 #pragma unroll
@@ -1158,7 +1158,7 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
     {
       const GdpKarg k2c = gdp_karg();
       if (k2c->anchor && (!warm || na > 0)) {
-        float* arow = k2c->state + (long)anc * k2c->ss0 + (long)h * k2c->ss1 + (long)e * GKD;
+        float* arow = k2c->state + (int64_t)anc * k2c->ss0 + (int64_t)h * k2c->ss1 + (int64_t)e * GKD;
 #pragma unroll
         for (int m = 0; m < kF4; ++m)
           *(float4*)(arow + 4 * (part + kRowL * m)) =
@@ -1182,27 +1182,27 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
         if (kf->anchor) {
           const int ct_fac = (t0 < max_rec) ? ((max_rec - t0) < ct ? (max_rec - t0) : ct) : 0;
           if (ct_fac > 0) {
-            float* fb = kf->state + (long)fac * kf->ss0 + (long)h * kf->ss1;
+            float* fb = kf->state + (int64_t)fac * kf->ss0 + (int64_t)h * kf->ss1;
             const int total_v = ct_fac * n * kRows;
             for (int idx = tid; idx < total_v; idx += THR) {
               const int ve = idx & (kRows - 1);
               const int cj = idx >> kRowsShift;
               const int ti = gdp_divn<HN>(cj, n), j = cj - ti * n;
-              float* kb = fb + (long)(t0 + ti) * R + 1 + (long)j * (GKD + 64 + 1);
+              float* kb = fb + (int64_t)(t0 + ti) * R + 1 + (int64_t)j * (GKD + 64 + 1);
               kb[GKD + ve] = bfv(sm.upd.vv[ti][j][ve]);
             }
             const int total_k = ct_fac * n;
             for (int idx = kh; idx < total_k; idx += kKGrp) {
               const int ti = gdp_divn<HN>(idx, n), j = idx - ti * n;
-              float* kb = fb + (long)(t0 + ti) * R + 1 + (long)j * (GKD + 64 + 1);
+              float* kb = fb + (int64_t)(t0 + ti) * R + 1 + (int64_t)j * (GKD + 64 + 1);
               kb[kd] = bfv(sm.upd.kq[ti][j][kd]) * sm.upd.r[ti][j];
             }
             if (tid < ct_fac) {
-              fb[(long)(t0 + tid) * R] = FUSE_AB ? sm.s_gdec[t0 + tid] : sm.upd.gdec[tid];
+              fb[(int64_t)(t0 + tid) * R] = FUSE_AB ? sm.s_gdec[t0 + tid] : sm.upd.gdec[tid];
             }
             if (tid < total_k) {
               const int ti = gdp_divn<HN>(tid, n), j = tid - ti * n;
-              fb[(long)(t0 + ti) * R + 1 + (long)j * (GKD + 64 + 1) + GKD + 64] =
+              fb[(int64_t)(t0 + ti) * R + 1 + (int64_t)j * (GKD + 64 + 1) + GKD + 64] =
                   FUSE_AB ? sm.s_bt[t0 + ti][j] : sm.upd.bt[ti][j];
             }
           }
@@ -1247,16 +1247,16 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
               if constexpr (FUSE_GATE) {
                 sm.upd.o_raw[ti][e] = ob;
               } else {
-                kr->o[(long)(b0 + t0 + ti) * kr->op + (long)h * 64 + e] = ob;
+                kr->o[(int64_t)(b0 + t0 + ti) * kr->op + (int64_t)h * 64 + e] = ob;
               }
             }
           }
           if (!kr->anchor && (kr->verify || (t0 + ti + 1 == len))) {
             const int wcol = kr->verify ? (t0 + ti) : 0;
             if (wcol < kr->iw) {
-              const int wr = kr->sidx[(long)s * kr->is0 + (long)wcol * kr->is1];
+              const int wr = kr->sidx[(int64_t)s * kr->is0 + (int64_t)wcol * kr->is1];
               if (wr >= 0 && wr < kr->slots) {
-                float* sp = kr->state + (long)wr * kr->ss0 + (long)h * kr->ss1 + (long)e * GKD;
+                float* sp = kr->state + (int64_t)wr * kr->ss0 + (int64_t)h * kr->ss1 + (int64_t)e * GKD;
 #pragma unroll
                 for (int m = 0; m < kF4; ++m)
                   *(float4*)(sp + 4 * (part + kRowL * m)) =
@@ -1275,7 +1275,7 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
           const int c0 = lane * 2;
           const uint32_t o01 = *(const uint32_t*)&sm.upd.o_raw[w][c0];
           const float o0 = bf16w_lo(o01), o1 = bf16w_hi(o01);
-          const unsigned short* zp_row = kgn->z_gate + (long)t * kgn->zp + (long)h * 64 + c0;
+          const unsigned short* zp_row = kgn->z_gate + (int64_t)t * kgn->zp + (int64_t)h * 64 + c0;
           float z0, z1;
           if ((((uintptr_t)kgn->z_gate & 3u) == 0u) && ((kgn->zp & 1) == 0)) {
             const uint32_t z01 = *(const uint32_t*)zp_row;
@@ -1289,7 +1289,7 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
           const float u1 = gdp_siluf(z1) * o1;
           const float ss = halo_wave_sum(u0 * u0 + u1 * u1);
           const float rs = rsqrtf(ss * (1.0f / 64.0f) + kgn->norm_eps);
-          const float* gw_p = kgn->o_norm_w + (long)h * 64 + c0;
+          const float* gw_p = kgn->o_norm_w + (int64_t)h * 64 + c0;
           float gw0, gw1;
           if (((uintptr_t)kgn->o_norm_w & 7u) == 0u) {
             const float2 gw = *(const float2*)gw_p;
@@ -1301,7 +1301,7 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
           }
           const unsigned short ho0 = bf_rne(u0 * rs * gw0);
           const unsigned short ho1 = bf_rne(u1 * rs * gw1);
-          unsigned short* dst = kgn->o + (long)t * kgn->op + (long)h * 64 + c0;
+          unsigned short* dst = kgn->o + (int64_t)t * kgn->op + (int64_t)h * 64 + c0;
           if (kgn->o_aligned) {
             *(uint32_t*)dst = (uint32_t)ho0 | ((uint32_t)ho1 << 16);
           } else {
@@ -1332,9 +1332,9 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
       if (sm.s_flag) {
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
         const int p = h >> 1;
-        const long col0 = (long)p * 128 + (long)lane * 4;
+        const int64_t col0 = (int64_t)p * 128 + (int64_t)lane * 4;
         for (int t = b0 + w; t < b0 + len; t += kWaves) {
-          const unsigned short* or_ = k4->o + (long)t * k4->op + col0;
+          const unsigned short* or_ = k4->o + (int64_t)t * k4->op + col0;
           float v[4];
           if (k4->o_aligned) {
             const uint2 raw = *(const uint2*)or_;
@@ -1352,13 +1352,13 @@ __device__ __forceinline__ void halo_gdp_anchor_v64_body(GdpArgs g) {
           float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
           m = halo_wave_max(m);
           const float sc = m > 0.0f ? m * (1.0f / 127.0f) : 1.0f;
-          if (lane == 0) k4->os[(long)t * k4->osp + p] = sc;
+          if (lane == 0) k4->os[(int64_t)t * k4->osp + p] = sc;
           const float isc = 1.0f / sc;
           const uint32_t pk = q8_pack4<true>(v[0], v[1], v[2], v[3], isc);
           if (k4->o_aligned) {
-            *(uint32_t*)(k4->oq + (long)t * k4->oqp + col0) = pk;
+            *(uint32_t*)(k4->oq + (int64_t)t * k4->oqp + col0) = pk;
           } else {
-            signed char* qr = k4->oq + (long)t * k4->oqp + col0;
+            signed char* qr = k4->oq + (int64_t)t * k4->oqp + col0;
             qr[0] = (signed char)(pk & 0xffu);
             qr[1] = (signed char)((pk >> 8) & 0xffu);
             qr[2] = (signed char)((pk >> 16) & 0xffu);
@@ -1510,15 +1510,15 @@ __global__ __launch_bounds__(256) void halo_gdp_chunk_kernel(GdpArgs g) {
   const int b0 = g.cu[s], e0 = g.cu[s + 1];
   if (e0 <= b0 || g.iw < 1) return;
   const int n = g.n;
-  const int slot = g.sidx[(long)s * g.is0];
+  const int slot = g.sidx[(int64_t)s * g.is0];
   if (slot < 0) {
     for (int idx = tid; idx < (e0 - b0) * GVS; idx += 256)
-      g.o[(long)(b0 + idx / GVS) * g.op + (long)h * g.V + sl * GVS + idx % GVS] = 0;
+      g.o[(int64_t)(b0 + idx / GVS) * g.op + (int64_t)h * g.V + sl * GVS + idx % GVS] = 0;
     return;
   }
   if (slot >= g.slots) return;
   const bool warm = !g.init || g.init[s] != 0;
-  const long sbase_st = (long)slot * g.ss0 + (long)h * g.ss1;
+  const int64_t sbase_st = (int64_t)slot * g.ss0 + (int64_t)h * g.ss1;
 
   // State tiles in gfx1151 WMMA layout: C[m = 16w + 2r + hi][n = 16et + lo].
   v8f St[2];
@@ -1526,7 +1526,7 @@ __global__ __launch_bounds__(256) void halo_gdp_chunk_kernel(GdpArgs g) {
   for (int et = 0; et < 2; ++et) {
     if (warm) {
       const int e = sl * GVS + et * 16 + lo, d0 = w * 16 + 8 * hi;
-      const float* sp = g.state + sbase_st + (long)e * GKD + d0;
+      const float* sp = g.state + sbase_st + (int64_t)e * GKD + d0;
       const float4 a = *(const float4*)sp, b = *(const float4*)(sp + 4);
       v8f raw = { a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w };
       St[et] = accFromLinear(raw, hi);
@@ -1548,8 +1548,8 @@ __global__ __launch_bounds__(256) void halo_gdp_chunk_kernel(GdpArgs g) {
     pk0 = pk1 = pk2 = pk3 = z4;
     if (krow < Lc) {
       const int st = c0 + krow, tq = divn(st, n);
-      const unsigned short* kp = g.k + (long)(b0 + tq) * g.kp +
-                                 (long)(h * n + (st - tq * n)) * GKD + kpart * 32;
+      const unsigned short* kp = g.k + (int64_t)(b0 + tq) * g.kp +
+                                 (int64_t)(h * n + (st - tq * n)) * GKD + kpart * 32;
       pk0 = *(const halo_u32x4*)(kp + 0);
       pk1 = *(const halo_u32x4*)(kp + 8);
       pk2 = *(const halo_u32x4*)(kp + 16);
@@ -1559,7 +1559,7 @@ __global__ __launch_bounds__(256) void halo_gdp_chunk_kernel(GdpArgs g) {
     {
       const int i = n - 1 - (c0 - divn(c0, n) * n) + qrow * n;
       if (i < Lc) {
-        const unsigned short* qp = g.q + (long)(b0 + divn(c0 + i, n)) * g.qp + (long)h * GKD + qpart * 16;
+        const unsigned short* qp = g.q + (int64_t)(b0 + divn(c0 + i, n)) * g.qp + (int64_t)h * GKD + qpart * 16;
         pq0 = *(const halo_u32x4*)qp;
         pq1 = *(const halo_u32x4*)(qp + 8);
       }
@@ -1568,7 +1568,7 @@ __global__ __launch_bounds__(256) void halo_gdp_chunk_kernel(GdpArgs g) {
       const int i0 = (w >> 1) * 16 + 8 * hi, st0 = c0 + i0;
       const int tq0 = divn(st0, n);
       int j = st0 - tq0 * n;
-      const unsigned short* vb = g.v + (long)(b0 + tq0) * g.vp + (long)h * n * g.V + sl * GVS + (w & 1) * 16 + lo;
+      const unsigned short* vb = g.v + (int64_t)(b0 + tq0) * g.vp + (int64_t)h * n * g.V + sl * GVS + (w & 1) * 16 + lo;
 #pragma unroll
       for (int r = 0; r < 4; ++r) {
         pv0[r] = i0 + r < Lc ? ldg_u16(vb + j * g.V) : 0u;
@@ -1586,13 +1586,13 @@ __global__ __launch_bounds__(256) void halo_gdp_chunk_kernel(GdpArgs g) {
       pl1 = 0u;
       if (i0 < Lc) {
         const int st = c0 + i0, tq = divn(st, n), t = b0 + tq, j = st - tq * n;
-        if (w == 1) pl0 = ldg_u16(g.b + (long)t * g.bp + h * n + j);
-        else if (j == 0) pl0 = ldg_u16(g.a + (long)t * g.ap + h);
+        if (w == 1) pl0 = ldg_u16(g.b + (int64_t)t * g.bp + h * n + j);
+        else if (j == 0) pl0 = ldg_u16(g.a + (int64_t)t * g.ap + h);
       }
       if (i0 + 1 < Lc) {
         const int st = c0 + i0 + 1, tq = divn(st, n), t = b0 + tq, j = st - tq * n;
-        if (w == 1) pl1 = ldg_u16(g.b + (long)t * g.bp + h * n + j);
-        else if (j == 0) pl1 = ldg_u16(g.a + (long)t * g.ap + h);
+        if (w == 1) pl1 = ldg_u16(g.b + (int64_t)t * g.bp + h * n + j);
+        else if (j == 0) pl1 = ldg_u16(g.a + (int64_t)t * g.ap + h);
       }
     }
   };
@@ -1862,7 +1862,7 @@ __global__ __launch_bounds__(256) void halo_gdp_chunk_kernel(GdpArgs g) {
         const int qi = 4 * w + c, sq = sm.qstep[qi];
         if (sq >= 0) {
           const int t = sm.qtok[qi];
-          g.o[(long)t * g.op + (long)h * g.V + sl * GVS + lane] =
+          g.o[(int64_t)t * g.op + (int64_t)h * g.V + sl * GVS + lane] =
               (unsigned short)(bf16_hi_rne_nan(oa[c]) >> 16);
         }
       }
@@ -1914,7 +1914,7 @@ __global__ __launch_bounds__(256) void halo_gdp_chunk_kernel(GdpArgs g) {
   for (int et = 0; et < 2; ++et) {
     const v8f lin = accToLinear(St[et], hi);
     const int e = sl * GVS + et * 16 + lo, d0 = w * 16 + 8 * hi;
-    float* sp = g.state + sbase_st + (long)e * GKD + d0;
+    float* sp = g.state + sbase_st + (int64_t)e * GKD + d0;
     *(float4*)sp = make_float4(lin[0], lin[1], lin[2], lin[3]);
     *(float4*)(sp + 4) = make_float4(lin[4], lin[5], lin[6], lin[7]);
   }
@@ -2135,7 +2135,7 @@ __global__ __launch_bounds__(256) void halo_gdp_prep_kernel(GdpArgs g, GdpScr sc
   const int b0 = g.cu[s], e0 = g.cu[s + 1];
   const int steps = (e0 - b0) * HN, c0 = kb * GCL;
   const int Lc = steps - c0 < GCL ? steps - c0 : GCL;
-  const long srow = (long)h * sc.S + (long)b0 * HN + c0;
+  const int64_t srow = (int64_t)h * sc.S + (int64_t)b0 * HN + c0;
   const float neg_ea = -expf(g.alog[h]), dtb = g.dtb[h];
 
   const int krow0 = tid >> 3, kpart = tid & 7, qrow = tid >> 3, qpart = tid & 7;
@@ -2148,9 +2148,9 @@ __global__ __launch_bounds__(256) void halo_gdp_prep_kernel(GdpArgs g, GdpScr sc
 #pragma unroll
   for (int c = 0; c < 4; ++c) pk[c] = zero;
   if constexpr (HN == 2) {
-    const long kp = g.kp;
+    const int64_t kp = g.kp;
     const unsigned short* kb_p =
-        g.k + (long)(b0 + (c0 >> 1) + (krow0 >> 1)) * kp + (long)(h * 2 + (krow0 & 1)) * GKD + kpart * 8;
+        g.k + (int64_t)(b0 + (c0 >> 1) + (krow0 >> 1)) * kp + (int64_t)(h * 2 + (krow0 & 1)) * GKD + kpart * 8;
     if (krow0 < Lc) {
       pk[0] = *(const halo_u32x4*)kb_p;
       pk[1] = *(const halo_u32x4*)(kb_p + 64);
@@ -2161,9 +2161,9 @@ __global__ __launch_bounds__(256) void halo_gdp_prep_kernel(GdpArgs g, GdpScr sc
       pk[3] = *(const halo_u32x4*)(kb1 + 64);
     }
   } else if constexpr (HN == 4) {
-    const long kp = g.kp;
+    const int64_t kp = g.kp;
     const unsigned short* kb_p =
-        g.k + (long)(b0 + (c0 >> 2) + (krow0 >> 2)) * kp + (long)(h * 4 + (krow0 & 3)) * GKD + kpart * 8;
+        g.k + (int64_t)(b0 + (c0 >> 2) + (krow0 >> 2)) * kp + (int64_t)(h * 4 + (krow0 & 3)) * GKD + kpart * 8;
     if (krow0 < Lc) {
       pk[0] = *(const halo_u32x4*)kb_p;
       pk[1] = *(const halo_u32x4*)(kb_p + 64);
@@ -2177,20 +2177,20 @@ __global__ __launch_bounds__(256) void halo_gdp_prep_kernel(GdpArgs g, GdpScr sc
     const int st0 = c0 + krow0, tq0 = divn_c<3>(st0), j0 = st0 - tq0 * 3;
     if (krow0 < Lc) {
       const unsigned short* kp0 =
-          g.k + (long)(b0 + tq0) * g.kp + (long)(h * 3 + j0) * GKD + kpart * 8;
+          g.k + (int64_t)(b0 + tq0) * g.kp + (int64_t)(h * 3 + j0) * GKD + kpart * 8;
       pk[0] = *(const halo_u32x4*)kp0;
       pk[1] = *(const halo_u32x4*)(kp0 + 64);
     }
     if (krow0 + 32 < Lc) {
       const int tq1 = tq0 + 10 + (j0 >= 1), j1 = (j0 == 0) ? 2 : (j0 - 1);
       const unsigned short* kp1 =
-          g.k + (long)(b0 + tq1) * g.kp + (long)(h * 3 + j1) * GKD + kpart * 8;
+          g.k + (int64_t)(b0 + tq1) * g.kp + (int64_t)(h * 3 + j1) * GKD + kpart * 8;
       pk[2] = *(const halo_u32x4*)kp1;
       pk[3] = *(const halo_u32x4*)(kp1 + 64);
     }
   }
   if ((HN < 4 || qrow < 16) && qi_ < Lc) {
-    const unsigned short* qp = g.q + (long)(b0 + c0_div + qrow) * g.qp + (long)h * GKD + qpart * 8;
+    const unsigned short* qp = g.q + (int64_t)(b0 + c0_div + qrow) * g.qp + (int64_t)h * GKD + qpart * 8;
     pq[0] = *(const halo_u32x4*)qp;
     pq[1] = *(const halo_u32x4*)(qp + 64);
   }
@@ -2199,30 +2199,30 @@ __global__ __launch_bounds__(256) void halo_gdp_prep_kernel(GdpArgs g, GdpScr sc
     if constexpr (HN == 2) {
       const int tok = b0 + c0_div + lane;
       if (w == 0) {
-        if (i0 < Lc) pl0 = ldg_u16(g.a + (long)tok * g.ap + h);
+        if (i0 < Lc) pl0 = ldg_u16(g.a + (int64_t)tok * g.ap + h);
       } else {
-        if (i0 < Lc) pl0 = ldg_u16(g.b + (long)tok * g.bp + h * 2);
-        if (i0 + 1 < Lc) pl1 = ldg_u16(g.b + (long)tok * g.bp + h * 2 + 1);
+        if (i0 < Lc) pl0 = ldg_u16(g.b + (int64_t)tok * g.bp + h * 2);
+        if (i0 + 1 < Lc) pl1 = ldg_u16(g.b + (int64_t)tok * g.bp + h * 2 + 1);
       }
     } else if constexpr (HN == 4) {
       const int tok = b0 + c0_div + (lane >> 1);
       if (w == 0) {
-        if (i0 < Lc && (lane & 1) == 0) pl0 = ldg_u16(g.a + (long)tok * g.ap + h);
+        if (i0 < Lc && (lane & 1) == 0) pl0 = ldg_u16(g.a + (int64_t)tok * g.ap + h);
       } else {
         const int j0 = (lane & 1) * 2;
-        if (i0 < Lc) pl0 = ldg_u16(g.b + (long)tok * g.bp + h * 4 + j0);
-        if (i0 + 1 < Lc) pl1 = ldg_u16(g.b + (long)tok * g.bp + h * 4 + j0 + 1);
+        if (i0 < Lc) pl0 = ldg_u16(g.b + (int64_t)tok * g.bp + h * 4 + j0);
+        if (i0 + 1 < Lc) pl1 = ldg_u16(g.b + (int64_t)tok * g.bp + h * 4 + j0 + 1);
       }
     } else {
       if (i0 < Lc) {
         const int st = c0 + i0, tq = divn_c<3>(st), j = st - tq * 3;
-        if (w == 1) pl0 = ldg_u16(g.b + (long)(b0 + tq) * g.bp + h * 3 + j);
-        else if (j == 0) pl0 = ldg_u16(g.a + (long)(b0 + tq) * g.ap + h);
+        if (w == 1) pl0 = ldg_u16(g.b + (int64_t)(b0 + tq) * g.bp + h * 3 + j);
+        else if (j == 0) pl0 = ldg_u16(g.a + (int64_t)(b0 + tq) * g.ap + h);
       }
       if (i0 + 1 < Lc) {
         const int st = c0 + i0 + 1, tq = divn_c<3>(st), j = st - tq * 3;
-        if (w == 1) pl1 = ldg_u16(g.b + (long)(b0 + tq) * g.bp + h * 3 + j);
-        else if (j == 0) pl1 = ldg_u16(g.a + (long)(b0 + tq) * g.ap + h);
+        if (w == 1) pl1 = ldg_u16(g.b + (int64_t)(b0 + tq) * g.bp + h * 3 + j);
+        else if (j == 0) pl1 = ldg_u16(g.a + (int64_t)(b0 + tq) * g.ap + h);
       }
     }
   }
@@ -2409,7 +2409,7 @@ __global__ __launch_bounds__(256) void halo_gdp_prep_kernel(GdpArgs g, GdpScr sc
       if (fi < Lc) sc.fac[srow + fi] = make_float2(sm.eg[fi] * sm.r[fi], sm.eg[GCL - 1]);
     } else if (tid >= 192 && tid < 192 + GQR) {
       const int qi = tid - 192, sq = sm.qstep[qi];
-      if (sq >= 0) sc.eq[(long)h * sc.T + sm.qtok[qi]] = ex2(sm.gh[sq] + sm.gl[sq]) * sm.rq[qi];
+      if (sq >= 0) sc.eq[(int64_t)h * sc.T + sm.qtok[qi]] = ex2(sm.gh[sq] + sm.gl[sq]) * sm.rq[qi];
     }
   }
   lds_barrier();
@@ -2637,7 +2637,7 @@ __global__ __launch_bounds__(256) void halo_gdp_prep_kernel(GdpArgs g, GdpScr sc
           v8f v;
           v[0] = acc[0] * bt0.x; v[1] = acc[1] * bt0.y; v[2] = acc[2] * bt0.z; v[3] = acc[3] * bt0.w;
           v[4] = acc[4] * bt1.x; v[5] = acc[5] * bt1.y; v[6] = acc[6] * bt1.z; v[7] = acc[7] * bt1.w;
-          unsigned short* ptb = sc.pt + ((long)h * sc.T + b0 + c0_div) * 128;
+          unsigned short* ptb = sc.pt + ((int64_t)h * sc.T + b0 + c0_div) * 128;
           unsigned short *dh, *dl;
           if (mq == 0) {
             if constexpr (HN == 2) {
@@ -2701,22 +2701,22 @@ __global__ __launch_bounds__(256) void halo_gdp_scan_kernel(GdpArgs g, GdpScr sc
   const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, lo = lane & 15, hi = lane >> 4;
   const int b0 = g.cu[s], e0 = g.cu[s + 1];
   if (e0 <= b0 || g.iw < 1) return;
-  const int slot = g.sidx[(long)s * g.is0];
+  const int slot = g.sidx[(int64_t)s * g.is0];
   if (slot < 0) {
     for (int idx = tid; idx < (e0 - b0) * GVS; idx += 256)
-      g.o[(long)(b0 + idx / GVS) * g.op + (long)h * g.V + sl * GVS + idx % GVS] = 0;
+      g.o[(int64_t)(b0 + idx / GVS) * g.op + (int64_t)h * g.V + sl * GVS + idx % GVS] = 0;
     return;
   }
   if (slot >= g.slots) return;
   const bool warm = !g.init || g.init[s] != 0;
-  const long sbase_st = (long)slot * g.ss0 + (long)h * g.ss1;
+  const int64_t sbase_st = (int64_t)slot * g.ss0 + (int64_t)h * g.ss1;
 
   v8f St[2];
 #pragma unroll
   for (int et = 0; et < 2; ++et) {
     if (warm) {
       const int e = sl * GVS + et * 16 + lo, d0 = w * 16 + 8 * hi;
-      const float* sp = g.state + sbase_st + (long)e * GKD + d0;
+      const float* sp = g.state + sbase_st + (int64_t)e * GKD + d0;
       const float4 a = *(const float4*)sp, b = *(const float4*)(sp + 4);
       v8f raw = { a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w };
       St[et] = accFromLinear(raw, hi);
@@ -2726,7 +2726,7 @@ __global__ __launch_bounds__(256) void halo_gdp_scan_kernel(GdpArgs g, GdpScr sc
   }
 
   const int steps = (e0 - b0) * HN;
-  const long srow0 = (long)h * sc.S + (long)b0 * HN;
+  const int64_t srow0 = (int64_t)h * sc.S + (int64_t)b0 * HN;
   const halo_u32x4 z4 = { 0u, 0u, 0u, 0u };
   halo_u32x4 pk0 = z4, pk1 = z4, pk2 = z4, pk3 = z4;
   halo_u32x4 pq0 = z4, pq1 = z4;
@@ -2743,17 +2743,17 @@ __global__ __launch_bounds__(256) void halo_gdp_scan_kernel(GdpArgs g, GdpScr sc
     const int qtok0 = b0 + c0_div;
     const int nq = divn_c<HN>(Lc - 1 - qbase) + 1;
     if constexpr (HN == 2) {
-      const long kp = g.kp;
+      const int64_t kp = g.kp;
       const unsigned short* kb =
-          g.k + (long)(b0 + (c0 >> 1) + (kr0 >> 1)) * kp + (long)(h * 2 + (kr0 & 1)) * GKD + kpart * 8;
+          g.k + (int64_t)(b0 + (c0 >> 1) + (kr0 >> 1)) * kp + (int64_t)(h * 2 + (kr0 & 1)) * GKD + kpart * 8;
       pk0 = (kr0 + 0  < Lc) ? *(const halo_u32x4*)(kb)           : z4;
       pk1 = (kr0 + 16 < Lc) ? *(const halo_u32x4*)(kb +  8 * kp) : z4;
       pk2 = (kr0 + 32 < Lc) ? *(const halo_u32x4*)(kb + 16 * kp) : z4;
       pk3 = (kr0 + 48 < Lc) ? *(const halo_u32x4*)(kb + 24 * kp) : z4;
     } else if constexpr (HN == 4) {
-      const long kp = g.kp;
+      const int64_t kp = g.kp;
       const unsigned short* kb =
-          g.k + (long)(b0 + (c0 >> 2) + (kr0 >> 2)) * kp + (long)(h * 4 + (kr0 & 3)) * GKD + kpart * 8;
+          g.k + (int64_t)(b0 + (c0 >> 2) + (kr0 >> 2)) * kp + (int64_t)(h * 4 + (kr0 & 3)) * GKD + kpart * 8;
       pk0 = (kr0 + 0  < Lc) ? *(const halo_u32x4*)(kb)           : z4;
       pk1 = (kr0 + 16 < Lc) ? *(const halo_u32x4*)(kb +  4 * kp) : z4;
       pk2 = (kr0 + 32 < Lc) ? *(const halo_u32x4*)(kb +  8 * kp) : z4;
@@ -2763,7 +2763,7 @@ __global__ __launch_bounds__(256) void halo_gdp_scan_kernel(GdpArgs g, GdpScr sc
         if (row >= Lc) return z4;
         const int st = c0 + row, tq = divn_c<3>(st);
         const unsigned short* kp =
-            g.k + (long)(b0 + tq) * g.kp + (long)(h * 3 + (st - tq * 3)) * GKD + kpart * 8;
+            g.k + (int64_t)(b0 + tq) * g.kp + (int64_t)(h * 3 + (st - tq * 3)) * GKD + kpart * 8;
         return *(const halo_u32x4*)kp;
       };
       pk0 = load_k(kr0 + 0);
@@ -2773,16 +2773,16 @@ __global__ __launch_bounds__(256) void halo_gdp_scan_kernel(GdpArgs g, GdpScr sc
     }
     pq0 = pq1 = z4;
     if (qrow < kMaxQ && qrow < nq) {
-      const unsigned short* qp = g.q + (long)(qtok0 + qrow) * g.qp + (long)h * GKD + qpart * 8;
+      const unsigned short* qp = g.q + (int64_t)(qtok0 + qrow) * g.qp + (int64_t)h * GKD + qpart * 8;
       pq0 = *(const halo_u32x4*)qp;
       pq1 = *(const halo_u32x4*)(qp + 64);
     }
     {
       const int i0 = (w >> 1) * 16 + 8 * hi, st0 = c0 + i0;
-      const long vp = g.vp;
+      const int64_t vp = g.vp;
       if constexpr (HN == 2) {
         const unsigned short* vb =
-            g.v + (long)(b0 + (st0 >> 1)) * vp + (long)h * 2 * g.V + sl * GVS + (w & 1) * 16 + lo;
+            g.v + (int64_t)(b0 + (st0 >> 1)) * vp + (int64_t)h * 2 * g.V + sl * GVS + (w & 1) * 16 + lo;
         pv0[0] = (i0 + 0 < Lc) ? ldg_u16(vb) : 0u;
         pv0[1] = (i0 + 1 < Lc) ? ldg_u16(vb + g.V) : 0u;
         pv0[2] = (i0 + 2 < Lc) ? ldg_u16(vb + vp) : 0u;
@@ -2794,7 +2794,7 @@ __global__ __launch_bounds__(256) void halo_gdp_scan_kernel(GdpArgs g, GdpScr sc
         pv1[3] = (i0 + 7 < Lc) ? ldg_u16(vb2 + vp + g.V) : 0u;
       } else if constexpr (HN == 4) {
         const unsigned short* vb =
-            g.v + (long)(b0 + (st0 >> 2)) * vp + (long)h * 4 * g.V + sl * GVS + (w & 1) * 16 + lo;
+            g.v + (int64_t)(b0 + (st0 >> 2)) * vp + (int64_t)h * 4 * g.V + sl * GVS + (w & 1) * 16 + lo;
         pv0[0] = (i0 + 0 < Lc) ? ldg_u16(vb + 0 * g.V) : 0u;
         pv0[1] = (i0 + 1 < Lc) ? ldg_u16(vb + 1 * g.V) : 0u;
         pv0[2] = (i0 + 2 < Lc) ? ldg_u16(vb + 2 * g.V) : 0u;
@@ -2808,7 +2808,7 @@ __global__ __launch_bounds__(256) void halo_gdp_scan_kernel(GdpArgs g, GdpScr sc
         const int tq0 = divn_c<3>(st0);
         int j = st0 - tq0 * 3;
         const unsigned short* vb =
-            g.v + (long)(b0 + tq0) * vp + (long)h * 3 * g.V + sl * GVS + (w & 1) * 16 + lo;
+            g.v + (int64_t)(b0 + tq0) * vp + (int64_t)h * 3 * g.V + sl * GVS + (w & 1) * 16 + lo;
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
           pv0[r] = i0 + r < Lc ? ldg_u16(vb + j * g.V) : 0u;
@@ -2826,7 +2826,7 @@ __global__ __launch_bounds__(256) void halo_gdp_scan_kernel(GdpArgs g, GdpScr sc
       if (tid < Lc) pe = sc.fac[srow0 + c0 + tid].x;
     } else if (tid < GCL + kMaxQ) {
       const int qi = tid - GCL;
-      if (qi < nq) pe = sc.eq[(long)h * sc.T + qtok0 + qi];
+      if (qi < nq) pe = sc.eq[(int64_t)h * sc.T + qtok0 + qi];
     } else if (tid == GCL + GQR) {
       pe = sc.fac[srow0 + c0].y;
     }
@@ -2838,7 +2838,7 @@ __global__ __launch_bounds__(256) void halo_gdp_scan_kernel(GdpArgs g, GdpScr sc
     const int qtok0 = b0 + c0_div;
     const int nq = divn_c<HN>(Lc - 1 - qbase) + 1;
     const unsigned short* twb = sc.tw + (srow0 + c0) * 128;
-    const unsigned short* ptb = sc.pt + ((long)h * sc.T + qtok0) * 128;
+    const unsigned short* ptb = sc.pt + ((int64_t)h * sc.T + qtok0) * 128;
     gdp_fetch_tw_pt<HN>(twb, ptb, Lc, nq, tid, pm1_row, pm0, pm1, pm2, pm3);
   };
   fetch(0);
@@ -2949,7 +2949,7 @@ __global__ __launch_bounds__(256) void halo_gdp_scan_kernel(GdpArgs g, GdpScr sc
           const int qi = q_off + lo;
           if (qi < nq) {
             unsigned short* dst =
-                g.o + (long)(qtok0 + qi) * g.op + (long)h * g.V + sl * GVS + nt * 16 + 8 * hi;
+                g.o + (int64_t)(qtok0 + qi) * g.op + (int64_t)h * g.V + sl * GVS + nt * 16 + 8 * hi;
             if (g.o_aligned) {
               *(halo_u32x4*)dst = halo_u32x4{
                   bf16x2_rne_nan(oa[0], oa[1]), bf16x2_rne_nan(oa[2], oa[3]),
@@ -3039,7 +3039,7 @@ __global__ __launch_bounds__(256) void halo_gdp_scan_kernel(GdpArgs g, GdpScr sc
   for (int et = 0; et < 2; ++et) {
     const v8f lin = accToLinear(St[et], hi);
     const int e = sl * GVS + et * 16 + lo, d0 = w * 16 + 8 * hi;
-    float* sp = g.state + sbase_st + (long)e * GKD + d0;
+    float* sp = g.state + sbase_st + (int64_t)e * GKD + d0;
     *(float4*)sp = make_float4(lin[0], lin[1], lin[2], lin[3]);
     *(float4*)(sp + 4) = make_float4(lin[4], lin[5], lin[6], lin[7]);
   }
@@ -3137,20 +3137,20 @@ __global__ __launch_bounds__(256) HALO_WAVES(4) void halo_gdp_scan_v16_kernel(Gd
   const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, lo = lane & 15, hi = lane >> 4;
   const int b0 = g.cu[s], e0 = g.cu[s + 1];
   if (e0 <= b0 || g.iw < 1) return;
-  const int slot = g.sidx[(long)s * g.is0];
+  const int slot = g.sidx[(int64_t)s * g.is0];
   if (slot < 0) {
     for (int idx = tid; idx < (e0 - b0) * GVS16; idx += 256)
-      g.o[(long)(b0 + idx / GVS16) * g.op + (long)h * g.V + sl * GVS16 + idx % GVS16] = 0;
+      g.o[(int64_t)(b0 + idx / GVS16) * g.op + (int64_t)h * g.V + sl * GVS16 + idx % GVS16] = 0;
     return;
   }
   if (slot >= g.slots) return;
   const bool warm = !g.init || g.init[s] != 0;
-  const long sbase_st = (long)slot * g.ss0 + (long)h * g.ss1;
+  const int64_t sbase_st = (int64_t)slot * g.ss0 + (int64_t)h * g.ss1;
 
   v8f St;
   if (warm) {
     const int e = sl * GVS16 + lo, d0 = w * 16 + 8 * hi;
-    const float* sp = g.state + sbase_st + (long)e * GKD + d0;
+    const float* sp = g.state + sbase_st + (int64_t)e * GKD + d0;
     const float4 a = *(const float4*)sp, b = *(const float4*)(sp + 4);
     v8f raw = { a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w };
     St = accFromLinear(raw, hi);
@@ -3159,7 +3159,7 @@ __global__ __launch_bounds__(256) HALO_WAVES(4) void halo_gdp_scan_v16_kernel(Gd
   }
 
   const int steps = (e0 - b0) * HN;
-  const long srow0 = (long)h * sc.S + (long)b0 * HN;
+  const int64_t srow0 = (int64_t)h * sc.S + (int64_t)b0 * HN;
   const halo_u32x4 z4 = { 0u, 0u, 0u, 0u };
   halo_u32x4 pk0 = z4, pk1 = z4, pk2 = z4, pk3 = z4;
   halo_u32x4 pq0 = z4, pq1 = z4;
@@ -3176,17 +3176,17 @@ __global__ __launch_bounds__(256) HALO_WAVES(4) void halo_gdp_scan_v16_kernel(Gd
     const int qtok0 = b0 + c0_div;
     const int nq = divn_c<HN>(Lc - 1 - qbase) + 1;
     if constexpr (HN == 2) {
-      const long kp = g.kp;
+      const int64_t kp = g.kp;
       const unsigned short* kb =
-          g.k + (long)(b0 + (c0 >> 1) + (kr0 >> 1)) * kp + (long)(h * 2 + (kr0 & 1)) * GKD + kpart * 8;
+          g.k + (int64_t)(b0 + (c0 >> 1) + (kr0 >> 1)) * kp + (int64_t)(h * 2 + (kr0 & 1)) * GKD + kpart * 8;
       pk0 = (kr0 + 0  < Lc) ? *(const halo_u32x4*)(kb)           : z4;
       pk1 = (kr0 + 16 < Lc) ? *(const halo_u32x4*)(kb +  8 * kp) : z4;
       pk2 = (kr0 + 32 < Lc) ? *(const halo_u32x4*)(kb + 16 * kp) : z4;
       pk3 = (kr0 + 48 < Lc) ? *(const halo_u32x4*)(kb + 24 * kp) : z4;
     } else if constexpr (HN == 4) {
-      const long kp = g.kp;
+      const int64_t kp = g.kp;
       const unsigned short* kb =
-          g.k + (long)(b0 + (c0 >> 2) + (kr0 >> 2)) * kp + (long)(h * 4 + (kr0 & 3)) * GKD + kpart * 8;
+          g.k + (int64_t)(b0 + (c0 >> 2) + (kr0 >> 2)) * kp + (int64_t)(h * 4 + (kr0 & 3)) * GKD + kpart * 8;
       pk0 = (kr0 + 0  < Lc) ? *(const halo_u32x4*)(kb)           : z4;
       pk1 = (kr0 + 16 < Lc) ? *(const halo_u32x4*)(kb +  4 * kp) : z4;
       pk2 = (kr0 + 32 < Lc) ? *(const halo_u32x4*)(kb +  8 * kp) : z4;
@@ -3196,7 +3196,7 @@ __global__ __launch_bounds__(256) HALO_WAVES(4) void halo_gdp_scan_v16_kernel(Gd
         if (row >= Lc) return z4;
         const int st = c0 + row, tq = divn_c<3>(st);
         const unsigned short* kp =
-            g.k + (long)(b0 + tq) * g.kp + (long)(h * 3 + (st - tq * 3)) * GKD + kpart * 8;
+            g.k + (int64_t)(b0 + tq) * g.kp + (int64_t)(h * 3 + (st - tq * 3)) * GKD + kpart * 8;
         return *(const halo_u32x4*)kp;
       };
       pk0 = load_k(kr0 + 0);
@@ -3206,16 +3206,16 @@ __global__ __launch_bounds__(256) HALO_WAVES(4) void halo_gdp_scan_v16_kernel(Gd
     }
     pq0 = pq1 = z4;
     if (qrow < kMaxQ && qrow < nq) {
-      const unsigned short* qp = g.q + (long)(qtok0 + qrow) * g.qp + (long)h * GKD + qpart * 8;
+      const unsigned short* qp = g.q + (int64_t)(qtok0 + qrow) * g.qp + (int64_t)h * GKD + qpart * 8;
       pq0 = *(const halo_u32x4*)qp;
       pq1 = *(const halo_u32x4*)(qp + 64);
     }
     if (w < 4) {
       const int i0 = w * 16 + 8 * hi, st0 = c0 + i0;
-      const long vp = g.vp;
+      const int64_t vp = g.vp;
       if constexpr (HN == 2) {
         const unsigned short* vb =
-            g.v + (long)(b0 + (st0 >> 1)) * vp + (long)h * 2 * g.V + sl * GVS16 + lo;
+            g.v + (int64_t)(b0 + (st0 >> 1)) * vp + (int64_t)h * 2 * g.V + sl * GVS16 + lo;
         pv0[0] = (i0 + 0 < Lc) ? ldg_u16(vb) : 0u;
         pv0[1] = (i0 + 1 < Lc) ? ldg_u16(vb + g.V) : 0u;
         pv0[2] = (i0 + 2 < Lc) ? ldg_u16(vb + vp) : 0u;
@@ -3227,7 +3227,7 @@ __global__ __launch_bounds__(256) HALO_WAVES(4) void halo_gdp_scan_v16_kernel(Gd
         pv1[3] = (i0 + 7 < Lc) ? ldg_u16(vb2 + vp + g.V) : 0u;
       } else if constexpr (HN == 4) {
         const unsigned short* vb =
-            g.v + (long)(b0 + (st0 >> 2)) * vp + (long)h * 4 * g.V + sl * GVS16 + lo;
+            g.v + (int64_t)(b0 + (st0 >> 2)) * vp + (int64_t)h * 4 * g.V + sl * GVS16 + lo;
         pv0[0] = (i0 + 0 < Lc) ? ldg_u16(vb + 0 * g.V) : 0u;
         pv0[1] = (i0 + 1 < Lc) ? ldg_u16(vb + 1 * g.V) : 0u;
         pv0[2] = (i0 + 2 < Lc) ? ldg_u16(vb + 2 * g.V) : 0u;
@@ -3241,7 +3241,7 @@ __global__ __launch_bounds__(256) HALO_WAVES(4) void halo_gdp_scan_v16_kernel(Gd
         const int tq0 = divn_c<3>(st0);
         int j = st0 - tq0 * 3;
         const unsigned short* vb =
-            g.v + (long)(b0 + tq0) * vp + (long)h * 3 * g.V + sl * GVS16 + lo;
+            g.v + (int64_t)(b0 + tq0) * vp + (int64_t)h * 3 * g.V + sl * GVS16 + lo;
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
           pv0[r] = i0 + r < Lc ? ldg_u16(vb + j * g.V) : 0u;
@@ -3259,7 +3259,7 @@ __global__ __launch_bounds__(256) HALO_WAVES(4) void halo_gdp_scan_v16_kernel(Gd
       if (tid < Lc) pe = sc.fac[srow0 + c0 + tid].x;
     } else if (tid < GCL + kMaxQ) {
       const int qi = tid - GCL;
-      if (qi < nq) pe = sc.eq[(long)h * sc.T + qtok0 + qi];
+      if (qi < nq) pe = sc.eq[(int64_t)h * sc.T + qtok0 + qi];
     } else if (tid == GCL + GQR) {
       pe = sc.fac[srow0 + c0].y;
     }
@@ -3271,7 +3271,7 @@ __global__ __launch_bounds__(256) HALO_WAVES(4) void halo_gdp_scan_v16_kernel(Gd
     const int qtok0 = b0 + c0_div;
     const int nq = divn_c<HN>(Lc - 1 - qbase) + 1;
     const unsigned short* twb = sc.tw + (srow0 + c0) * 128;
-    const unsigned short* ptb = sc.pt + ((long)h * sc.T + qtok0) * 128;
+    const unsigned short* ptb = sc.pt + ((int64_t)h * sc.T + qtok0) * 128;
     gdp_fetch_tw_pt<HN>(twb, ptb, Lc, nq, tid, pm1_row, pm0, pm1, pm2, pm3);
   };
   fetch(0);
@@ -3429,7 +3429,7 @@ __global__ __launch_bounds__(256) HALO_WAVES(4) void halo_gdp_scan_v16_kernel(Gd
         oa = accToLinear(oa + o1, hi);
         if (qi < nq) {
           unsigned short* dst =
-              g.o + (long)(qtok0 + qi) * g.op + (long)h * g.V + sl * GVS16 + 8 * hi;
+              g.o + (int64_t)(qtok0 + qi) * g.op + (int64_t)h * g.V + sl * GVS16 + 8 * hi;
           if (g.o_aligned) {
             *(halo_u32x4*)dst = halo_u32x4{
                 bf16x2_rne_nan(oa[0], oa[1]), bf16x2_rne_nan(oa[2], oa[3]),
@@ -3472,7 +3472,7 @@ __global__ __launch_bounds__(256) HALO_WAVES(4) void halo_gdp_scan_v16_kernel(Gd
   {
     const v8f lin = accToLinear(St, hi);
     const int e = sl * GVS16 + lo, d0 = w * 16 + 8 * hi;
-    float* sp = g.state + sbase_st + (long)e * GKD + d0;
+    float* sp = g.state + sbase_st + (int64_t)e * GKD + d0;
     *(float4*)sp = make_float4(lin[0], lin[1], lin[2], lin[3]);
     *(float4*)(sp + 4) = make_float4(lin[4], lin[5], lin[6], lin[7]);
   }

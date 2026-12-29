@@ -307,8 +307,8 @@ __global__ __launch_bounds__(WM * WN * 32) void r3dh_gemm_wa8_tiled_kernel(
 }
 
 template <int Bits, int WM, int WN, int TM, int TN, int ASYM, int UNR, bool CANPART = false>
-void r3dh_tiled_launch(long a, long ascale, long wq, long ws, long asum, long c, int M, int K,
-                       int N, long stream) {
+void r3dh_tiled_launch(int64_t a, int64_t ascale, int64_t wq, int64_t ws, int64_t asum, int64_t c, int M, int K,
+                       int N, int64_t stream) {
   constexpr int BM = WM * TM * 16, BN = WN * TN * 16;
   if (N % BN)
     throw std::runtime_error("r4d gemm_wa8_tiled: N is not a multiple of this variant's block");
@@ -326,8 +326,8 @@ void r3dh_tiled_launch(long a, long ascale, long wq, long ws, long asum, long c,
 }
 
 template <int Bits>
-void r3dh_gemm_wa8_tiled_impl(long a, long ascale, long wq, long ws, long asum, long c,
-                              int M, int K, int N, long stream, int variant, bool asym) {
+void r3dh_gemm_wa8_tiled_impl(int64_t a, int64_t ascale, int64_t wq, int64_t ws, int64_t asum, int64_t c,
+                              int M, int K, int N, int64_t stream, int variant, bool asym) {
   constexpr int GRP  = Bits == 4 ? R3DH_GEMM_W4A8_GROUP : R3DH_GEMM_W8A8_GROUP;
   constexpr int BK   = Bits == 4 ? 64 : 32;
   constexpr int UNRG = GRP / BK;
@@ -361,13 +361,13 @@ void r3dh_gemm_wa8_tiled_impl(long a, long ascale, long wq, long ws, long asum, 
 
 }  // namespace
 
-void r3dh_gemm_w4a8_tiled(long a, long ascale, long wq, long ws, long c, int M, int K, int N,
-                          long stream, int variant) {
+void r3dh_gemm_w4a8_tiled(int64_t a, int64_t ascale, int64_t wq, int64_t ws, int64_t c, int M, int K, int N,
+                          int64_t stream, int variant) {
   r3dh_gemm_wa8_tiled_impl<4>(a, ascale, wq, ws, 0, c, M, K, N, stream, variant, false);
 }
 
-void r3dh_gemm_w8a8_tiled(long a, long ascale, long wq, long ws, long c, int M, int K, int N,
-                          long stream, int variant) {
+void r3dh_gemm_w8a8_tiled(int64_t a, int64_t ascale, int64_t wq, int64_t ws, int64_t c, int M, int K, int N,
+                          int64_t stream, int variant) {
   r3dh_gemm_wa8_tiled_impl<8>(a, ascale, wq, ws, 0, c, M, K, N, stream, variant, false);
 }
 
@@ -388,7 +388,7 @@ extern "C" int r3dh_rad_gemm_w4a8_tiled(const RadArgs* a, RadStream s) {
     if (is_asym(a)) return R3DH_NO(RAD_E_UNSUPPORTED);   /* no zero plane in libr3d's form */
     R3DH_TRY("gemm_w4a8_tiled",
         r3dh_gemm_w4a8_tiled(r3dh_addr(g.a), r3dh_addr(g.ascale), r3dh_addr(g.b), r3dh_addr(g.bscale),
-                             r3dh_addr(g.y), (int)g.M, (int)g.K, (int)g.N, (long)(uintptr_t)s,
+                             r3dh_addr(g.y), (int)g.M, (int)g.K, (int)g.N, (int64_t)(uintptr_t)s,
                              tv.variant));
     return RAD_OK;
 }
@@ -412,13 +412,13 @@ extern "C" int r3dh_rad_gemm_w4a8_prefill(const RadArgs* a, RadStream s) {
     else if (pv.bm == 256 && pv.bn == 128) variant = 900;
     R3DH_TRY("gemm_w4a8_prefill",
         r3dh_gemm_w4a8_tiled(r3dh_addr(g.a), r3dh_addr(g.ascale), r3dh_addr(g.b), r3dh_addr(g.bscale),
-                             r3dh_addr(g.y), (int)g.M, (int)g.K, (int)g.N, (long)(uintptr_t)s,
+                             r3dh_addr(g.y), (int)g.M, (int)g.K, (int)g.N, (int64_t)(uintptr_t)s,
                              variant));
     return RAD_OK;
 }
 
-extern "C" void r3dh_gemm_w4a8_prefill(long a, long ascale, long wq, long ws, long c, int M,
-                                       int K, int N, long stream, int variant) {
+extern "C" void r3dh_gemm_w4a8_prefill(int64_t a, int64_t ascale, int64_t wq, int64_t ws, int64_t c, int M,
+                                       int K, int N, int64_t stream, int variant) {
     if (!a || !ascale || !wq || !ws || !c || M <= 0 || K <= 0 || N <= 0) return;
     if ((K % R3DH_GEMM_W4A8_GROUP) || (N % 256)) return;
     int tv = 0;
@@ -446,7 +446,7 @@ extern "C" int r3dh_rad_gemm_w8a8_tiled(const RadArgs* a, RadStream s) {
     if (rc != RAD_OK) return rc;
     R3DH_TRY("gemm_w8a8_tiled",
         r3dh_gemm_w8a8_tiled(r3dh_addr(g.a), r3dh_addr(g.ascale), r3dh_addr(g.b), r3dh_addr(g.bscale),
-                             r3dh_addr(g.y), (int)g.M, (int)g.K, (int)g.N, (long)(uintptr_t)s,
+                             r3dh_addr(g.y), (int)g.M, (int)g.K, (int)g.N, (int64_t)(uintptr_t)s,
                              tv.variant));
     return RAD_OK;
 }

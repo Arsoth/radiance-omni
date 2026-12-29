@@ -35,6 +35,12 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#include <hip/hip_runtime_api.h>
+#ifdef __noinline__
+#undef __noinline__
+#endif
+#endif
 
 /* libhalo's HALO_AR_TWOSHOT_WIDE_MAX_ELEMS, restated because this file must not include halo.h.
  * halo_ar_entry.hip static_asserts the two against each other. */
@@ -5156,6 +5162,22 @@ extern "C" int rad_plugin_uses_generic(void) { return 1; }
  * resolve kernels without the engine's code-object check, and a library for an absent card would
  * choose the stored form of every weight it has a row for. */
 extern "C" int rad_plugin_open(void) {
+#ifdef _WIN32
+    int n = 0;
+    if (hipGetDeviceCount(&n) != hipSuccess || n <= 0) {
+        (void)hipGetLastError();
+        return RAD_E_UNSUPPORTED;
+    }
+    for (int i = 0; i < n; ++i) {
+        hipDeviceProp_t p{};
+        if (hipGetDeviceProperties(&p, i) == hipSuccess) {
+            if (std::strncmp(p.gcnArchName, "gfx115", 6) == 0) return RAD_OK;
+        } else {
+            (void)hipGetLastError();
+        }
+    }
+    return RAD_E_UNSUPPORTED;
+#else
     if (::access("/dev/kfd", R_OK | W_OK) != 0) return RAD_E_UNSUPPORTED;
     const char* root = "/sys/class/kfd/kfd/topology/nodes";
     DIR* d = opendir(root);
@@ -5175,6 +5197,7 @@ extern "C" int rad_plugin_open(void) {
     }
     closedir(d);
     return halo ? RAD_OK : RAD_E_UNSUPPORTED;
+#endif
 }
 
 static const RadKernelSchemaSubset& plugin_schemas(void) {
@@ -5603,8 +5626,8 @@ extern "C" int halo_cfg_ar_tail(const RadArgs* a) {
 extern "C" int halo_cfg_prefetch_nb(const RadArgs* a) {
     return TUNE(a, tPrefetch, "nb");
 }
-extern "C" long halo_cfg_ar_ts_min(const RadArgs* a) {
-    return (long)tune_i(a, tAr, NELEM(tAr), "ts_min");
+extern "C" int64_t halo_cfg_ar_ts_min(const RadArgs* a) {
+    return (int64_t)tune_i(a, tAr, NELEM(tAr), "ts_min");
 }
 extern "C" void halo_cfg_topk(const RadArgs* a, HaloTopkCfg* out) {
     out->rc  = 0;                      /* derived from pt1 at issue; see the note at tTopk */

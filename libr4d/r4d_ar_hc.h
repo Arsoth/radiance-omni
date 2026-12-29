@@ -24,7 +24,7 @@ struct R4dArGather {
   const int* sorted;          // [T] the (token * top_k + slot) each sorted row holds
   const unsigned short* sh;   // [M, sh_ld] the shared arm, or null
   const unsigned short* sg;   // [M, sg_ld] its gate, or null
-  long ye_ld, ew_ld, sh_ld, sg_ld;
+  int64_t ye_ld, ew_ld, sh_ld, sg_ld;
   int top_k, T, sig;
 };
 
@@ -53,13 +53,13 @@ __device__ __forceinline__ int4 r4d_ar_gather_word(const R4dArGather& G,
     int ii[kU];
 #pragma unroll
     for (int u = 0; u < kU; ++u) {
-      ii[u] = j0 + u < K ? (INV ? inv[(long)row * K + j0 + u] : s_i[r * K + j0 + u]) : -1;
-      v[u] = *reinterpret_cast<const int4*>(G.ye + (long)(ii[u] < 0 ? 0 : ii[u]) * G.ye_ld + i0);
+      ii[u] = j0 + u < K ? (INV ? inv[(int64_t)row * K + j0 + u] : s_i[r * K + j0 + u]) : -1;
+      v[u] = *reinterpret_cast<const int4*>(G.ye + (int64_t)(ii[u] < 0 ? 0 : ii[u]) * G.ye_ld + i0);
     }
 #pragma unroll
     for (int u = 0; u < kU; ++u) {
       if (ii[u] < 0) continue;
-      const float wj = INV ? bf2f(G.ew[(long)row * G.ew_ld + j0 + u]) : s_w[r * K + j0 + u];
+      const float wj = INV ? bf2f(G.ew[(int64_t)row * G.ew_ld + j0 + u]) : s_w[r * K + j0 + u];
       const unsigned short* ve = reinterpret_cast<const unsigned short*>(&v[u]);
 #pragma unroll
       for (int e = 0; e < 8; ++e) acc[e] += wj * bf2f(ve[e]);
@@ -73,12 +73,12 @@ __device__ __forceinline__ int4 r4d_ar_gather_word(const R4dArGather& G,
   } else {
     float gate;
     if (INV) {
-      const float v0 = bf2f(G.sg[(long)row * G.sg_ld]);
+      const float v0 = bf2f(G.sg[(int64_t)row * G.sg_ld]);
       gate = G.sig ? (1.0f / (1.0f + __expf(-v0))) : v0;
     } else {
       gate = s_g[r];
     }
-    const unsigned short* shp = G.sh + (long)row * G.sh_ld + i0;
+    const unsigned short* shp = G.sh + (int64_t)row * G.sh_ld + i0;
 #pragma unroll
     for (int e = 0; e < 8; ++e) {
       const unsigned short g = arg_bf16_rne(acc[e]);
@@ -94,14 +94,14 @@ __device__ __forceinline__ int4 r4d_ar_gather_word(const R4dArGather& G,
 // hc_write reads back from memory.
 __device__ __forceinline__ void r4d_ar_hc_write_word(const unsigned short* __restrict__ inj,
                                                      unsigned short* __restrict__ h, int row,
-                                                     int i0, int n, int hc, long irow, long hrow,
+                                                     int i0, int n, int hc, int64_t irow, int64_t hrow,
                                                      const unsigned short* yv) {
   float v[8];
 #pragma unroll
   for (int j = 0; j < 8; ++j) v[j] = bf2f(yv[j]);
   for (int c = 0; c < hc; ++c) {
-    const float g = bf2f(inj[(long)row * irow + c]);
-    int4* hp = reinterpret_cast<int4*>(h + (long)row * hrow + (long)c * n + i0);
+    const float g = bf2f(inj[(int64_t)row * irow + c]);
+    int4* hp = reinterpret_cast<int4*>(h + (int64_t)row * hrow + (int64_t)c * n + i0);
     int4 hv = *hp;
     unsigned short* he = reinterpret_cast<unsigned short*>(&hv);
 #pragma unroll
@@ -133,13 +133,13 @@ struct R4dArHcPre {
 };
 __device__ __forceinline__ void r4d_ar_hc_write_load(const unsigned short* __restrict__ inj,
                                                      const unsigned short* __restrict__ h, int row,
-                                                     int i0, int n, int hc, long irow, long hrow,
+                                                     int i0, int n, int hc, int64_t irow, int64_t hrow,
                                                      R4dArHcPre& p) {
 #pragma unroll
   for (int c = 0; c < R4D_ARHC_MAX; ++c) {
     if (c < hc) {
-      p.g[c] = bf2f(inj[(long)row * irow + c]);
-      p.hv[c] = R4dArI4(*reinterpret_cast<const int4*>(h + (long)row * hrow + (long)c * n + i0));
+      p.g[c] = bf2f(inj[(int64_t)row * irow + c]);
+      p.hv[c] = R4dArI4(*reinterpret_cast<const int4*>(h + (int64_t)row * hrow + (int64_t)c * n + i0));
     } else {
       p.g[c] = 0.0f;
       p.hv[c] = R4dArI4(0, 0, 0, 0);
@@ -147,7 +147,7 @@ __device__ __forceinline__ void r4d_ar_hc_write_load(const unsigned short* __res
   }
 }
 __device__ __forceinline__ void r4d_ar_hc_write_apply_i4(unsigned short* __restrict__ h, int row,
-                                                         int i0, int n, int hc, long hrow,
+                                                         int i0, int n, int hc, int64_t hrow,
                                                          const int4& yw, R4dArHcPre& p) {
   const unsigned int yu[4] = {(unsigned int)yw.x, (unsigned int)yw.y,
                               (unsigned int)yw.z, (unsigned int)yw.w};
@@ -170,12 +170,12 @@ __device__ __forceinline__ void r4d_ar_hc_write_apply_i4(unsigned short* __restr
       const unsigned short hi = f2bf(bf2f((unsigned short)(hu[q] >> 16))     + p.g[c] * v[2 * q + 1]);
       ou[q] = (unsigned int)lo | ((unsigned int)hi << 16);
     }
-    *reinterpret_cast<int4*>(h + (long)row * hrow + (long)c * n + i0) =
+    *reinterpret_cast<int4*>(h + (int64_t)row * hrow + (int64_t)c * n + i0) =
         make_int4((int)ou[0], (int)ou[1], (int)ou[2], (int)ou[3]);
   }
 }
 __device__ __forceinline__ void r4d_ar_hc_write_apply(unsigned short* __restrict__ h, int row,
-                                                      int i0, int n, int hc, long hrow,
+                                                      int i0, int n, int hc, int64_t hrow,
                                                       const unsigned short* yv, R4dArHcPre& p) {
   const int4 yw = make_int4((int)((unsigned int)yv[0] | ((unsigned int)yv[1] << 16)),
                             (int)((unsigned int)yv[2] | ((unsigned int)yv[3] << 16)),

@@ -63,15 +63,15 @@ void r3dh_attn_wide_kernel(const uint16_t* __restrict__ gq, const uint16_t* __re
     if (slen <= 0 || q0 >= slen) return;
 
     const int d0 = wave * DW;
-    const uint16_t* qb = gq + (long)head * HD + d0;
-    const uint16_t* kb = gk + (long)head * HD + d0;
-    const uint16_t* vb = gv + (long)head * HD + d0;
+    const uint16_t* qb = gq + (int64_t)head * HD + d0;
+    const uint16_t* kb = gk + (int64_t)head * HD + d0;
+    const uint16_t* vb = gv + (int64_t)head * HD + d0;
     const float mul = scale * 1.44269504089f;
 
     D::frag qf[NS];
     {
         const int qr = min(q0 + c, slen - 1);
-        const uint16_t* p = qb + (long)(s0 + qr) * q_ld;
+        const uint16_t* p = qb + (int64_t)(s0 + qr) * q_ld;
         #pragma unroll
         for (int t = 0; t < NS; ++t) {
             const uint4 u0 = *(const uint4*)(p + 16 * t);
@@ -91,7 +91,7 @@ void r3dh_attn_wide_kernel(const uint16_t* __restrict__ gq, const uint16_t* __re
         for (int j = 0; j < KT / 16; ++j) {
             v8f sp = (v8f){0, 0, 0, 0, 0, 0, 0, 0};
             const int kr = min(k0 + 16 * j + c, slen - 1);
-            const uint16_t* p = kb + (long)(s0 + kr) * k_ld;
+            const uint16_t* p = kb + (int64_t)(s0 + kr) * k_ld;
             #pragma unroll
             for (int t = 0; t < NS; ++t) {
                 const uint4 u0 = *(const uint4*)(p + 16 * t);
@@ -147,8 +147,8 @@ void r3dh_attn_wide_kernel(const uint16_t* __restrict__ gq, const uint16_t* __re
                 uint32_t w8[8];
                 #pragma unroll
                 for (int q = 0; q < 8; ++q) {
-                    const uint16_t* r0 = vb + (long)(s0 + min(k0 + 16 * ks + 2 * q, slen - 1)) * v_ld;
-                    const uint16_t* r1 = vb + (long)(s0 + min(k0 + 16 * ks + 2 * q + 1, slen - 1)) * v_ld;
+                    const uint16_t* r0 = vb + (int64_t)(s0 + min(k0 + 16 * ks + 2 * q, slen - 1)) * v_ld;
+                    const uint16_t* r1 = vb + (int64_t)(s0 + min(k0 + 16 * ks + 2 * q + 1, slen - 1)) * v_ld;
                     w8[q] = (uint32_t)r0[16 * t + c] | ((uint32_t)r1[16 * t + c] << 16);
                 }
                 acc[t] = D::wmma(D::mk(w8), pf, acc[t]);
@@ -160,7 +160,7 @@ void r3dh_attn_wide_kernel(const uint16_t* __restrict__ gq, const uint16_t* __re
     __syncthreads();
     if (q0 + c >= slen) return;
     const float inv = sL[c] > 0.0f ? 1.0f / sL[c] : 0.0f;
-    uint16_t* op = go + (long)(s0 + q0 + c) * o_ld + (long)head * HD + d0;
+    uint16_t* op = go + (int64_t)(s0 + q0 + c) * o_ld + (int64_t)head * HD + d0;
     #pragma unroll
     for (int t = 0; t < NS; ++t)
         #pragma unroll

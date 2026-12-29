@@ -32,14 +32,14 @@ constexpr int kHcMax   = 8;      // streams; the reference refuses hc <= 1 and n
  * weight is [vocab, n] and a wide output would need a different weight shape. */
 __global__ __launch_bounds__(kThreads)
 void hc_enter_kernel(const unsigned short* __restrict__ x, unsigned short* __restrict__ h,
-                     long rows, long n, int hc, long xrow, long hrow) {
-    const long r = blockIdx.x;
+                     int64_t rows, int64_t n, int hc, int64_t xrow, int64_t hrow) {
+    const int64_t r = blockIdx.x;
     if (r >= rows) return;
     const unsigned short* xp = x + r * xrow;
     unsigned short*       hp = h + r * hrow;
-    for (long i = (long)blockIdx.y * kThreads + threadIdx.x; i < n; i += (long)gridDim.y * kThreads) {
+    for (int64_t i = (int64_t)blockIdx.y * kThreads + threadIdx.x; i < n; i += (int64_t)gridDim.y * kThreads) {
         const unsigned short v = xp[i];
-        for (int c = 0; c < hc; ++c) hp[(long)c * n + i] = v;
+        for (int c = 0; c < hc; ++c) hp[(int64_t)c * n + i] = v;
     }
 }
 
@@ -49,8 +49,8 @@ void hc_enter_kernel(const unsigned short* __restrict__ x, unsigned short* __res
  * block input and gates only, never the residual. */
 __device__ __forceinline__ void hc_write_kernel_body(const unsigned short* __restrict__ y, const unsigned short* __restrict__ inj,
                      unsigned short* __restrict__ h,
-                     long rows, long n, int hc, long yrow, long irow, long hrow) {
-    const long r = blockIdx.x;
+                     int64_t rows, int64_t n, int hc, int64_t yrow, int64_t irow, int64_t hrow) {
+    const int64_t r = blockIdx.x;
     if (r >= rows) return;
     /* Gains go through LDS, not a register array: with a runtime `hc`, `g[c]` would be a dynamic
      * private index, which the compiler spills to scratch. */
@@ -59,10 +59,10 @@ __device__ __forceinline__ void hc_write_kernel_body(const unsigned short* __res
     __syncthreads();
     const unsigned short* yp = y + r * yrow;
     unsigned short*       hp = h + r * hrow;
-    for (long i = (long)blockIdx.y * kThreads + threadIdx.x; i < n; i += (long)gridDim.y * kThreads) {
+    for (int64_t i = (int64_t)blockIdx.y * kThreads + threadIdx.x; i < n; i += (int64_t)gridDim.y * kThreads) {
         const float v = bf2f(yp[i]);
         for (int c = 0; c < hc; ++c) {
-            unsigned short* p = hp + (long)c * n + i;
+            unsigned short* p = hp + (int64_t)c * n + i;
             *p = f2bf(bf2f(*p) + s_g[c] * v);
         }
     }
@@ -73,7 +73,7 @@ template <class CH = HaloUnchained>
 __global__ __launch_bounds__(kThreads)
 void hc_write_kernel(const unsigned short* __restrict__ y, const unsigned short* __restrict__ inj,
                      unsigned short* __restrict__ h,
-                     long rows, long n, int hc, long yrow, long irow, long hrow) {
+                     int64_t rows, int64_t n, int hc, int64_t yrow, int64_t irow, int64_t hrow) {
     if (CH::on) r3dh_chain_wait();
     hc_write_kernel_body(y, inj, h, rows, n, hc, yrow, irow, hrow);
     if (CH::on) r3dh_chain_done();
@@ -93,23 +93,23 @@ void hc_write_kernel(const unsigned short* __restrict__ y, const unsigned short*
  * own slot's block of the table, and projection and additive rows may share one launch. */
 __global__ __launch_bounds__(kThreads)
 void hc_project_kernel(unsigned short* __restrict__ h, const float* __restrict__ v,
-                       const int32_t* __restrict__ on, long rows, long n, long hrow, long vsep,
+                       const int32_t* __restrict__ on, int64_t rows, int64_t n, int64_t hrow, int64_t vsep,
                        float scale) {
-    const long r = blockIdx.x;
+    const int64_t r = blockIdx.x;
     if (r >= rows) return;
     const int32_t sw = on[r];
     if (sw == 0) return;                   /* a row's switch: the whole workgroup takes it */
-    unsigned short* hp = h + r * hrow + (long)blockIdx.y * n;
+    unsigned short* hp = h + r * hrow + (int64_t)blockIdx.y * n;
     if (sw < 0) {
-        const float* __restrict__ d = v + (-(long)sw - 1) + (long)blockIdx.y * vsep;
-        for (long i = threadIdx.x; i < n; i += kThreads)
+        const float* __restrict__ d = v + (-(int64_t)sw - 1) + (int64_t)blockIdx.y * vsep;
+        for (int64_t i = threadIdx.x; i < n; i += kThreads)
             hp[i] = f2bf(bf2f(hp[i]) + scale * d[i]);
         return;
     }
-    const float* __restrict__ d = v + ((long)sw - 1) + (long)blockIdx.y * vsep; /* this row's direction */
+    const float* __restrict__ d = v + ((int64_t)sw - 1) + (int64_t)blockIdx.y * vsep; /* this row's direction */
 
     float acc = 0.0f;
-    for (long i = threadIdx.x; i < n; i += kThreads) acc += bf2f(hp[i]) * d[i];
+    for (int64_t i = threadIdx.x; i < n; i += kThreads) acc += bf2f(hp[i]) * d[i];
     /* A wave sums itself and the waves meet in LDS, at kWave 32: the shuttle is the wave's own
      * width here, not the 64 a 64-wide __shfl_down would assume but gfx12 does not run. */
     __shared__ float s_g[kWaves];
@@ -124,7 +124,7 @@ void hc_project_kernel(unsigned short* __restrict__ h, const float* __restrict__
     __syncthreads();
 
     const float g = s_g[0];
-    for (long i = threadIdx.x; i < n; i += kThreads) hp[i] = f2bf(bf2f(hp[i]) - g * d[i]);
+    for (int64_t i = threadIdx.x; i < n; i += kThreads) hp[i] = f2bf(bf2f(hp[i]) - g * d[i]);
 }
 }  // namespace
 
@@ -157,7 +157,7 @@ extern "C" int r3d_rad_hc_enter(const RadArgs* a, RadStream s) {
     const unsigned blocks = (unsigned)((n + kThreads - 1) / kThreads);
     hipLaunchKernelGGL(hc_enter_kernel, dim3((unsigned)rows, blocks), dim3(kThreads), 0,
                        (hipStream_t)s, (const unsigned short*)x->data, (unsigned short*)h->data,
-                       (long)rows, (long)n, (int)hc, (long)xrow, (long)hrow);
+                       (int64_t)rows, (int64_t)n, (int)hc, (int64_t)xrow, (int64_t)hrow);
     return hipGetLastError() == hipSuccess ? RAD_OK : R3DH_NO(RAD_E_DEVICE);
 }
 
@@ -180,8 +180,8 @@ extern "C" int r3d_rad_hc_write(const RadArgs* a, RadStream stream) {
 #define R3DH_HCW(CH)                                                                              \
     R3DH_EMIT(stream, hc_write_kernel<CH>, dim3((unsigned)rows, blocks), dim3(kThreads), 0,       \
               (const unsigned short*)y->data, (const unsigned short*)inj->data,                   \
-              (unsigned short*)h->data, (long)rows, (long)n, (int)hc, (long)yrow, (long)irow,      \
-              (long)hrow)
+              (unsigned short*)h->data, (int64_t)rows, (int64_t)n, (int)hc, (int64_t)yrow, (int64_t)irow,      \
+              (int64_t)hrow)
     const int erc = r3dh_geti_or(a, "chain", 0) != 0 && rows <= 64 ? R3DH_HCW(r4dchain)
                                                                   : R3DH_HCW(HaloUnchained);
 #undef R3DH_HCW
@@ -211,6 +211,6 @@ extern "C" int r3d_rad_hc_project(const RadArgs* a, RadStream stream) {
 
     return R3DH_EMIT(stream, hc_project_kernel, dim3((unsigned)rows, (unsigned)hc), dim3(kThreads),
                     0, (unsigned short*)h->data, (const float*)v->data,
-                    (const int32_t*)on->data, (long)rows, (long)n, (long)hrow, (long)vsep,
+                    (const int32_t*)on->data, (int64_t)rows, (int64_t)n, (int64_t)hrow, (int64_t)vsep,
                     (float)r3dh_getf(a, "scale", 1.0));
 }

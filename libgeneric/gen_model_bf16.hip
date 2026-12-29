@@ -732,7 +732,7 @@ static int dispatch_thr(int thr, Fn&& fn) {
 
 static inline int emit_rc(int rc) { return rc == RAD_OK ? 0 : -4; }
 
-static int embed_lookup_bf16_emit(long tok, long wte, long x, int M, int n_embd, int n_vocab,
+static int embed_lookup_bf16_emit(int64_t tok, int64_t wte, int64_t x, int M, int n_embd, int n_vocab,
                                   int vocab_off, int x_ld, float mult, RadStream stream,
                                   bool chain = false) {
     if (!tok || !wte || !x) return -1;
@@ -759,7 +759,7 @@ static int embed_lookup_q_emit(const int32_t* tok, const void* wte, bool q, cons
                             (uint32_t)x_ld));
 }
 
-static int gather_rows_bf16_emit(long x, long idx, long y, int M, int n, int src_rows,
+static int gather_rows_bf16_emit(int64_t x, int64_t idx, int64_t y, int M, int n, int src_rows,
                                  int x_ld, int y_ld, RadStream stream, bool chain = false) {
     if (!x || !idx || !y) return -1;
     if (M <= 0 || n <= 0 || src_rows <= 0) return -2;
@@ -772,7 +772,7 @@ static int gather_rows_bf16_emit(long x, long idx, long y, int M, int n, int src
 }
 
 template <bool SCATTER>
-static int rows_u8_emit(long a, long idx, long b, int M, int n, int other_rows,
+static int rows_u8_emit(int64_t a, int64_t idx, int64_t b, int M, int n, int other_rows,
                         int a_ld, int b_ld, RadStream stream) {
     if (!a || !idx || !b) return -1;
     if (M <= 0 || n <= 0 || other_rows <= 0) return -2;
@@ -819,8 +819,8 @@ __global__ __launch_bounds__(256) void rmsnorm_short_kernel(
     }
 }
 
-static int rmsnorm_mult_launch(long x, long w, long y, int M, int n, float eps, float wadd,
-                               float mult, int w_f32, int x_ld, int y_ld, long stream,
+static int rmsnorm_mult_launch(int64_t x, int64_t w, int64_t y, int M, int n, float eps, float wadd,
+                               float mult, int w_f32, int x_ld, int y_ld, int64_t stream,
                                bool chain, bool rows_form = false) {
     if (!x || !y) return -1;
     if (M <= 0 || n <= 0) return -2;
@@ -846,8 +846,8 @@ static int rmsnorm_mult_launch(long x, long w, long y, int M, int n, float eps, 
     }));
 }
 
-static int rmsnorm_p_bf16_emit(long x, long y, int M, int n, float eps,
-                               int x_ld, int y_ld, long stream, bool chain) {
+static int rmsnorm_p_bf16_emit(int64_t x, int64_t y, int M, int n, float eps,
+                               int x_ld, int y_ld, int64_t stream, bool chain) {
     if (!x || !y) return -1;
     if (M <= 0 || n <= 0) return -2;
     if (!x_ld) x_ld = n;
@@ -859,14 +859,14 @@ static int rmsnorm_p_bf16_emit(long x, long y, int M, int n, float eps,
                             (uint32_t)y_ld, (uint32_t)M));
 }
 
-extern "C" int gen_rmsnorm_p_bf16(long x, long y, int M, int n, float eps,
-                                  int x_ld, int y_ld, long stream) {
+extern "C" int gen_rmsnorm_p_bf16(int64_t x, int64_t y, int M, int n, float eps,
+                                  int x_ld, int y_ld, int64_t stream) {
     return rmsnorm_p_bf16_emit(x, y, M, n, eps, x_ld, y_ld, stream, false);
 }
 
 template <typename TB = uint16_t>
-static int binary_bf16_emit(long a, long b, long y, int M, int n, int op, int a_ld, int b_ld,
-                            int y_ld, long stream, bool chain) {
+static int binary_bf16_emit(int64_t a, int64_t b, int64_t y, int M, int n, int op, int a_ld, int b_ld,
+                            int y_ld, int64_t stream, bool chain) {
     if (!a || !b || !y) return -1;
     if (M <= 0 || n <= 0) return -2;
     if (!a_ld) a_ld = n;
@@ -880,13 +880,13 @@ static int binary_bf16_emit(long a, long b, long y, int M, int n, int op, int a_
                             (uint32_t)b_ld, (uint32_t)y_ld, op, b_step, 1.0f));
 }
 
-extern "C" int gen_binary_bf16(long a, long b, long y, int M, int n, int op,
-                               int a_ld, int b_ld, int y_ld, long stream) {
+extern "C" int gen_binary_bf16(int64_t a, int64_t b, int64_t y, int M, int n, int op,
+                               int a_ld, int b_ld, int y_ld, int64_t stream) {
     return binary_bf16_emit<uint16_t>(a, b, y, M, n, op, a_ld, b_ld, y_ld, stream, false);
 }
 
 template <typename TY = uint16_t>
-static int sigmoid_emit(long x, long y, int M, int n, int x_ld, int y_ld, long stream, bool chain) {
+static int sigmoid_emit(int64_t x, int64_t y, int M, int n, int x_ld, int y_ld, int64_t stream, bool chain) {
     if (!x || !y) return -1;
     if (M <= 0 || n <= 0) return -2;
     if (!x_ld) x_ld = n;
@@ -920,7 +920,7 @@ static inline uint16_t f32_to_bf16_host(float f) {
 }
 
 template <typename T>
-static int fill_emit(long y, int M, int n, int y_ld, T bits, long stream, bool chain = false) {
+static int fill_emit(int64_t y, int M, int n, int y_ld, T bits, int64_t stream, bool chain = false) {
     if (!y) return -1;
     if (M <= 0 || n <= 0) return -2;
     if (!y_ld) y_ld = n;
@@ -932,17 +932,17 @@ static int fill_emit(long y, int M, int n, int y_ld, T bits, long stream, bool c
                             dim3(kThreads), 0, (T*)y, (uint32_t)n, (uint32_t)y_ld, bits));
 }
 
-extern "C" int gen_fill_bf16(long y, int M, int n, int y_ld, float value, long stream) {
+extern "C" int gen_fill_bf16(int64_t y, int M, int n, int y_ld, float value, int64_t stream) {
     return fill_emit<uint16_t>(y, M, n, y_ld, f32_to_bf16_host(value), stream);
 }
 
-extern "C" int gen_fill_f32(long y, int M, int n, int y_ld, float value, long stream) {
+extern "C" int gen_fill_f32(int64_t y, int M, int n, int y_ld, float value, int64_t stream) {
     uint32_t bits;
     std::memcpy(&bits, &value, sizeof bits);
     return fill_emit<uint32_t>(y, M, n, y_ld, bits, stream);
 }
 
-extern "C" int gen_fill_i32(long y, int M, int n, int y_ld, float value, long stream) {
+extern "C" int gen_fill_i32(int64_t y, int M, int n, int y_ld, float value, int64_t stream) {
     int32_t iv = 0;
     if (value == value) {
         const float r = std::nearbyintf(value);
@@ -954,8 +954,8 @@ extern "C" int gen_fill_i32(long y, int M, int n, int y_ld, float value, long st
 }
 
 template <typename T>
-static int logit_softcap_emit(long x, long y, int M, int n, float cap, int x_ld, int y_ld,
-                              long stream, bool chain) {
+static int logit_softcap_emit(int64_t x, int64_t y, int M, int n, float cap, int x_ld, int y_ld,
+                              int64_t stream, bool chain) {
     if (!x || !y) return -1;
     if (M <= 0 || n <= 0) return -2;
     if (!(cap > 0.0f)) return -3;
@@ -994,8 +994,8 @@ static int logit_softcap_emit(long x, long y, int M, int n, float cap, int x_ld,
                             (uint32_t)y_ld));
 }
 
-extern "C" int gen_scale_bf16(long x, long s, uint32_t s_dt, long y, int M, int n,
-                              int x_ld, int y_ld, long stream) {
+extern "C" int gen_scale_bf16(int64_t x, int64_t s, uint32_t s_dt, int64_t y, int M, int n,
+                              int x_ld, int y_ld, int64_t stream) {
     if (!x || !s || !y) return -1;
     if (M <= 0 || n <= 0) return -2;
     if (s_dt != RAD_F32 && s_dt != RAD_BF16) return -3;
@@ -1006,7 +1006,7 @@ extern "C" int gen_scale_bf16(long x, long s, uint32_t s_dt, long y, int M, int 
                             (uint16_t*)y, (uint32_t)n, (uint32_t)x_ld, (uint32_t)y_ld));
 }
 
-static int silu_mul_emit(long gu, long y, int M, int n, int gu_ld, int y_ld, long stream,
+static int silu_mul_emit(int64_t gu, int64_t y, int M, int n, int gu_ld, int y_ld, int64_t stream,
                          bool chain) {
     if (!gu || !y) return -1;
     if (M <= 0 || n <= 0) return -2;
@@ -1019,7 +1019,7 @@ static int silu_mul_emit(long gu, long y, int M, int n, int gu_ld, int y_ld, lon
                             (uint16_t*)y, (uint32_t)n, (uint32_t)gu_ld, (uint32_t)y_ld));
 }
 
-static int gelu_mul_emit(long gu, long y, int M, int n, int gu_ld, int y_ld, long stream,
+static int gelu_mul_emit(int64_t gu, int64_t y, int M, int n, int gu_ld, int y_ld, int64_t stream,
                          bool chain) {
     if (!gu || !y) return -1;
     if (M <= 0 || n <= 0) return -2;
@@ -1337,7 +1337,7 @@ static int rmsnorm_emit(const RadArgs* a, RadStream s, bool rows_form) {
         return rmsnorm_mult_launch(gen_addr(x), 0, gen_addr(y), (int)M, (int)n,
                                    (float)gen_getf(a, "eps", 1e-6), 0.0f,
                                    (float)gen_getf(a, "mult", 1.0), 0, (int)x_ld, (int)y_ld,
-                                   (long)(uintptr_t)s, gen_geti_or(a, "chain", 0) != 0) == 0
+                                   (int64_t)(uintptr_t)s, gen_geti_or(a, "chain", 0) != 0) == 0
                    ? RAD_OK : RAD_E_DEVICE;
     }
     if (!gen_contig(w)) return GEN_NO(RAD_E_STRIDE);
@@ -1354,7 +1354,7 @@ static int rmsnorm_emit(const RadArgs* a, RadStream s, bool rows_form) {
                              eps, wadd, mult, w_f32, (int)x_ld, (int)y_ld, s,
                              gen_geti_or(a, "chain", 0) != 0);
     return rmsnorm_mult_launch(gen_addr(x), gen_addr(w), gen_addr(y), (int)M, (int)n, eps, wadd,
-                               mult, w_f32, (int)x_ld, (int)y_ld, (long)(uintptr_t)s,
+                               mult, w_f32, (int)x_ld, (int)y_ld, (int64_t)(uintptr_t)s,
                                gen_geti_or(a, "chain", 0) != 0, rows_form) == 0
                ? RAD_OK : RAD_E_DEVICE;
 }
@@ -1406,7 +1406,7 @@ extern "C" int gen_rad_rmsnorm_p(const RadArgs* a, RadStream s) {
     const float eps = (float)gen_getf(a, "eps", 1e-6);
     const bool chain = gen_geti_or(a, "chain", 0) != 0 && M <= 64;
     return rmsnorm_p_bf16_emit(gen_addr(x), gen_addr(y), (int)M, (int)n, eps, (int)x_ld, (int)y_ld,
-                               (long)(uintptr_t)s, chain) == 0 ? RAD_OK : RAD_E_DEVICE;
+                               (int64_t)(uintptr_t)s, chain) == 0 ? RAD_OK : RAD_E_DEVICE;
 }
 
 /* ------------------------------------------------------------------ add / mul */
@@ -1457,7 +1457,7 @@ static int binary(const RadArgs* a, int mul, RadStream s) {
     const bool chain = gen_geti_or(a, "chain", 0) != 0 && M <= 64;
     if (mul_bf32)
         return binary_bf16_emit<float>(gen_addr(A), gen_addr(B), gen_addr(Y), (int)M, (int)n, mul,
-                                       (int)a_ld, (int)b_ld, (int)y_ld, (long)(uintptr_t)s,
+                                       (int)a_ld, (int)b_ld, (int)y_ld, (int64_t)(uintptr_t)s,
                                        chain) == 0 ? RAD_OK : RAD_E_DEVICE;
     if (div != 1.0)
         return gen_emit(s, binary_kernel<GenUnchained>, dim3((uint32_t)M), dim3(kThreads), 0,
@@ -1465,7 +1465,7 @@ static int binary(const RadArgs* a, int mul, RadStream s) {
                         (uint32_t)n, (uint32_t)a_ld, (uint32_t)b_ld, (uint32_t)y_ld, mul, 1u,
                         (float)div);
     return binary_bf16_emit<uint16_t>(gen_addr(A), gen_addr(B), gen_addr(Y), (int)M, (int)n, mul,
-                                      (int)a_ld, (int)b_ld, (int)y_ld, (long)(uintptr_t)s,
+                                      (int)a_ld, (int)b_ld, (int)y_ld, (int64_t)(uintptr_t)s,
                                       chain) == 0 ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -1501,7 +1501,7 @@ extern "C" int gen_rad_mul_weight(const RadArgs* a, RadStream s) {
                         (const uint16_t*)X->data, (const float*)W->data, (uint16_t*)Y->data,
                         (uint32_t)n, (uint32_t)x_ld, (uint32_t)y_ld, w_ld < 0 ? 0u : 1u);
     return gen_binary_bf16(gen_addr(X), gen_addr(W), gen_addr(Y), (int)M, (int)n, 1, (int)x_ld,
-                           (int)w_ld, (int)y_ld, (long)(uintptr_t)s) == 0 ? RAD_OK : RAD_E_DEVICE;
+                           (int)w_ld, (int)y_ld, (int64_t)(uintptr_t)s) == 0 ? RAD_OK : RAD_E_DEVICE;
 }
 
 extern "C" int gen_rad_lerp_sigmoid(const RadArgs* a, RadStream s) {
@@ -1555,9 +1555,9 @@ extern "C" int gen_rad_sigmoid(const RadArgs* a, RadStream s) {
     const bool chain = gen_geti_or(a, "chain", 0) != 0 && M <= 64;
     if (y->dtype == RAD_F32)
         return sigmoid_emit<float>(gen_addr(x), gen_addr(y), (int)M, (int)n, (int)x_ld, (int)y_ld,
-                                   (long)(uintptr_t)s, chain) == 0 ? RAD_OK : RAD_E_DEVICE;
+                                   (int64_t)(uintptr_t)s, chain) == 0 ? RAD_OK : RAD_E_DEVICE;
     return sigmoid_emit<uint16_t>(gen_addr(x), gen_addr(y), (int)M, (int)n, (int)x_ld, (int)y_ld,
-                                  (long)(uintptr_t)s, chain) == 0 ? RAD_OK : RAD_E_DEVICE;
+                                  (int64_t)(uintptr_t)s, chain) == 0 ? RAD_OK : RAD_E_DEVICE;
 }
 
 extern "C" int gen_rad_fill(const RadArgs* a, RadStream s) {
@@ -1574,11 +1574,11 @@ extern "C" int gen_rad_fill(const RadArgs* a, RadStream s) {
     const double v = gen_getf(a, "value", 0.0);
     const bool chain = gen_geti_or(a, "chain", 0) != 0 && M <= 64;
     const int e = (y->dtype == RAD_I32)
-        ? gen_fill_i32(gen_addr(y), (int)M, (int)n, (int)y_ld, (float)v, (long)(uintptr_t)s)
+        ? gen_fill_i32(gen_addr(y), (int)M, (int)n, (int)y_ld, (float)v, (int64_t)(uintptr_t)s)
         : (y->dtype == RAD_F32)
-        ? gen_fill_f32(gen_addr(y), (int)M, (int)n, (int)y_ld, (float)v, (long)(uintptr_t)s)
+        ? gen_fill_f32(gen_addr(y), (int)M, (int)n, (int)y_ld, (float)v, (int64_t)(uintptr_t)s)
         : fill_emit<uint16_t>(gen_addr(y), (int)M, (int)n, (int)y_ld,
-                              f32_to_bf16_host((float)v), (long)(uintptr_t)s, chain);
+                              f32_to_bf16_host((float)v), (int64_t)(uintptr_t)s, chain);
     return e == 0 ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -1595,9 +1595,9 @@ extern "C" int gen_rad_logit_softcap(const RadArgs* a, RadStream s) {
     const bool ch = gen_geti_or(a, "chain", 0) != 0 && M <= 64;
     const int rc = leg_bf16
         ? logit_softcap_emit<uint16_t>(gen_addr(x), gen_addr(y), (int)M, (int)n, cap,
-                                       (int)x_ld, (int)y_ld, (long)(uintptr_t)s, ch)
+                                       (int)x_ld, (int)y_ld, (int64_t)(uintptr_t)s, ch)
         : logit_softcap_emit<float>(gen_addr(x), gen_addr(y), (int)M, (int)n, cap,
-                                    (int)x_ld, (int)y_ld, (long)(uintptr_t)s, ch);
+                                    (int)x_ld, (int)y_ld, (int64_t)(uintptr_t)s, ch);
     return rc == 0 ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -1637,7 +1637,7 @@ extern "C" int gen_rad_scale(const RadArgs* a, RadStream s) {
     long long M, n, x_ld, y_ld;
     GEN_NEED(rad_xy_rows(a, x, y, y, true, &M, &n, &x_ld, &y_ld));
     return gen_scale_bf16(gen_addr(x), gen_addr(sc), sc->dtype, gen_addr(y), (int)M, (int)n,
-                          (int)x_ld, (int)y_ld, (long)(uintptr_t)s) == 0 ? RAD_OK : RAD_E_DEVICE;
+                          (int)x_ld, (int)y_ld, (int64_t)(uintptr_t)s) == 0 ? RAD_OK : RAD_E_DEVICE;
 }
 
 /* ------------------------------------------------------------------ silu_mul / gelu_mul */
@@ -1648,7 +1648,7 @@ extern "C" int gen_rad_silu_mul(const RadArgs* a, RadStream s) {
     long long M, n, gu_ld, y_ld;
     GEN_NEED(rad_gu_rows(a, gu, y, &M, &n, &gu_ld, &y_ld));
     return silu_mul_emit(gen_addr(gu), gen_addr(y), (int)M, (int)n, (int)gu_ld, (int)y_ld,
-                         (long)(uintptr_t)s,
+                         (int64_t)(uintptr_t)s,
                          gen_geti_or(a, "chain", 0) != 0 && M <= 1024) == 0 ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -1659,6 +1659,6 @@ extern "C" int gen_rad_gelu_mul(const RadArgs* a, RadStream s) {
     long long M, n, gu_ld, y_ld;
     GEN_NEED(rad_gu_rows(a, gu, y, &M, &n, &gu_ld, &y_ld));
     return gelu_mul_emit(gen_addr(gu), gen_addr(y), (int)M, (int)n, (int)gu_ld, (int)y_ld,
-                         (long)(uintptr_t)s,
+                         (int64_t)(uintptr_t)s,
                          gen_geti_or(a, "chain", 0) != 0 && M <= 64) == 0 ? RAD_OK : RAD_E_DEVICE;
 }

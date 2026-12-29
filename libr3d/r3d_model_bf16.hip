@@ -104,9 +104,9 @@ __global__ __launch_bounds__(THR) void rmsnorm_quant_fp8_kernel(
 
 static inline int row_count_ok(long long M) { return M > 0 && M <= 0x7fffffffLL; }
 
-extern "C" int r3d_rmsnorm_quant_fp8(long x, long res, long w, long q, long s, long ob, int M,
+extern "C" int r3d_rmsnorm_quant_fp8(int64_t x, int64_t res, int64_t w, int64_t q, int64_t s, int64_t ob, int M,
                                      int n, int group, float eps, float wadd, int x_ld, int res_ld,
-                                     int ob_ld, int q_ld, int s_ld, int wdt, long stream) {
+                                     int ob_ld, int q_ld, int s_ld, int wdt, int64_t stream) {
     if (!x || !w || !q || !s) return -1;
     if (M <= 0 || n <= 0) return -2;
     if (group != 128 && group != 256 && group != 512) return -2;
@@ -196,5 +196,5 @@ extern "C" int r3d_rad_rmsnorm_quant_fp8(const RadArgs* a, RadStream s) {
     return r3d_launch_ok(r3d_rmsnorm_quant_fp8(
         r3d_addr(x), r3d_addr(res), r3d_addr(w), r3d_addr(q), r3d_addr(sc), r3d_addr(ob), (int)M,
         (int)n, (int)group, eps, wadd, (int)x_ld, (int)res_ld, (int)ob_ld, (int)q_ld, (int)s_ld,
-        wdt, (long)(uintptr_t)s));
+        wdt, (int64_t)(uintptr_t)s));
 }

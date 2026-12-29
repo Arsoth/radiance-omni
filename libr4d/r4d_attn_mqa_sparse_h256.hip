@@ -108,7 +108,7 @@ struct Meta {
     float*          part;
     int8_t*         oq;
     float*          os;
-    long q_r, q_h, o_r, o_h, oq_r, os_r, kv_p, kv_t, sl_r, sl_c, ln_s;
+    int64_t q_r, q_h, o_r, o_h, oq_r, os_r, kv_p, kv_t, sl_r, sl_c, ln_s;
     int  rows, heads, bs, max_sel, max_slots, splits, chunk, oq_g;
     float sscale;                            /* scale * log2(e) */
     int  align_flags;                        /* b0: q 16B, b1: out 16B, b2: part 16B, b3: flat kv,
@@ -179,23 +179,23 @@ __device__ __forceinline__ float max4_f32(const float (&v)[4]) {
 }
 
 /* Cache row pointer for slot index `sl`, or null when negative or out of range. */
-__device__ __forceinline__ const uint8_t* slot_to_row(const uint8_t* kv, long kv_p, long kv_t,
+__device__ __forceinline__ const uint8_t* slot_to_row(const uint8_t* kv, int64_t kv_p, int64_t kv_t,
                                                       int bs, int max_slots, int align_flags,
                                                       int sl) {
     if ((uint32_t)sl >= (uint32_t)max_slots) return nullptr;
-    if (align_flags & 8) return kv + (long)sl * kv_t;
+    if (align_flags & 8) return kv + (int64_t)sl * kv_t;
     if (bs == 16)
-        return kv + (long)(sl >> 4) * kv_p + (long)(sl & 15) * kv_t;
+        return kv + (int64_t)(sl >> 4) * kv_p + (int64_t)(sl & 15) * kv_t;
     if (bs == 64)
-        return kv + (long)(sl >> 6) * kv_p + (long)(sl & 63) * kv_t;
-    return kv + (long)(sl / bs) * kv_p + (long)(sl % bs) * kv_t;
+        return kv + (int64_t)(sl >> 6) * kv_p + (int64_t)(sl & 63) * kv_t;
+    return kv + (int64_t)(sl / bs) * kv_p + (int64_t)(sl % bs) * kv_t;
 }
 
 /* Q^T fragment for wave `sl` (dims 64 sl .. + 63). When ContigQ is true (fp8_ds), each lane half
  * owns 32 contiguous dims (4 x 8 bf16) matching the 16-byte K fragment loads from LDS; the 64 dims
  * stay inside one 128-wide FP8 scale group and contract identically. */
 template <bool ContigQ>
-__device__ __forceinline__ void load_q(const uint16_t* q, long q_r, long q_h, int align_flags,
+__device__ __forceinline__ void load_q(const uint16_t* q, int64_t q_r, int64_t q_h, int align_flags,
                                        int r, int head, int sl, int hh, bool hv,
                                        v8s_t (&qf)[kDW / 16]) {
     if (!hv) {
@@ -204,7 +204,7 @@ __device__ __forceinline__ void load_q(const uint16_t* q, long q_r, long q_h, in
             qf[c] = (v8s_t){ 0, 0, 0, 0, 0, 0, 0, 0 };
         return;
     }
-    const uint16_t* qp = q + (long)r * q_r + (long)head * q_h + sl * kDW
+    const uint16_t* qp = q + (int64_t)r * q_r + (int64_t)head * q_h + sl * kDW
                        + (ContigQ ? 32 * hh : 8 * hh);
     constexpr int kStep = ContigQ ? 8 : 16;
     if (align_flags & 1) {
@@ -226,7 +226,7 @@ __device__ __forceinline__ void emit_had_i8g_head(float v0[4], float v1[4], int 
                                                   int8_t* q_row, float* s_row, int oq_g) {
     r4d_fwht_wave<128>(v0, lane);
     r4d_fwht_wave<128>(v1, lane);
-    int8_t* qp = q_row + (long)head * kD;
+    int8_t* qp = q_row + (int64_t)head * kD;
     const float m0 = fmaxf(fmaxf(fabsf(v0[0]), fabsf(v0[1])), fmaxf(fabsf(v0[2]), fabsf(v0[3])));
     const float m1 = fmaxf(fmaxf(fabsf(v1[0]), fabsf(v1[1])), fmaxf(fabsf(v1[2]), fabsf(v1[3])));
     if (oq_g == 256) {
@@ -259,7 +259,7 @@ __device__ __forceinline__ void store_output(int r, int sp, int hg, int n, int h
     const int align_flags = M->align_flags;
     if (part) {
         if (!hv) return;
-        float* pp = part + (((long)r * M->heads + head) * M->splits + sp) * kPart;
+        float* pp = part + (((int64_t)r * M->heads + head) * M->splits + sp) * kPart;
         if (sl == 0 && hh == 0) {
             if (align_flags & 4) *(g_f32x2)(pp + kD) = (v2f){ m, lt };
             else { pp[kD] = m; pp[kD + 1] = lt; }
@@ -293,7 +293,7 @@ __device__ __forceinline__ void store_output(int r, int sp, int hg, int n, int h
                 bf16x2_rne(o[c][6] * inv, o[c][7] * inv),
             };
         }
-        uint16_t* op = M->out + (long)r * M->o_r + (long)head * M->o_h + sl * kDW + 8 * hh;
+        uint16_t* op = M->out + (int64_t)r * M->o_r + (int64_t)head * M->o_h + sl * kDW + 8 * hh;
         if (align_flags & 2) {
 #pragma unroll
             for (int c = 0; c < kDW / 16; ++c) *(g_u32x4)(op + c * 16) = pk[c];
@@ -323,8 +323,8 @@ __device__ __forceinline__ void store_output(int r, int sp, int hg, int n, int h
     lds_barrier();
     const int head_base = hg * 16;
     const int block_heads = min(16, M->heads - head_base);
-    int8_t* const oq_row = oq + (long)r * M->oq_r;
-    float* const os_row = M->os + (long)r * M->os_r;
+    int8_t* const oq_row = oq + (int64_t)r * M->oq_r;
+    float* const os_row = M->os + (int64_t)r * M->os_r;
     const int oq_g = M->oq_g;
     for (int lh = sl; lh < block_heads; lh += kWaves) {
         const uint16_t* rb = s_out + lh * kD;
@@ -364,7 +364,7 @@ __device__ __forceinline__ void mqa_sparse_h256_fp8_body() {
     /* Load only loop-needed fields from kernargs so epilogue pointers/strides hold 0 SGPRs. */
     const uint8_t* kv;
     const int32_t* srow;
-    long kv_p, kv_t, sl_c;
+    int64_t kv_p, kv_t, sl_c;
     int  heads, bs, max_slots, align_flags, k0, k1, nkt;
     float sscale;
     bool hv;
@@ -375,7 +375,7 @@ __device__ __forceinline__ void mqa_sparse_h256_fp8_body() {
         heads = M->heads;
         hv = head < heads;
         const int live = __builtin_amdgcn_readfirstlane(
-            min(max(mqa_vldg_i32(M->len + (long)r * M->ln_s), 0), M->max_sel));
+            min(max(mqa_vldg_i32(M->len + (int64_t)r * M->ln_s), 0), M->max_sel));
         k0 = sp * M->chunk;
         k1 = min(live, k0 + M->chunk);
         const int total = max(0, k1 - k0);
@@ -383,7 +383,7 @@ __device__ __forceinline__ void mqa_sparse_h256_fp8_body() {
         align_flags = M->align_flags;
         if (nkt == 0 && M->part) {
             if (hv && sl == 0 && hh == 0) {
-                float* pp = M->part + (((long)r * heads + head) * M->splits + sp) * kPart;
+                float* pp = M->part + (((int64_t)r * heads + head) * M->splits + sp) * kPart;
                 if (align_flags & 4) *(g_f32x2)(pp + kD) = (v2f){ -__builtin_inff(), 0.0f };
                 else { pp[kD] = -__builtin_inff(); pp[kD + 1] = 0.0f; }
             }
@@ -393,7 +393,7 @@ __device__ __forceinline__ void mqa_sparse_h256_fp8_body() {
         kv = M->kv;
         kv_p = M->kv_p;
         kv_t = M->kv_t;
-        srow = M->slots + (long)r * M->sl_r;
+        srow = M->slots + (int64_t)r * M->sl_r;
         sl_c = M->sl_c;
         bs = M->bs;
         max_slots = M->max_slots;
@@ -423,10 +423,10 @@ __device__ __forceinline__ void mqa_sparse_h256_fp8_body() {
             if (base_k + 32 <= k1) {
                 s_lane = (align_flags & 16)
                     ? *(g_ci32)(srow + k)
-                    : *(g_ci32)(srow + (long)k * sl_c);
+                    : *(g_ci32)(srow + (int64_t)k * sl_c);
             } else {
                 s_lane = (k < k1)
-                    ? *(g_ci32)(srow + (long)k * sl_c)
+                    ? *(g_ci32)(srow + (int64_t)k * sl_c)
                     : -1;
             }
         }
@@ -921,7 +921,7 @@ __device__ __forceinline__ void mqa_sparse_h256_bf16_body() {
 
     const uint8_t* kv;
     const int32_t* srow;
-    long kv_p, kv_t, sl_c;
+    int64_t kv_p, kv_t, sl_c;
     int  heads, bs, max_slots, align_flags, k0, k1, nkt;
     float sscale;
     bool hv;
@@ -932,7 +932,7 @@ __device__ __forceinline__ void mqa_sparse_h256_bf16_body() {
         heads = M->heads;
         hv = head < heads;
         const int live = __builtin_amdgcn_readfirstlane(
-            min(max(mqa_vldg_i32(M->len + (long)r * M->ln_s), 0), M->max_sel));
+            min(max(mqa_vldg_i32(M->len + (int64_t)r * M->ln_s), 0), M->max_sel));
         k0 = sp * M->chunk;
         k1 = min(live, k0 + M->chunk);
         const int total = max(0, k1 - k0);
@@ -940,7 +940,7 @@ __device__ __forceinline__ void mqa_sparse_h256_bf16_body() {
         align_flags = M->align_flags;
         if (nkt == 0 && M->part) {
             if (hv && sl == 0 && hh == 0) {
-                float* pp = M->part + (((long)r * heads + head) * M->splits + sp) * kPart;
+                float* pp = M->part + (((int64_t)r * heads + head) * M->splits + sp) * kPart;
                 if (align_flags & 4) *(g_f32x2)(pp + kD) = (v2f){ -__builtin_inff(), 0.0f };
                 else { pp[kD] = -__builtin_inff(); pp[kD + 1] = 0.0f; }
             }
@@ -950,7 +950,7 @@ __device__ __forceinline__ void mqa_sparse_h256_bf16_body() {
         kv = M->kv;
         kv_p = M->kv_p;
         kv_t = M->kv_t;
-        srow = M->slots + (long)r * M->sl_r;
+        srow = M->slots + (int64_t)r * M->sl_r;
         sl_c = M->sl_c;
         bs = M->bs;
         max_slots = M->max_slots;
@@ -977,10 +977,10 @@ __device__ __forceinline__ void mqa_sparse_h256_bf16_body() {
             if (base_k + 16 <= k1) {
                 s_lane = (align_flags & 16)
                     ? *(g_ci32)(srow + k)
-                    : *(g_ci32)(srow + (long)k * sl_c);
+                    : *(g_ci32)(srow + (int64_t)k * sl_c);
             } else {
                 s_lane = (k < k1)
-                    ? *(g_ci32)(srow + (long)k * sl_c)
+                    ? *(g_ci32)(srow + (int64_t)k * sl_c)
                     : -1;
             }
         }
@@ -1255,17 +1255,17 @@ void mqa_sparse_h256_kernel(Meta M) {
 __device__ __forceinline__ void mqa_sparse_h256_merge_body(Meta M) {
     const int r = (int)blockIdx.x, head = (int)blockIdx.y, lane = (int)threadIdx.x;
     if (r >= M.rows) return;
-    const float* pp = M.part + ((long)r * M.heads + head) * M.splits * kPart;
+    const float* pp = M.part + ((int64_t)r * M.heads + head) * M.splits * kPart;
 
     float ms = -__builtin_inff(), ls = 0.0f;
     if (lane < M.splits) {
         if (M.align_flags & 4) {
-            const v2f ml = *(g_cf32x2)(pp + (long)lane * kPart + kD);
+            const v2f ml = *(g_cf32x2)(pp + (int64_t)lane * kPart + kD);
             ms = ml[0];
             ls = ml[1];
         } else {
-            ms = pp[(long)lane * kPart + kD];
-            ls = pp[(long)lane * kPart + kD + 1];
+            ms = pp[(int64_t)lane * kPart + kD];
+            ls = pp[(int64_t)lane * kPart + kD + 1];
         }
     }
     const float mx = r4d_wave_max(ms);
@@ -1279,7 +1279,7 @@ __device__ __forceinline__ void mqa_sparse_h256_merge_body(Meta M) {
 
     if (mask != 0u) {
         auto load_pair = [&](int s, v4f_t& a, v4f_t& b) __attribute__((always_inline)) {
-            const float* ps = pp + (long)s * kPart;
+            const float* ps = pp + (int64_t)s * kPart;
             if (M.align_flags & 4) {
                 a = *(g_cf32x4)(ps + lane * 4);
                 b = *(g_cf32x4)(ps + 128 + lane * 4);
@@ -1355,7 +1355,7 @@ __device__ __forceinline__ void mqa_sparse_h256_merge_body(Meta M) {
     }
 
     const float inv = den > 0.0f ? 1.0f / den : 0.0f;
-    uint16_t* op = M.out + (long)r * M.o_r + (long)head * M.o_h;
+    uint16_t* op = M.out + (int64_t)r * M.o_r + (int64_t)head * M.o_h;
     const uint32_t pk0a = bf16x2_rne(acc0[0] * inv, acc0[1] * inv);
     const uint32_t pk0b = bf16x2_rne(acc0[2] * inv, acc0[3] * inv);
     const uint32_t pk1a = bf16x2_rne(acc1[0] * inv, acc1[1] * inv);
@@ -1376,7 +1376,7 @@ __device__ __forceinline__ void mqa_sparse_h256_merge_body(Meta M) {
     if (M.oq) {
         float v0[4] = { bf16w_lo(pk0a), bf16w_hi(pk0a), bf16w_lo(pk0b), bf16w_hi(pk0b) };
         float v1[4] = { bf16w_lo(pk1a), bf16w_hi(pk1a), bf16w_lo(pk1b), bf16w_hi(pk1b) };
-        emit_had_i8g_head(v0, v1, lane, head, M.oq + (long)r * M.oq_r, M.os + (long)r * M.os_r,
+        emit_had_i8g_head(v0, v1, lane, head, M.oq + (int64_t)r * M.oq_r, M.os + (int64_t)r * M.os_r,
                           M.oq_g);
     }
 }
@@ -1390,19 +1390,19 @@ __global__ __launch_bounds__(kMergeThreads) void mqa_sparse_h256_merge(Meta M) {
 }
 
 /* [M, heads, D] or packed [M, heads * D] bf16, unit innermost stride (libref parse_head_mat) */
-bool head_mat(const RadTensor* t, long rows, long heads, long* rs, long* hs) {
+bool head_mat(const RadTensor* t, int64_t rows, int64_t heads, int64_t* rs, int64_t* hs) {
     if (!t || t->dtype != RAD_BF16 || t->shape[0] < rows) return false;
     if (t->rank == 3) {
         if (t->shape[1] != heads || t->shape[2] != kD || t->stride[2] != 1 ||
             t->stride[1] < kD || t->stride[0] < heads * t->stride[1])
             return false;
-        *rs = (long)t->stride[0];
-        *hs = (long)t->stride[1];
+        *rs = (int64_t)t->stride[0];
+        *hs = (int64_t)t->stride[1];
         return true;
     }
     if (t->rank == 2) {
         if (t->shape[1] != heads * kD || t->stride[1] != 1 || t->stride[0] < heads * kD) return false;
-        *rs = (long)t->stride[0];
+        *rs = (int64_t)t->stride[0];
         *hs = kD;
         return true;
     }
@@ -1411,10 +1411,10 @@ bool head_mat(const RadTensor* t, long rows, long heads, long* rs, long* hs) {
 
 /* The chunk a split launch cuts a slot list of `max_sel` into: at most kMaxSplits chunks of a
  * multiple of 32 slots, at least kMinChunk. A function of the list's width alone. */
-int split_chunk(long max_sel) {
-    long c = (max_sel + kMaxSplits - 1) / kMaxSplits;
+int split_chunk(int64_t max_sel) {
+    int64_t c = (max_sel + kMaxSplits - 1) / kMaxSplits;
     c = (c + 31) / 32 * 32;
-    return (int)std::max<long>(c, kMinChunk);
+    return (int)std::max<int64_t>(c, kMinChunk);
 }
 
 template <bool FP8, bool H8>
@@ -1427,12 +1427,12 @@ int emit_mqa_main(RadStream s, bool chain_main, dim3 grid, Meta m) {
 } /* namespace */
 
 extern "C" int64_t r4d_rad_mqa_attn_sparse_h256_scratch(const RadArgs* a) {
-    const long heads = (long)r4d_geti_or(a, "heads", 0);
-    long rows = (long)r4d_geti_or(a, "M", 0);
-    if (rows <= 0 && r4d_opt(a, 0)) rows = (long)r4d_opt(a, 0)->shape[0];
+    const int64_t heads = (int64_t)r4d_geti_or(a, "heads", 0);
+    int64_t rows = (int64_t)r4d_geti_or(a, "M", 0);
+    if (rows <= 0 && r4d_opt(a, 0)) rows = (int64_t)r4d_opt(a, 0)->shape[0];
     if (heads < 1 || heads > 64 || rows < 1) return 0;
-    const long parts = std::max<long>(std::min<long>(rows, kSplitRows) * kMaxSplits,
-                                      std::min<long>(rows, kSplitRowsWide) * (kMaxSplits / kWideFactor));
+    const int64_t parts = std::max<int64_t>(std::min<int64_t>(rows, kSplitRows) * kMaxSplits,
+                                      std::min<int64_t>(rows, kSplitRowsWide) * (kMaxSplits / kWideFactor));
     return (int64_t)parts * heads * kPart * 4;
 }
 
@@ -1447,11 +1447,11 @@ extern "C" int r4d_rad_mqa_attn_sparse_h256(const RadArgs* a, RadStream s) {
     if (!q || !kv || !slots || !len || !out) return R4D_NO(RAD_E_INVAL);
     if ((oq != nullptr) != (os != nullptr)) return R4D_NO(RAD_E_INVAL);
 
-    const long M_t   = q->rank >= 2 ? (long)q->shape[0] : 0;
-    const long M     = std::min<long>(M_t, (long)r4d_geti_or(a, "M", M_t));
-    const long heads = (long)r4d_geti_or(a, "heads", 0);
-    const long D     = (long)r4d_geti_or(a, "head_dim", 0);
-    const long bs    = (long)r4d_geti_or(a, "block_size", 0);
+    const int64_t M_t   = q->rank >= 2 ? (int64_t)q->shape[0] : 0;
+    const int64_t M     = std::min<int64_t>(M_t, (int64_t)r4d_geti_or(a, "M", M_t));
+    const int64_t heads = (int64_t)r4d_geti_or(a, "heads", 0);
+    const int64_t D     = (int64_t)r4d_geti_or(a, "head_dim", 0);
+    const int64_t bs    = (int64_t)r4d_geti_or(a, "block_size", 0);
     const float scale = (float)r4d_getf(a, "scale", 0.0);
     const char* kvd  = r4d_gets(a, "kv_dtype");
     const char* dt   = r4d_gets(a, "dtype");
@@ -1468,23 +1468,23 @@ extern "C" int r4d_rad_mqa_attn_sparse_h256(const RadArgs* a, RadStream s) {
     if (M < 1 || M > 65535 || heads < 1 || heads > 64 || D != kD || bs < 1) return R4D_NO(RAD_E_SHAPE);
     if (!std::isfinite(scale) || scale <= 0.0f) return R4D_NO(RAD_E_INVAL);
 
-    long q_r = 0, q_h = 0, o_r = 0, o_h = 0, oq_r = 0, os_r = 0;
+    int64_t q_r = 0, q_h = 0, o_r = 0, o_h = 0, oq_r = 0, os_r = 0;
     int oq_g = 0;
     if (!head_mat(q, M, heads, &q_r, &q_h) || !head_mat(out, M, heads, &o_r, &o_h))
         return R4D_NO(RAD_E_SHAPE);
     if (oq) {
         if (oq->dtype != RAD_I8 || os->dtype != RAD_F32) return R4D_NO(RAD_E_DTYPE);
-        const long qcols = heads * kD, sc128 = heads * (kD / 128), sc256 = heads * (kD / 256);
+        const int64_t qcols = heads * kD, sc128 = heads * (kD / 128), sc256 = heads * (kD / 256);
         if (oq->rank == 2) {
             if (oq->shape[0] < M || oq->shape[1] != qcols || oq->stride[1] != 1 ||
                 oq->stride[0] < qcols)
                 return R4D_NO(RAD_E_SHAPE);
-            oq_r = (long)oq->stride[0];
+            oq_r = (int64_t)oq->stride[0];
         } else if (oq->rank == 3) {
             if (oq->shape[0] < M || oq->shape[1] != heads || oq->shape[2] != kD ||
                 oq->stride[2] != 1 || oq->stride[1] != kD || oq->stride[0] < qcols)
                 return R4D_NO(RAD_E_SHAPE);
-            oq_r = (long)oq->stride[0];
+            oq_r = (int64_t)oq->stride[0];
         } else {
             return R4D_NO(RAD_E_SHAPE);
         }
@@ -1494,25 +1494,25 @@ extern "C" int r4d_rad_mqa_attn_sparse_h256(const RadArgs* a, RadStream s) {
             if (os->shape[1] == sc128) oq_g = 128;
             else if (os->shape[1] == sc256) oq_g = 256;
             else return R4D_NO(RAD_E_SHAPE);
-            os_r = (long)os->stride[0];
+            os_r = (int64_t)os->stride[0];
         } else if (os->rank == 3) {
             if (os->shape[0] < M || os->shape[1] != heads || os->stride[2] != 1)
                 return R4D_NO(RAD_E_SHAPE);
             if (os->shape[2] == kD / 128) oq_g = 128;
             else if (os->shape[2] == kD / 256) oq_g = 256;
             else return R4D_NO(RAD_E_SHAPE);
-            const long ngrp = kD / oq_g;
+            const int64_t ngrp = kD / oq_g;
             if (os->stride[1] != ngrp || os->stride[0] < heads * ngrp) return R4D_NO(RAD_E_SHAPE);
-            os_r = (long)os->stride[0];
+            os_r = (int64_t)os->stride[0];
         } else {
             return R4D_NO(RAD_E_SHAPE);
         }
         if (((uintptr_t)oq->data & 3) || (oq_r & 3)) return R4D_NO(RAD_E_UNSUPPORTED);
     }
-    const long row = fp8 ? 2 * kD + 4 * (2 * kD / 128) : 2 * kD;
+    const int64_t row = fp8 ? 2 * kD + 4 * (2 * kD / 128) : 2 * kD;
     if (kv->rank != 4 || kv->shape[0] < 1 || kv->shape[1] != 1 || kv->shape[2] != bs ||
         kv->shape[3] < row || kv->stride[3] != 1 || kv->stride[2] < row ||
-        kv->stride[0] < bs * kv->stride[2] || (long)kv->shape[0] * bs > INT_MAX)
+        kv->stride[0] < bs * kv->stride[2] || (int64_t)kv->shape[0] * bs > INT_MAX)
         return R4D_NO(RAD_E_SHAPE);
     if (slots->rank != 2 || slots->shape[0] < M || slots->shape[1] < 1 ||
         slots->shape[1] > INT_MAX || slots->stride[1] < 1 ||
@@ -1520,7 +1520,7 @@ extern "C" int r4d_rad_mqa_attn_sparse_h256(const RadArgs* a, RadStream s) {
         return R4D_NO(RAD_E_SHAPE);
     if (len->rank != 1 || len->shape[0] < M || len->stride[0] < 1) return R4D_NO(RAD_E_SHAPE);
     /* Key rows are read 16 bytes at a time (bf16 K/V halves or fp8 K/V + float4 scales). */
-    const long eb = fp8 ? 1 : 2, al = 16;
+    const int64_t eb = fp8 ? 1 : 2, al = 16;
     if (((uintptr_t)kv->data % al) || (kv->stride[0] * eb) % al || (kv->stride[2] * eb) % al)
         return R4D_NO(RAD_E_UNSUPPORTED);
 
@@ -1538,15 +1538,15 @@ extern "C" int r4d_rad_mqa_attn_sparse_h256(const RadArgs* a, RadStream s) {
         m.oq_g = oq_g;
     }
     m.q_r = q_r; m.q_h = q_h; m.o_r = o_r; m.o_h = o_h;
-    m.kv_p = (long)kv->stride[0] * eb;           /* bytes */
-    m.kv_t = (long)kv->stride[2] * eb;
-    m.sl_r = (long)slots->stride[0]; m.sl_c = (long)slots->stride[1];
-    m.ln_s = (long)len->stride[0];
+    m.kv_p = (int64_t)kv->stride[0] * eb;           /* bytes */
+    m.kv_t = (int64_t)kv->stride[2] * eb;
+    m.sl_r = (int64_t)slots->stride[0]; m.sl_c = (int64_t)slots->stride[1];
+    m.ln_s = (int64_t)len->stride[0];
     m.rows = (int)M;
     m.heads = (int)heads;
     m.bs = (int)bs;
     m.max_sel = (int)slots->shape[1];
-    m.max_slots = (int)((long)kv->shape[0] * bs);
+    m.max_slots = (int)((int64_t)kv->shape[0] * bs);
     m.sscale = scale * 1.4426950408889634f;
     m.chunk = m.max_sel;
     m.splits = 1;
@@ -1560,8 +1560,8 @@ extern "C" int r4d_rad_mqa_attn_sparse_h256(const RadArgs* a, RadStream s) {
             m.part = (float*)a->scratch;
         }
     }
-    const bool flat_kv = (m.kv_p == (long)m.bs * m.kv_t);
-    const bool kv_off32 = flat_kv && m.kv_t > 0 && m.kv_t < (1L << 20) &&
+    const bool flat_kv = (m.kv_p == (int64_t)m.bs * m.kv_t);
+    const bool kv_off32 = flat_kv && m.kv_t > 0 && m.kv_t < (1LL << 20) &&
                           (uint64_t)m.max_slots * (uint64_t)m.kv_t + 1024ull < (1ull << 32);
     m.align_flags =
         ((((uintptr_t)q->data   & 15) == 0 && (q_r & 7) == 0 && (q_h & 7) == 0) ? 1 : 0) |
@@ -1571,11 +1571,11 @@ extern "C" int r4d_rad_mqa_attn_sparse_h256(const RadArgs* a, RadStream s) {
         ((m.sl_c == 1) ? 16 : 0) |
         (kv_off32 ? 32 : 0);
 
-    const long hg = (heads + 15) / 16;
-    const uint32_t gx = r4d_cliff_rows((uint32_t)M, (uint32_t)((long)m.splits * hg), kWaves);
+    const int64_t hg = (heads + 15) / 16;
+    const uint32_t gx = r4d_cliff_rows((uint32_t)M, (uint32_t)((int64_t)m.splits * hg), kWaves);
     const dim3 grid(gx, (unsigned)m.splits, (unsigned)hg);
     const bool chain_req = r4d_geti_or(a, "chain", 0) != 0 && M <= 32;
-    const long main_blocks = (long)gx * (long)m.splits * hg;
+    const int64_t main_blocks = (int64_t)gx * (int64_t)m.splits * hg;
     const bool chain_main = chain_req && main_blocks * kWaves <= 384 && main_blocks <= 128;
     const bool h8 = heads <= 8;
     const int rc = fp8
@@ -1585,7 +1585,7 @@ extern "C" int r4d_rad_mqa_attn_sparse_h256(const RadArgs* a, RadStream s) {
               : emit_mqa_main<false, false>(s, chain_main, grid, m));
     if (rc != RAD_OK || !m.part) return rc;
     const uint32_t mgx = r4d_cliff_rows((uint32_t)M, (uint32_t)heads, 1u);
-    const bool chain_merge = chain_req && (long)mgx * heads <= 128;
+    const bool chain_merge = chain_req && (int64_t)mgx * heads <= 128;
     const dim3 mgrid(mgx, (unsigned)heads);
     return chain_merge ? R4D_EMIT(s, mqa_sparse_h256_merge<r4dchain>,     mgrid, dim3(kMergeThreads), 0, m)
                        : R4D_EMIT(s, mqa_sparse_h256_merge<R4dUnchained>, mgrid, dim3(kMergeThreads), 0, m);

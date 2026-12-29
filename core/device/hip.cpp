@@ -12,7 +12,7 @@
  */
 #include "device.h"
 
-#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP && !defined(_WIN32)
 
 #include "../rad_internal.h"
 

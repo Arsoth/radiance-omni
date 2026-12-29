@@ -1,6 +1,8 @@
 /* sys/stat.h -- Win32 64-bit POSIX struct stat shim (ZERO `#define stat` macro pollution). */
 #pragma once
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(__HIP_DEVICE_COMPILE__)
+
+#include "../rad_win_prelude.h"
 
 #include <corecrt.h>
 #pragma push_macro("_CRT_INTERNAL_NONSTDC_NAMES")

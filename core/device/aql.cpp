@@ -35,7 +35,7 @@
 #include "cvt.h"
 #include "device.h"
 
-#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+#if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP && !defined(_WIN32)
 
 /* The standard headers first: HIP's defines __noinline__, which <format> (reached through
  * <chrono>) uses as an attribute name. */
@@ -6332,6 +6332,10 @@ void pinned_numa_stats(int* target_node, int* spilled_node, int64_t* total_bytes
     if (mbind_errno) *mbind_errno = 0;
 }
 }  // namespace aql
+#if defined(_WIN32) && defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
+int aql_force_host_kargs(void) { return RAD_E_UNSUPPORTED; }
+size_t aql_code_registered(void) { return 0; }
+#endif
 }  // namespace rad
 
-#endif /* RAD_HAVE_HIP */
+#endif /* RAD_HAVE_HIP && !_WIN32 */

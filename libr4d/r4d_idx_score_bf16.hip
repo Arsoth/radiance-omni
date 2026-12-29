@@ -92,8 +92,8 @@ __device__ __forceinline__ float idx_head_sum(v8f acc, const unsigned short* gp,
     const unsigned short* __restrict__ q, const unsigned short* __restrict__ gate,             \
     const unsigned short* __restrict__ key, const int32_t* __restrict__ bt,                     \
     const int32_t* __restrict__ cu, const int32_t* __restrict__ nc, float* __restrict__ out,    \
-    int nseq, int cols, int out_cols, int pages, long q_ld, long gate_ld, long key_ld,          \
-    long bt_ld, long out_ld, float wscale
+    int nseq, int cols, int out_cols, int pages, int64_t q_ld, int64_t gate_ld, int64_t key_ld,          \
+    int64_t bt_ld, int64_t out_ld, float wscale
 
 /* The row's sequence and the page of this lane's column, found before the step's keys: `cu` and
  * `bt` are uploaded by the host (input operands, and no op of a pass writes an input), so a chained
@@ -323,8 +323,8 @@ extern "C" int r4d_rad_idx_score(const RadArgs* a, RadStream stream) {
     (const unsigned short*)r4d_p(q), (const unsigned short*)r4d_p(g),                           \
         (const unsigned short*)r4d_p(k), (const int32_t*)r4d_p(bt), (const int32_t*)r4d_p(cu),  \
         (const int32_t*)r4d_p(nc), (float*)r4d_wp(o), (int)nseq, (int)cols, (int)out_cols,      \
-        (int)pages, (long)q->stride[0], (long)g->stride[0], (long)key_ld, (long)bt->stride[0],  \
-        (long)o->stride[0], wscale
+        (int)pages, (int64_t)q->stride[0], (int64_t)g->stride[0], (int64_t)key_ld, (int64_t)bt->stride[0],  \
+        (int64_t)o->stride[0], wscale
     if (tiled) {
         const dim3 grid((unsigned)((M + kTRows - 1) / kTRows),
                         (unsigned)((out_cols + kTKeys - 1) / kTKeys));

@@ -147,7 +147,7 @@ __device__ __forceinline__ uint4 e4m3x8_bf16(const unsigned char* __restrict__ c
  * consecutive codes of every 512-element step (one 16-byte load, so a wave requests 512 bytes like
  * the bf16 dots). The sixteen share one 128-group, whose scale multiplies the lane's partial sum
  * for the step. kU steps are loaded before the first is summed. K is a multiple of 512. */
-constexpr long kHc8Step = kWave * 16;
+constexpr int64_t kHc8Step = kWave * 16;
 
 __device__ __forceinline__ float hc8_dot16(const unsigned short* __restrict__ sv, uint4 c) {
     float wf[16], nf[16];
@@ -163,28 +163,28 @@ __device__ __forceinline__ float hc8_dot16(const unsigned short* __restrict__ sv
 
 template <int kU>
 __device__ __forceinline__ float hc8_dot_down(const unsigned short* __restrict__ sv,
-                                              const unsigned char* __restrict__ wr, long K,
+                                              const unsigned char* __restrict__ wr, int64_t K,
                                               int lane) {
     const float* __restrict__ sr = (const float*)(wr + K);
     float acc = 0.0f;
-    long  j = 0;
+    int64_t  j = 0;
     for (; j + kHc8Step * kU <= K; j += kHc8Step * kU) {
         uint4 c[kU];
         float s[kU];
 #pragma unroll
         for (int u = 0; u < kU; ++u) {
-            const long e = j + (long)u * kHc8Step + lane * 16;
+            const int64_t e = j + (int64_t)u * kHc8Step + lane * 16;
             c[u] = *(const uint4*)(wr + e);
             s[u] = sr[e / halo_hc8::kDownGroup];
         }
 #pragma unroll
         for (int u = 0; u < kU; ++u) {
-            const long e = j + (long)u * kHc8Step + lane * 16;
+            const int64_t e = j + (int64_t)u * kHc8Step + lane * 16;
             acc = fmaf(hc8_dot16(sv + e, c[u]), s[u], acc);
         }
     }
     for (; j < K; j += kHc8Step) {
-        const long e = j + lane * 16;
+        const int64_t e = j + lane * 16;
         acc = fmaf(hc8_dot16(sv + e, *(const uint4*)(wr + e)), sr[e / halo_hc8::kDownGroup], acc);
     }
     return acc;
@@ -196,10 +196,10 @@ __device__ __forceinline__ float hc8_dot_down(const unsigned short* __restrict__
  * (five at lowrank 320); kUpMaxQ bounds lowrank at 512. */
 constexpr int kUpMaxQ = 8;
 template <int RG>
-__device__ __forceinline__ void hc8_dot_up(const float* __restrict__ sd, long lr,
+__device__ __forceinline__ void hc8_dot_up(const float* __restrict__ sd, int64_t lr,
                                            const unsigned char* __restrict__ wr, int q4,
                                            float* acc) {
-    const long G = lr / 4, k0 = (long)q4 * G;
+    const int64_t G = lr / 4, k0 = (int64_t)q4 * G;
     const int  nq = (int)(G / 16);
     uint4 c[kUpMaxQ];
 #pragma unroll
@@ -215,7 +215,7 @@ __device__ __forceinline__ void hc8_dot_up(const float* __restrict__ sd, long lr
         e4m3x8(c[i].z, c[i].w, wf + 8);
 #pragma unroll
         for (int r = 0; r < RG; ++r) {
-            const float* dr = sd + (long)r * lr + k0 + 16 * i;
+            const float* dr = sd + (int64_t)r * lr + k0 + 16 * i;
 #pragma unroll
             for (int t = 0; t < 16; ++t) acc[r] = fmaf(wf[t], dr[t], acc[r]);
         }
@@ -241,14 +241,14 @@ __device__ __forceinline__ float wave_sum(float v) { return halo_wave_sum(v); }
  * weight is [vocab, n] and a wide output would need a different weight shape. */
 __global__ __launch_bounds__(kThreads)
 void hc_enter_kernel(const unsigned short* __restrict__ x, unsigned short* __restrict__ h,
-                     long rows, long n, int hc, long xrow, long hrow) {
-    const long r = blockIdx.x;
+                     int64_t rows, int64_t n, int hc, int64_t xrow, int64_t hrow) {
+    const int64_t r = blockIdx.x;
     if (r >= rows) return;
     const unsigned short* xp = x + r * xrow;
     unsigned short*       hp = h + r * hrow;
-    for (long i = (long)blockIdx.y * kThreads + threadIdx.x; i < n; i += (long)gridDim.y * kThreads) {
+    for (int64_t i = (int64_t)blockIdx.y * kThreads + threadIdx.x; i < n; i += (int64_t)gridDim.y * kThreads) {
         const unsigned short v = xp[i];
-        for (int c = 0; c < hc; ++c) hp[(long)c * n + i] = v;
+        for (int c = 0; c < hc; ++c) hp[(int64_t)c * n + i] = v;
     }
 }
 
@@ -258,8 +258,8 @@ void hc_enter_kernel(const unsigned short* __restrict__ x, unsigned short* __res
  * block input and gates only, never the residual. */
 __device__ __forceinline__ void hc_write_kernel_body(const unsigned short* __restrict__ y, const unsigned short* __restrict__ inj,
                      unsigned short* __restrict__ h,
-                     long rows, long n, int hc, long yrow, long irow, long hrow) {
-    const long r = blockIdx.x;
+                     int64_t rows, int64_t n, int hc, int64_t yrow, int64_t irow, int64_t hrow) {
+    const int64_t r = blockIdx.x;
     if (r >= rows) return;
     /* Gains go through LDS, not a register array: with a runtime `hc`, `g[c]` would be a dynamic
      * private index, which the compiler spills to scratch. */
@@ -268,10 +268,10 @@ __device__ __forceinline__ void hc_write_kernel_body(const unsigned short* __res
     __syncthreads();
     const unsigned short* yp = y + r * yrow;
     unsigned short*       hp = h + r * hrow;
-    for (long i = (long)blockIdx.y * kThreads + threadIdx.x; i < n; i += (long)gridDim.y * kThreads) {
+    for (int64_t i = (int64_t)blockIdx.y * kThreads + threadIdx.x; i < n; i += (int64_t)gridDim.y * kThreads) {
         const float v = bf2f(yp[i]);
         for (int c = 0; c < hc; ++c) {
-            unsigned short* p = hp + (long)c * n + i;
+            unsigned short* p = hp + (int64_t)c * n + i;
             *p = f2bf(bf2f(*p) + s_g[c] * v);
         }
     }
@@ -282,7 +282,7 @@ template <class CH = HaloUnchained>
 __global__ __launch_bounds__(kThreads)
 void hc_write_kernel(const unsigned short* __restrict__ y, const unsigned short* __restrict__ inj,
                      unsigned short* __restrict__ h,
-                     long rows, long n, int hc, long yrow, long irow, long hrow) {
+                     int64_t rows, int64_t n, int hc, int64_t yrow, int64_t irow, int64_t hrow) {
     if (CH::on) halo_chain_wait();
     hc_write_kernel_body(y, inj, h, rows, n, hc, yrow, irow, hrow);
     if (CH::on) halo_chain_done();
@@ -302,24 +302,24 @@ void hc_write_kernel(const unsigned short* __restrict__ y, const unsigned short*
  * own slot's block of the table, and projection and additive rows may share one launch. */
 __global__ __launch_bounds__(kThreads)
 void hc_project_kernel(unsigned short* __restrict__ h, const float* __restrict__ v,
-                       const int32_t* __restrict__ on, long rows, long n, long hrow,
-                       long vstride, float scale) {
-    const long r = blockIdx.x;
+                       const int32_t* __restrict__ on, int64_t rows, int64_t n, int64_t hrow,
+                       int64_t vstride, float scale) {
+    const int64_t r = blockIdx.x;
     if (r >= rows) return;
     const int32_t sw = on[r];
     if (sw == 0) return;                   /* a row's switch: the whole workgroup takes it */
-    const long s = (long)blockIdx.y;
+    const int64_t s = (int64_t)blockIdx.y;
     unsigned short* hp = h + r * hrow + s * n;
     if (sw < 0) {
-        const float* __restrict__ d = v + (-(long)sw - 1) + s * vstride;
-        for (long i = threadIdx.x; i < n; i += kThreads)
+        const float* __restrict__ d = v + (-(int64_t)sw - 1) + s * vstride;
+        for (int64_t i = threadIdx.x; i < n; i += kThreads)
             hp[i] = f2bf(bf2f(hp[i]) + scale * d[i]);
         return;
     }
-    const float* __restrict__ d = v + ((long)sw - 1) + s * vstride; /* this row's direction */
+    const float* __restrict__ d = v + ((int64_t)sw - 1) + s * vstride; /* this row's direction */
 
     float acc = 0.0f;
-    for (long i = threadIdx.x; i < n; i += kThreads) acc += bf2f(hp[i]) * d[i];
+    for (int64_t i = threadIdx.x; i < n; i += kThreads) acc += bf2f(hp[i]) * d[i];
     /* A wave sums itself and the waves meet in LDS, at kWave 32: the shuttle is the wave's own
      * width here, not the 64 a 64-wide __shfl_down would assume but gfx12 does not run. */
     __shared__ float s_g[kWaves];
@@ -334,7 +334,7 @@ void hc_project_kernel(unsigned short* __restrict__ h, const float* __restrict__
     __syncthreads();
 
     const float g = s_g[0];
-    for (long i = threadIdx.x; i < n; i += kThreads) hp[i] = f2bf(bf2f(hp[i]) - g * d[i]);
+    for (int64_t i = threadIdx.x; i < n; i += kThreads) hp[i] = f2bf(bf2f(hp[i]) - g * d[i]);
 }
 
 /* Conditional projection (Lee et al. 2024 CAST-style gating) — Pass 1: probe unmodified h at
@@ -345,9 +345,9 @@ void hc_cond_probe_kernel(const unsigned short* __restrict__ h,
                           const int32_t* __restrict__ cond_on,
                           const float* __restrict__ cond_tbl,
                           float* __restrict__ cond_state,
-                          long rows, long n, int hc, long hrow,
-                          int layer_idx, int cond_slots, long cond_stride) {
-    const long r = blockIdx.x;
+                          int64_t rows, int64_t n, int hc, int64_t hrow,
+                          int layer_idx, int cond_slots, int64_t cond_stride) {
+    const int64_t r = blockIdx.x;
     if (r >= rows) return;
     const int32_t cflag = cond_on[r];
     if ((cflag & 0xF) != 2) return;
@@ -355,7 +355,7 @@ void hc_cond_probe_kernel(const unsigned short* __restrict__ h,
     const int card = (cflag >> 8) & 0xFF;
     if (slot < 0 || slot >= cond_slots || card < 0 || card >= 256) return;
 
-    const float* rec = cond_tbl + (long)slot * cond_stride;
+    const float* rec = cond_tbl + (int64_t)slot * cond_stride;
     const int clayer = __float_as_int(rec[0]);
     if (clayer < 1) return;
     const uint32_t ew  = (uint32_t)__float_as_int(rec[4]);
@@ -394,9 +394,9 @@ void hc_cond_probe_kernel(const unsigned short* __restrict__ h,
         const bool   p_inv    = hit1 ? invert : ((ew & 0x4u) != 0u);
         const bool   is_late  = has_probe2 && (hit1 ? (clayer > clayer2) : (clayer2 > clayer));
         float dot = 0.0f, ss = 0.0f;
-        for (long j = threadIdx.x; j < n; j += kThreads) {
+        for (int64_t j = threadIdx.x; j < n; j += kThreads) {
             float hv = 0.0f;
-            for (int s = 0; s < hc; ++s) hv += bf2f(hp[(long)s * n + j]);
+            for (int s = 0; s < hc; ++s) hv += bf2f(hp[(int64_t)s * n + j]);
             const float d = hv * inv_hc - (p_has_mu ? p_mu[j] : 0.0f);
             dot += d * p_chat[j];
             ss  += d * d;
@@ -413,9 +413,9 @@ void hc_cond_probe_kernel(const unsigned short* __restrict__ h,
             for (int k = 0; k < kWaves; ++k) { td += s_dot[k]; ts += s_ss[k]; }
             const float score = td * rsqrtf(ts + 1e-12f);
             const bool  act   = p_inv ? (score <= p_tau) : (score >= p_tau);
-            const long idx = (long)card * cond_slots + slot;
+            const int64_t idx = (int64_t)card * cond_slots + slot;
             int32_t* cact_p = reinterpret_cast<int32_t*>(cond_state);
-            float*   csc_p  = cond_state + (long)256 * cond_slots;
+            float*   csc_p  = cond_state + (int64_t)256 * cond_slots;
             if (!is_late) {
                 cact_p[idx] = act ? 1 : 0;
                 csc_p[idx]  = score;
@@ -440,9 +440,9 @@ void hc_cond_probe_kernel(const unsigned short* __restrict__ h,
     const float* mu2    = chat2 + n;
     const bool share_ss = (!has_mu && !has_mu2);
     float dot1 = 0.0f, ss1 = 0.0f, dot2 = 0.0f, ss2 = 0.0f;
-    for (long j = threadIdx.x; j < n; j += kThreads) {
+    for (int64_t j = threadIdx.x; j < n; j += kThreads) {
         float hv = 0.0f;
-        for (int s = 0; s < hc; ++s) hv += bf2f(hp[(long)s * n + j]);
+        for (int s = 0; s < hc; ++s) hv += bf2f(hp[(int64_t)s * n + j]);
         const float hbar = hv * inv_hc;
         const float d1 = hbar - (has_mu ? mu[j] : 0.0f);
         dot1 += d1 * chat[j];
@@ -475,9 +475,9 @@ void hc_cond_probe_kernel(const unsigned short* __restrict__ h,
         const bool  act2   = invert2 ? (score2 <= tau2) : (score2 >= tau2);
         const float m1     = invert  ? (tau - score1)   : (score1 - tau);
         const float m2     = invert2 ? (tau2 - score2)  : (score2 - tau2);
-        const long idx = (long)card * cond_slots + slot;
+        const int64_t idx = (int64_t)card * cond_slots + slot;
         reinterpret_cast<int32_t*>(cond_state)[idx] = (act1 || act2) ? 1 : 0;
-        cond_state[(long)256 * cond_slots + idx] = (m2 > m1) ? score2 : score1;
+        cond_state[(int64_t)256 * cond_slots + idx] = (m2 > m1) ? score2 : score1;
     }
 }
 
@@ -489,9 +489,9 @@ void hc_project_cond_kernel(unsigned short* __restrict__ h, const float* __restr
                             const int32_t* __restrict__ cond_on,
                             const float* __restrict__ cond_tbl,
                             const float* __restrict__ cond_state,
-                            long rows, long n, long hrow, long vstride, float scale,
-                            int layer_idx, int cond_slots, long cond_stride) {
-    const long r = blockIdx.x;
+                            int64_t rows, int64_t n, int64_t hrow, int64_t vstride, float scale,
+                            int layer_idx, int cond_slots, int64_t cond_stride) {
+    const int64_t r = blockIdx.x;
     if (r >= rows) return;
     const int32_t sw = on[r];
     if (sw == 0) return;
@@ -503,7 +503,7 @@ void hc_project_cond_kernel(unsigned short* __restrict__ h, const float* __restr
         const int card = (cflag >> 8) & 0xFF;
         if (slot < 0 || slot >= cond_slots || card < 0 || card >= 256 || ph == 1) return;
         if (ph == 2) {
-            const float* rec = cond_tbl + (long)slot * cond_stride;
+            const float* rec = cond_tbl + (int64_t)slot * cond_stride;
             const int clayer = __float_as_int(rec[0]);
             if (clayer < 1) return;
             int early_layer = clayer;
@@ -521,7 +521,7 @@ void hc_project_cond_kernel(unsigned short* __restrict__ h, const float* __restr
             }
             if (layer_idx < early_layer) return;
         }
-        const int32_t act = reinterpret_cast<const int32_t*>(cond_state)[(long)card * cond_slots + slot];
+        const int32_t act = reinterpret_cast<const int32_t*>(cond_state)[(int64_t)card * cond_slots + slot];
         if (act == 0) return;
         rslot = slot;
     } else if (sw > 0) {
@@ -538,17 +538,17 @@ void hc_project_cond_kernel(unsigned short* __restrict__ h, const float* __restr
             }
         }
     }
-    const long s = (long)blockIdx.y;
+    const int64_t s = (int64_t)blockIdx.y;
     unsigned short* hp = h + r * hrow + s * n;
     if (sw < 0) {
-        const float* __restrict__ d = v + (-(long)sw - 1) + s * vstride;
-        for (long i = threadIdx.x; i < n; i += kThreads)
+        const float* __restrict__ d = v + (-(int64_t)sw - 1) + s * vstride;
+        for (int64_t i = threadIdx.x; i < n; i += kThreads)
             hp[i] = f2bf(bf2f(hp[i]) + scale * d[i]);
         return;
     }
     long long dir2_off = 0;
     if (rslot >= 0 && rslot < cond_slots) {
-        const float* rec = cond_tbl + (long)rslot * cond_stride;
+        const float* rec = cond_tbl + (int64_t)rslot * cond_stride;
         const uint32_t ew = (uint32_t)__float_as_int(rec[4]);
         if ((ew & 0xFFFFFF00u) == 0x524B3200u && (ew & 0x1u) != 0u) {
             const uint64_t lo = (uint32_t)__float_as_int(rec[6]);
@@ -556,12 +556,12 @@ void hc_project_cond_kernel(unsigned short* __restrict__ h, const float* __restr
             dir2_off = (long long)((hi << 32) | lo);
         }
     }
-    const float* __restrict__ d = v + ((long)sw - 1) + s * vstride;
+    const float* __restrict__ d = v + ((int64_t)sw - 1) + s * vstride;
     __shared__ float s_g[kWaves], s_g2[kWaves];
     if (dir2_off > 0) {
         const float* __restrict__ d2 = d + dir2_off;
         float acc1 = 0.0f, acc2 = 0.0f;
-        for (long i = threadIdx.x; i < n; i += kThreads) {
+        for (int64_t i = threadIdx.x; i < n; i += kThreads) {
             const float hv = bf2f(hp[i]);
             acc1 += hv * d[i];
             acc2 += hv * d2[i];
@@ -581,12 +581,12 @@ void hc_project_cond_kernel(unsigned short* __restrict__ h, const float* __restr
         }
         __syncthreads();
         const float g1 = s_g[0], g2 = s_g2[0];
-        for (long i = threadIdx.x; i < n; i += kThreads)
+        for (int64_t i = threadIdx.x; i < n; i += kThreads)
             hp[i] = f2bf(bf2f(hp[i]) - g1 * d[i] - g2 * d2[i]);
         return;
     }
     float acc = 0.0f;
-    for (long i = threadIdx.x; i < n; i += kThreads) acc += bf2f(hp[i]) * d[i];
+    for (int64_t i = threadIdx.x; i < n; i += kThreads) acc += bf2f(hp[i]) * d[i];
     const float w = halo_wave_sum(acc);
     if ((threadIdx.x % kWave) == 0) s_g[threadIdx.x / kWave] = w;
     __syncthreads();
@@ -597,7 +597,7 @@ void hc_project_cond_kernel(unsigned short* __restrict__ h, const float* __restr
     }
     __syncthreads();
     const float g = s_g[0];
-    for (long i = threadIdx.x; i < n; i += kThreads) hp[i] = f2bf(bf2f(hp[i]) - g * d[i]);
+    for (int64_t i = threadIdx.x; i < n; i += kThreads) hp[i] = f2bf(bf2f(hp[i]) - g * d[i]);
 }
 
 /* ============================================================== hc_cast_route
@@ -712,12 +712,12 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
                           int32_t* __restrict__ seq_route,
                           int32_t* __restrict__ tok_route,
                           float* __restrict__ ood_dist,
-                          long rows, long n, int hc, long hrow,
+                          int64_t rows, int64_t n, int hc, int64_t hrow,
                           int n_routes, int max_slots, int total_seq_elems,
                           int tok_cap, int ood_cap, int has_meta,
                           int ood_rank, int ood_whiten_mode, int router_full_stream,
                           float min_margin, float soft_margin, float top2_min_score) {
-    const long r = blockIdx.x;
+    const int64_t r = blockIdx.x;
     if (r >= rows) return;
     const int32_t flag = on[r];
     const bool per_tok = (flag & 0x10) != 0;
@@ -733,7 +733,7 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
     int32_t* sr_out = (fact_hdr_ok && out_slots > 0)
                           ? (seq_route + (total_seq_elems - 16 - out_slots)) : nullptr;
     const int margin_slots = (any_hdr_ok && fmeta[5] == 0x4D415247 && fmeta[6] > 0 &&
-                              (long)out_slots_raw + (long)fmeta[6] <= (long)total_seq_elems - 16)
+                              (int64_t)out_slots_raw + (int64_t)fmeta[6] <= (int64_t)total_seq_elems - 16)
                                  ? fmeta[6] : 0;
     int32_t* sr_margin = (margin_slots > 0)
                              ? (seq_route + (total_seq_elems - 16 - out_slots_raw - margin_slots)) : nullptr;
@@ -754,7 +754,7 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
     bool       write_out  = fact_mode && halo_row_writes_out(flag, out_slots, nullptr);
     /* Enforce libref's deterministic "last row wins" rule independently for THINK and OUTPUT slots. */
     if (write_slot) {
-        for (long r2 = r + 1; r2 < rows; ++r2) {
+        for (int64_t r2 = r + 1; r2 < rows; ++r2) {
             int s2 = -1;
             if (halo_row_writes_think(on[r2], eff_seq_slots, &s2) && s2 == slot) {
                 write_slot = false;
@@ -763,7 +763,7 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
         }
     }
     if (write_out) {
-        for (long r2 = r + 1; r2 < rows; ++r2) {
+        for (int64_t r2 = r + 1; r2 < rows; ++r2) {
             int s2 = -1;
             if (halo_row_writes_out(on[r2], out_slots, &s2) && s2 == slot) {
                 write_out = false;
@@ -776,19 +776,19 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
     const unsigned short* hp = h + r * hrow;
     const float* mu = rtbl;
     const bool full_stream = (router_full_stream != 0) && (hc > 1);
-    const long rw = full_stream ? ((long)hc * n) : n;
+    const int64_t rw = full_stream ? ((int64_t)hc * n) : n;
     const float inv_hc = 1.0f / (float)hc;
 
     float ss = 0.0f;
     if (full_stream) {
-        for (long j = threadIdx.x; j < rw; j += kThreads) {
+        for (int64_t j = threadIdx.x; j < rw; j += kThreads) {
             const float d = bf2f(hp[j]) - mu[j];
             ss += d * d;
         }
     } else {
-        for (long j = threadIdx.x; j < n; j += kThreads) {
+        for (int64_t j = threadIdx.x; j < n; j += kThreads) {
             float hv = 0.0f;
-            for (int s = 0; s < hc; ++s) hv += bf2f(hp[(long)s * n + j]);
+            for (int s = 0; s < hc; ++s) hv += bf2f(hp[(int64_t)s * n + j]);
             const float d = hv * inv_hc - mu[j];
             ss += d * d;
         }
@@ -809,10 +809,10 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
 
     /* Optional Rank-R Subspace / Diagonal-Whitened OOD Router Abstention (0% overhead when off). */
     if (ood_rank > 0 || ood_whiten_mode > 0) {
-        const float* ood_hdr = rtbl + (long)(1 + n_routes) * rw + 2 * n_routes;
+        const float* ood_hdr = rtbl + (int64_t)(1 + n_routes) * rw + 2 * n_routes;
         const float tau_ood  = ood_hdr[0];
         const float* u_ood   = ood_hdr + 1;
-        const float* ws      = (ood_whiten_mode > 0) ? (u_ood + (long)ood_rank * rw) : nullptr;
+        const float* ws      = (ood_whiten_mode > 0) ? (u_ood + (int64_t)ood_rank * rw) : nullptr;
         __shared__ float s_proj_sq;
         __shared__ float s_ood_scale;
         __shared__ float s_ood_zsq;
@@ -827,14 +827,14 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
         if (ws != nullptr) {
             float ss_w = 0.0f;
             if (full_stream) {
-                for (long j = threadIdx.x; j < rw; j += kThreads) {
+                for (int64_t j = threadIdx.x; j < rw; j += kThreads) {
                     const float wd = (bf2f(hp[j]) - mu[j]) * ws[j];
                     ss_w += wd * wd;
                 }
             } else {
-                for (long j = threadIdx.x; j < n; j += kThreads) {
+                for (int64_t j = threadIdx.x; j < n; j += kThreads) {
                     float hv = 0.0f;
-                    for (int s = 0; s < hc; ++s) hv += bf2f(hp[(long)s * n + j]);
+                    for (int s = 0; s < hc; ++s) hv += bf2f(hp[(int64_t)s * n + j]);
                     const float wd = (hv * inv_hc - mu[j]) * ws[j];
                     ss_w += wd * wd;
                 }
@@ -858,27 +858,27 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
         }
         const float ood_scale = s_ood_scale;
         for (int k = 0; k < ood_rank; ++k) {
-            const float* uk = u_ood + (long)k * rw;
+            const float* uk = u_ood + (int64_t)k * rw;
             float acc = 0.0f;
             if (full_stream) {
                 if (ws != nullptr) {
-                    for (long j = threadIdx.x; j < rw; j += kThreads)
+                    for (int64_t j = threadIdx.x; j < rw; j += kThreads)
                         acc += ((bf2f(hp[j]) - mu[j]) * ws[j]) * uk[j];
                 } else {
-                    for (long j = threadIdx.x; j < rw; j += kThreads)
+                    for (int64_t j = threadIdx.x; j < rw; j += kThreads)
                         acc += (bf2f(hp[j]) - mu[j]) * uk[j];
                 }
             } else {
                 if (ws != nullptr) {
-                    for (long j = threadIdx.x; j < n; j += kThreads) {
+                    for (int64_t j = threadIdx.x; j < n; j += kThreads) {
                         float hv = 0.0f;
-                        for (int s = 0; s < hc; ++s) hv += bf2f(hp[(long)s * n + j]);
+                        for (int s = 0; s < hc; ++s) hv += bf2f(hp[(int64_t)s * n + j]);
                         acc += ((hv * inv_hc - mu[j]) * ws[j]) * uk[j];
                     }
                 } else {
-                    for (long j = threadIdx.x; j < n; j += kThreads) {
+                    for (int64_t j = threadIdx.x; j < n; j += kThreads) {
                         float hv = 0.0f;
-                        for (int s = 0; s < hc; ++s) hv += bf2f(hp[(long)s * n + j]);
+                        for (int s = 0; s < hc; ++s) hv += bf2f(hp[(int64_t)s * n + j]);
                         acc += (hv * inv_hc - mu[j]) * uk[j];
                     }
                 }
@@ -911,18 +911,18 @@ void hc_cast_route_kernel(const unsigned short* __restrict__ h,
         if (s_abstain) return;
     }
 
-    const float* bias = rtbl + (long)(1 + n_routes) * rw;
+    const float* bias = rtbl + (int64_t)(1 + n_routes) * rw;
     __shared__ float s_scores[16];
     for (int c = 0; c < n_routes && c < 16; ++c) {
-        const float* wc = rtbl + (long)(1 + c) * rw;
+        const float* wc = rtbl + (int64_t)(1 + c) * rw;
         float acc = 0.0f;
         if (full_stream) {
-            for (long j = threadIdx.x; j < rw; j += kThreads)
+            for (int64_t j = threadIdx.x; j < rw; j += kThreads)
                 acc += (bf2f(hp[j]) - mu[j]) * wc[j];
         } else {
-            for (long j = threadIdx.x; j < n; j += kThreads) {
+            for (int64_t j = threadIdx.x; j < n; j += kThreads) {
                 float hv = 0.0f;
-                for (int s = 0; s < hc; ++s) hv += bf2f(hp[(long)s * n + j]);
+                for (int s = 0; s < hc; ++s) hv += bf2f(hp[(int64_t)s * n + j]);
                 acc += (hv * inv_hc - mu[j]) * wc[j];
             }
         }
@@ -975,26 +975,26 @@ __device__ __forceinline__ double halo_wave_sum_f64(double v) {
 }
 
 __device__ __forceinline__ void halo_apply_stream_steer_bf16(
-    unsigned short* __restrict__ hp, long n,
+    unsigned short* __restrict__ hp, int64_t n,
     const float* __restrict__ d1, float s1,
     const float* __restrict__ d2, float s2,
     int mode, float target_proj, double* s_red) {
     if (mode == 0) {
         if (d1 && d2) {
-            for (long i = threadIdx.x; i < n; i += kThreads)
+            for (int64_t i = threadIdx.x; i < n; i += kThreads)
                 hp[i] = f2bf(bf2f(hp[i]) + s1 * d1[i] + s2 * d2[i]);
         } else if (d1) {
-            for (long i = threadIdx.x; i < n; i += kThreads)
+            for (int64_t i = threadIdx.x; i < n; i += kThreads)
                 hp[i] = f2bf(bf2f(hp[i]) + s1 * d1[i]);
         } else if (d2) {
-            for (long i = threadIdx.x; i < n; i += kThreads)
+            for (int64_t i = threadIdx.x; i < n; i += kThreads)
                 hp[i] = f2bf(bf2f(hp[i]) + s2 * d2[i]);
         }
         __syncthreads();
         return;
     }
     double l_hsq = 0.0, l_vsq = 0.0, l_hv = 0.0;
-    for (long i = threadIdx.x; i < n; i += kThreads) {
+    for (int64_t i = threadIdx.x; i < n; i += kThreads) {
         const double hj = static_cast<double>(bf2f(hp[i]));
         double vj = 0.0;
         if (d1) vj += static_cast<double>(s1) * static_cast<double>(d1[i]);
@@ -1054,7 +1054,7 @@ __device__ __forceinline__ void halo_apply_stream_steer_bf16(
         __syncthreads();
         if (!active) return;
         double l_psq = 0.0;
-        for (long i = threadIdx.x; i < n; i += kThreads) {
+        for (int64_t i = threadIdx.x; i < n; i += kThreads) {
             const double hj = static_cast<double>(bf2f(hp[i]));
             double vj = 0.0;
             if (d1) vj += static_cast<double>(s1) * static_cast<double>(d1[i]);
@@ -1104,7 +1104,7 @@ __device__ __forceinline__ void halo_apply_stream_steer_bf16(
         const double a_p = s_red[2];
         __syncthreads();
         if (!do_write) return;
-        for (long i = threadIdx.x; i < n; i += kThreads) {
+        for (int64_t i = threadIdx.x; i < n; i += kThreads) {
             const double hj = static_cast<double>(bf2f(hp[i]));
             double vj = 0.0;
             if (d1) vj += static_cast<double>(s1) * static_cast<double>(d1[i]);
@@ -1154,13 +1154,13 @@ __device__ __forceinline__ void halo_apply_stream_steer_bf16(
     __syncthreads();
     if (step == 0.0f) return;
     if (d1 && d2) {
-        for (long i = threadIdx.x; i < n; i += kThreads)
+        for (int64_t i = threadIdx.x; i < n; i += kThreads)
             hp[i] = f2bf((bf2f(hp[i]) + step * (s1 * d1[i] + s2 * d2[i])) * renorm);
     } else if (d1) {
-        for (long i = threadIdx.x; i < n; i += kThreads)
+        for (int64_t i = threadIdx.x; i < n; i += kThreads)
             hp[i] = f2bf((bf2f(hp[i]) + step * s1 * d1[i]) * renorm);
     } else if (d2) {
-        for (long i = threadIdx.x; i < n; i += kThreads)
+        for (int64_t i = threadIdx.x; i < n; i += kThreads)
             hp[i] = f2bf((bf2f(hp[i]) + step * s2 * d2[i]) * renorm);
     }
     __syncthreads();
@@ -1175,12 +1175,12 @@ void hc_cast_add_kernel(unsigned short* __restrict__ h,
                         const int32_t* __restrict__ on,
                         const float* __restrict__ gate_u,
                         const float* __restrict__ gate_tbl,
-                        long rows, long n, int hc, long hrow,
-                        long dir_e_stride, long dir_s_stride, long rmap_nel,
+                        int64_t rows, int64_t n, int hc, int64_t hrow,
+                        int64_t dir_e_stride, int64_t dir_s_stride, int64_t rmap_nel,
                         int n_routes, int n_experts, int max_slots, int total_seq_elems, int tok_cap,
                         int post_router, int inject_mode, float target_proj,
                         int layer_idx, int n_gates) {
-    const long r = blockIdx.x;
+    const int64_t r = blockIdx.x;
     if (r >= rows) return;
     const int32_t flag = on[r];
     const bool per_tok = (flag & 0x10) != 0;
@@ -1189,7 +1189,7 @@ void hc_cast_add_kernel(unsigned short* __restrict__ h,
         (!per_tok || post_router) &&
         ((phase >= 2 && phase <= 4) ||
          ((phase == 5 || phase == 6 || phase == 8 || phase == 9) && post_router));
-    const long s = (long)blockIdx.y;
+    const int64_t s = (int64_t)blockIdx.y;
     unsigned short* __restrict__ hp = h + r * hrow + s * n;
     __shared__ double s_red[3 * kWaves];
 
@@ -1202,7 +1202,7 @@ void hc_cast_add_kernel(unsigned short* __restrict__ h,
         const bool any_hdr_ok    = (fmeta != nullptr && (fmeta[0] == 0x48415432 || fmeta[0] == 0x48415433));
         const int  out_slots_raw = (is_fact_hdr && fmeta[4] > 0 && fmeta[4] <= total_seq_elems - 16) ? fmeta[4] : 0;
         const int  margin_slots  = (any_hdr_ok && fmeta[5] == 0x4D415247 && fmeta[6] > 0 &&
-                                    (long)out_slots_raw + (long)fmeta[6] <= (long)total_seq_elems - 16)
+                                    (int64_t)out_slots_raw + (int64_t)fmeta[6] <= (int64_t)total_seq_elems - 16)
                                        ? fmeta[6] : 0;
         const int non_trailer = any_hdr_ok ? (total_seq_elems - 16 - out_slots_raw - margin_slots) : max_slots;
         if (per_tok) {
@@ -1250,7 +1250,7 @@ void hc_cast_add_kernel(unsigned short* __restrict__ h,
                     int row_mode = (inject_mode == 5) ? 4 : ((inject_mode == 4) ? 3 : inject_mode);
                     int mode_e = (e1 >= 0) ? e1 : e2;
                     if (inject_mode == 3) {
-                        const long mode_off = (long)n_routes * 3;
+                        const int64_t mode_off = (int64_t)n_routes * 3;
                         const int m1 = (e1 >= 0 && mode_off + e1 < rmap_nel) ? rmap[mode_off + e1] : 0;
                         const int m2 = (e2 >= 0 && mode_off + e2 < rmap_nel) ? rmap[mode_off + e2] : 0;
                         row_mode = (m1 >= m2) ? m1 : m2;
@@ -1259,13 +1259,13 @@ void hc_cast_add_kernel(unsigned short* __restrict__ h,
                     float tp = target_proj;
                     if (inject_mode == 3 && (row_mode >= 2 && row_mode <= 4) && mode_e >= 0 && layer_idx >= 0) {
                         const int s_cnt = (dir_s_stride > 0) ? hc : 1;
-                        const long tp_idx = (long)n_routes * 3 + n_experts +
-                                            ((long)layer_idx * n_experts + mode_e) * s_cnt +
-                                            ((dir_s_stride > 0) ? s : 0L);
+                        const int64_t tp_idx = (int64_t)n_routes * 3 + n_experts +
+                                            ((int64_t)layer_idx * n_experts + mode_e) * s_cnt +
+                                            ((dir_s_stride > 0) ? s : 0LL);
                         if (tp_idx >= 0 && tp_idx < rmap_nel) tp = __int_as_float(rmap[tp_idx]);
                     }
-                    const float* d1 = (e1 >= 0) ? (dir + (long)e1 * dir_e_stride + s * dir_s_stride) : nullptr;
-                    const float* d2 = (e2 >= 0) ? (dir + (long)e2 * dir_e_stride + s * dir_s_stride) : nullptr;
+                    const float* d1 = (e1 >= 0) ? (dir + (int64_t)e1 * dir_e_stride + s * dir_s_stride) : nullptr;
+                    const float* d2 = (e2 >= 0) ? (dir + (int64_t)e2 * dir_e_stride + s * dir_s_stride) : nullptr;
                     halo_apply_stream_steer_bf16(hp, n, d1, eff_s1, d2, eff_s2, row_mode, tp, s_red);
                 }
             }
@@ -1276,7 +1276,7 @@ void hc_cast_add_kernel(unsigned short* __restrict__ h,
         const int active_k = min(n_gates, min((int)gate_tbl[0], 4));
         const bool per_gate_mu = ((int)gate_tbl[2] & 1) != 0;
         const int s_cnt = (dir_s_stride > 0) ? hc : 1;
-        const long tp_base = (long)n_routes * 3 + n_experts;
+        const int64_t tp_base = (int64_t)n_routes * 3 + n_experts;
         for (int k = 0; k < active_k; ++k) {
             const float u = gate_u[r * n_gates + k];
             if (!(u > 0.0f)) continue;
@@ -1286,11 +1286,11 @@ void hc_cast_add_kernel(unsigned short* __restrict__ h,
             const int gm = (int)cfg[10];
             float gt = cfg[11];
             if (per_gate_mu && inject_mode == 3 && (gm >= 2 && gm <= 4) && layer_idx >= 0) {
-                const long tp_idx = tp_base + ((long)layer_idx * n_experts + ge) * s_cnt +
-                                    ((dir_s_stride > 0) ? s : 0L);
+                const int64_t tp_idx = tp_base + ((int64_t)layer_idx * n_experts + ge) * s_cnt +
+                                    ((dir_s_stride > 0) ? s : 0LL);
                 if (tp_idx >= 0 && tp_idx < rmap_nel) gt = __int_as_float(rmap[tp_idx]);
             }
-            const float* dg = dir + (long)ge * dir_e_stride + s * dir_s_stride;
+            const float* dg = dir + (int64_t)ge * dir_e_stride + s * dir_s_stride;
             halo_apply_stream_steer_bf16(hp, n, dg, u, nullptr, 0.0f, gm, gt, s_red);
         }
     }
@@ -1303,8 +1303,8 @@ void hc_token_gate_score_kernel(const unsigned short* __restrict__ h,
                                 const int32_t* __restrict__ on,
                                 float* __restrict__ row_scores,
                                 float* __restrict__ row_u,
-                                long rows, long n, int hc, long hrow, int n_gates) {
-    const long r = blockIdx.x;
+                                int64_t rows, int64_t n, int hc, int64_t hrow, int n_gates) {
+    const int64_t r = blockIdx.x;
     if (r >= rows) return;
     const int active_k = min(n_gates, min((int)gate_tbl[0], 4));
     const int32_t flag = on[r];
@@ -1332,23 +1332,23 @@ void hc_token_gate_score_kernel(const unsigned short* __restrict__ h,
     const int tbl_flags = (int)gate_tbl[2];
     const bool per_gate_mu = (tbl_flags & 1) != 0;
     const bool gate_full   = ((tbl_flags & 2) != 0) && (hc > 1);
-    const long gw = gate_full ? ((long)hc * n) : n;
+    const int64_t gw = gate_full ? ((int64_t)hc * n) : n;
     const float* mu_base = gate_tbl + 80;
-    const float* W_base  = gate_tbl + 80 + (per_gate_mu ? ((long)n_gates * gw) : gw);
+    const float* W_base  = gate_tbl + 80 + (per_gate_mu ? ((int64_t)n_gates * gw) : gw);
     const float inv_hc = 1.0f / (float)hc;
     __shared__ float s_red[2 * kWaves];
 
     if (!per_gate_mu) {
         float ss = 0.0f;
         if (gate_full) {
-            for (long j = threadIdx.x; j < gw; j += kThreads) {
+            for (int64_t j = threadIdx.x; j < gw; j += kThreads) {
                 const float d = bf2f(hp[j]) - mu_base[j];
                 ss += d * d;
             }
         } else {
-            for (long j = threadIdx.x; j < n; j += kThreads) {
+            for (int64_t j = threadIdx.x; j < n; j += kThreads) {
                 float hv = 0.0f;
-                for (int s = 0; s < hc; ++s) hv += bf2f(hp[(long)s * n + j]);
+                for (int s = 0; s < hc; ++s) hv += bf2f(hp[(int64_t)s * n + j]);
                 const float d = hv * inv_hc - mu_base[j];
                 ss += d * d;
             }
@@ -1373,17 +1373,17 @@ void hc_token_gate_score_kernel(const unsigned short* __restrict__ h,
                 continue;
             }
             const float* cfg = gate_tbl + 16 + k * 16;
-            const float* wk  = W_base + (long)k * gw;
+            const float* wk  = W_base + (int64_t)k * gw;
             const float bk   = cfg[7];
             const float gsign = (cfg[12] != 0.0f) ? cfg[14] : 1.0f;
             float acc = 0.0f;
             if (gate_full) {
-                for (long j = threadIdx.x; j < gw; j += kThreads)
+                for (int64_t j = threadIdx.x; j < gw; j += kThreads)
                     acc += (bf2f(hp[j]) - mu_base[j]) * wk[j];
             } else {
-                for (long j = threadIdx.x; j < n; j += kThreads) {
+                for (int64_t j = threadIdx.x; j < n; j += kThreads) {
                     float hv = 0.0f;
-                    for (int s = 0; s < hc; ++s) hv += bf2f(hp[(long)s * n + j]);
+                    for (int s = 0; s < hc; ++s) hv += bf2f(hp[(int64_t)s * n + j]);
                     acc += (hv * inv_hc - mu_base[j]) * wk[j];
                 }
             }
@@ -1407,21 +1407,21 @@ void hc_token_gate_score_kernel(const unsigned short* __restrict__ h,
                 continue;
             }
             const float* cfg  = gate_tbl + 16 + k * 16;
-            const float* mu_k = mu_base + (long)k * gw;
-            const float* wk   = W_base  + (long)k * gw;
+            const float* mu_k = mu_base + (int64_t)k * gw;
+            const float* wk   = W_base  + (int64_t)k * gw;
             const float bk    = cfg[7];
             const float gsign = (cfg[12] != 0.0f) ? cfg[14] : 1.0f;
             float ss = 0.0f, acc = 0.0f;
             if (gate_full) {
-                for (long j = threadIdx.x; j < gw; j += kThreads) {
+                for (int64_t j = threadIdx.x; j < gw; j += kThreads) {
                     const float d = bf2f(hp[j]) - mu_k[j];
                     ss  += d * d;
                     acc += d * wk[j];
                 }
             } else {
-                for (long j = threadIdx.x; j < n; j += kThreads) {
+                for (int64_t j = threadIdx.x; j < n; j += kThreads) {
                     float hv = 0.0f;
-                    for (int s = 0; s < hc; ++s) hv += bf2f(hp[(long)s * n + j]);
+                    for (int s = 0; s < hc; ++s) hv += bf2f(hp[(int64_t)s * n + j]);
                     const float d = hv * inv_hc - mu_k[j];
                     ss  += d * d;
                     acc += d * wk[j];
@@ -1454,7 +1454,7 @@ void hc_token_gate_chain_kernel(const float* __restrict__ gate_tbl,
                                 const float* __restrict__ gate_state,
                                 const float* __restrict__ row_scores,
                                 float* __restrict__ row_u,
-                                long rows, int n_gates, int max_slots) {
+                                int64_t rows, int n_gates, int max_slots) {
     const int k    = (int)blockIdx.x;
     const int slot = (int)threadIdx.x;
     if (k >= n_gates || slot >= max_slots) return;
@@ -1470,7 +1470,7 @@ void hc_token_gate_chain_kernel(const float* __restrict__ gate_tbl,
     float I_cur  = gate_state[st_idx + 0];  /* STRICTLY READ-ONLY */
     float e_prev = gate_state[st_idx + 1];
 
-    for (long r = 0; r < rows; ++r) {
+    for (int64_t r = 0; r < rows; ++r) {
         const int32_t flag = on[r];
         if (((flag >> 8) & 0xFF) != slot) continue;
         const float sc = row_scores[r * n_gates + k];
@@ -1552,7 +1552,7 @@ extern "C" int halo_rad_hc_enter(const RadArgs* a, RadStream s) {
     const unsigned blocks = (unsigned)((n + kThreads - 1) / kThreads);
     hipLaunchKernelGGL(hc_enter_kernel, dim3((unsigned)rows, blocks), dim3(kThreads), 0,
                        (hipStream_t)s, (const unsigned short*)x->data, (unsigned short*)h->data,
-                       (long)rows, (long)n, (int)hc, (long)xrow, (long)hrow);
+                       (int64_t)rows, (int64_t)n, (int)hc, (int64_t)xrow, (int64_t)hrow);
     return hipGetLastError() == hipSuccess ? RAD_OK : HALO_NO(RAD_E_DEVICE);
 }
 
@@ -1575,8 +1575,8 @@ extern "C" int halo_rad_hc_write(const RadArgs* a, RadStream stream) {
 #define HALO_HCW(CH)                                                                              \
     HALO_EMIT(stream, hc_write_kernel<CH>, dim3((unsigned)rows, blocks), dim3(kThreads), 0,       \
               (const unsigned short*)y->data, (const unsigned short*)inj->data,                   \
-              (unsigned short*)h->data, (long)rows, (long)n, (int)hc, (long)yrow, (long)irow,      \
-              (long)hrow)
+              (unsigned short*)h->data, (int64_t)rows, (int64_t)n, (int)hc, (int64_t)yrow, (int64_t)irow,      \
+              (int64_t)hrow)
     const int erc = halo_geti_or(a, "chain", 0) != 0 && rows <= 64 ? HALO_HCW(r4dchain)
                                                                   : HALO_HCW(HaloUnchained);
 #undef HALO_HCW
@@ -1601,7 +1601,7 @@ extern "C" int halo_rad_hc_project(const RadArgs* a, RadStream stream) {
     if (halo_rows_pitch(v, n, &vrows) < 0 || (vrows != 1 && !(hc > 1 && vrows == hc)))
         return HALO_NO(RAD_E_STRIDE);
     if (halo_rows_pitch(on, 1, &onrows) < 0 || onrows < rows) return HALO_NO(RAD_E_STRIDE);
-    const long vstride = (hc > 1 && vrows == hc) ? (long)n : 0L;
+    const int64_t vstride = (hc > 1 && vrows == hc) ? (int64_t)n : 0LL;
     const float sc = (float)halo_getf(a, "scale", 1.0);
 
     const RadTensor* cond_on    = halo_opt(a, HCP_COND_ON);
@@ -1623,7 +1623,7 @@ extern "C" int halo_rad_hc_project(const RadArgs* a, RadStream stream) {
             __builtin_add_overflow(tbl_need, 512LL * (long long)cond_slots, &p2_min))
             return HALO_NO(RAD_E_SHAPE);
         (void)p2_min;
-        const long cond_stride = (long)cond_stride_ll;
+        const int64_t cond_stride = (int64_t)cond_stride_ll;
         if (rad_tensor_numel(cond_on) < rows ||
             rad_tensor_numel(cond_tbl) < tbl_need ||
             rad_tensor_numel(cond_state) < 2LL * 256 * cond_slots)
@@ -1631,20 +1631,20 @@ extern "C" int halo_rad_hc_project(const RadArgs* a, RadStream stream) {
         const int prc = HALO_EMIT(stream, hc_cond_probe_kernel, dim3((unsigned)rows), dim3(kThreads), 0,
                                   (const unsigned short*)h->data, (const int32_t*)cond_on->data,
                                   (const float*)cond_tbl->data, (float*)cond_state->data,
-                                  (long)rows, (long)n, (int)hc, (long)hrow,
+                                  (int64_t)rows, (int64_t)n, (int)hc, (int64_t)hrow,
                                   layer_idx, cond_slots, cond_stride);
         if (prc != RAD_OK) return prc;
         return HALO_EMIT(stream, hc_project_cond_kernel, dim3((unsigned)rows, (unsigned)hc),
                          dim3(kThreads), 0, (unsigned short*)h->data, (const float*)v->data,
                          (const int32_t*)on->data, (const int32_t*)cond_on->data,
                          (const float*)cond_tbl->data, (const float*)cond_state->data,
-                         (long)rows, (long)n, (long)hrow, vstride, sc,
+                         (int64_t)rows, (int64_t)n, (int64_t)hrow, vstride, sc,
                          layer_idx, cond_slots, cond_stride);
     }
 
     return HALO_EMIT(stream, hc_project_kernel, dim3((unsigned)rows, (unsigned)hc), dim3(kThreads),
                      0, (unsigned short*)h->data, (const float*)v->data,
-                     (const int32_t*)on->data, (long)rows, (long)n, (long)hrow, vstride, sc);
+                     (const int32_t*)on->data, (int64_t)rows, (int64_t)n, (int64_t)hrow, vstride, sc);
 }
 
 enum { HCRT_H = 0, HCRT_RTBL, HCRT_ON, HCRT_SEQ, HCRT_TOK, HCRT_OOD };
@@ -1708,7 +1708,7 @@ extern "C" int halo_rad_hc_cast_route(const RadArgs* a, RadStream stream) {
     return HALO_EMIT(stream, hc_cast_route_kernel, dim3((unsigned)rows), dim3(kThreads), 0,
                      (const unsigned short*)h->data, (const float*)rtbl->data,
                      (const int32_t*)on->data, (int32_t*)seq->data, tok_ptr, ood_ptr,
-                     (long)rows, (long)n, (int)hc, (long)hrow,
+                     (int64_t)rows, (int64_t)n, (int)hc, (int64_t)hrow,
                      (int)n_routes, seq_slots, (int)max_slots, tok_cap, ood_cap, has_meta,
                      (int)ood_rank, (int)ood_whiten, (int)(router_full != 0),
                      min_margin, soft_margin, top2_min_score);
@@ -1766,14 +1766,14 @@ extern "C" int halo_rad_hc_cast_add(const RadArgs* a, RadStream stream) {
     const long long dir_nel = rad_tensor_numel(dir);
     const bool per_stream = (hc > 1 && dir_nel == n_experts * hc * n);
     if (!per_stream && dir_nel < n_experts * n) return HALO_NO(RAD_E_SHAPE);
-    const long dir_e_stride = per_stream ? (long)(hc * n) : (long)n;
-    const long dir_s_stride = per_stream ? (long)n : 0L;
-    const long rmap_nel = (long)rad_tensor_numel(rmap);
+    const int64_t dir_e_stride = per_stream ? (int64_t)(hc * n) : (int64_t)n;
+    const int64_t dir_s_stride = per_stream ? (int64_t)n : 0LL;
+    const int64_t rmap_nel = (int64_t)rad_tensor_numel(rmap);
     return HALO_EMIT(stream, hc_cast_add_kernel, dim3((unsigned)rows, (unsigned)hc), dim3(kThreads),
                      0, (unsigned short*)h->data, (const float*)dir->data,
                      (const int32_t*)rmap->data, (const int32_t*)seq->data, tok_ptr,
                      (const int32_t*)on->data, gu_ptr, gt_ptr,
-                     (long)rows, (long)n, (int)hc, (long)hrow, dir_e_stride, dir_s_stride, rmap_nel,
+                     (int64_t)rows, (int64_t)n, (int)hc, (int64_t)hrow, dir_e_stride, dir_s_stride, rmap_nel,
                      (int)n_routes, (int)n_experts, seq_slots, (int)max_slots, tok_cap, (int)post_router,
                      (int)inject_mode, target_proj, (int)layer_idx, (int)n_gates);
 }
@@ -1799,10 +1799,10 @@ extern "C" int halo_rad_hc_token_gate_eval(const RadArgs* a, RadStream stream) {
     const int rc1 = HALO_EMIT(stream, hc_token_gate_score_kernel, dim3((unsigned)rows), dim3(kThreads), 0,
                               (const unsigned short*)h->data, (const float*)gtbl->data,
                               (const int32_t*)on->data, (float*)rscores->data, (float*)ru->data,
-                              (long)rows, (long)n, (int)hc, (long)hrow, (int)n_gates);
+                              (int64_t)rows, (int64_t)n, (int)hc, (int64_t)hrow, (int)n_gates);
     if (rc1 != RAD_OK) return rc1;
     return HALO_EMIT(stream, hc_token_gate_chain_kernel, dim3((unsigned)n_gates), dim3(256), 0,
                      (const float*)gtbl->data, (const int32_t*)on->data,
                      (const float*)gstate->data, (const float*)rscores->data, (float*)ru->data,
-                     (long)rows, (int)n_gates, (int)max_slots);
+                     (int64_t)rows, (int)n_gates, (int)max_slots);
 }

@@ -139,7 +139,7 @@ __device__ __forceinline__ void r4d_gemm_bf16_nt_m64_body(
   const uint32_t bx = bid - by * (uint32_t)GX;
   if constexpr (!CHAIN) {
     // Unchained launches may pad gy or gx past the 2048-wave cliff (r4d_cliff_rows).
-    if ((long)by * MT * 16 >= M || (long)bx * WV * 16 >= N) return;
+    if ((int64_t)by * MT * 16 >= M || (int64_t)bx * WV * 16 >= N) return;
   }
   extern __shared__ float red[];              // WV*SK*256 floats: one 16x16 tile per (column, split)
   const int tid = (int)threadIdx.x, lane = tid & 31;
@@ -359,7 +359,7 @@ template <int NPW>
 __global__ __launch_bounds__(1024) void r4d_gemm_bf16_nt_m64_narrow_n_kernel(
     const unsigned short* __restrict__ A, const unsigned short* __restrict__ W,
     __hip_bfloat16* __restrict__ C, int M, int K, int N, int SK, int LDA, int LDC) {
-  if ((long)blockIdx.x * 16 >= M) return;
+  if ((int64_t)blockIdx.x * 16 >= M) return;
   extern __shared__ float red[];
   const int tid = (int)threadIdx.x, lane = tid & 31;
   const int ksplit = __builtin_amdgcn_readfirstlane(tid >> 5);
@@ -509,19 +509,19 @@ static inline dim3 m64_cliff_grid(uint32_t gx, uint32_t gy, uint32_t wpb, bool c
 
 // grid = ceil(ceil(N/16)/WV) x ceil(ceil(M/16)/MB) blocks; block = WV*SK waves. MT = MB is
 // compile-time so the accumulators are sized exactly.
-static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, int WV, int SK,
-                                 int MB, long stream, bool chain, long long lda, long long ldc,
+static void gemm_bf16_m64_launch(int64_t a, int64_t w, int64_t c, int M, int K, int N, int WV, int SK,
+                                 int MB, int64_t stream, bool chain, long long lda, long long ldc,
                                  bool f32_c);
-void r4d_gemm_bf16_nt_m64(long a, long w, long c, int M, int K, int N, int WV, int SK, int MB,
-                          long stream) {
+void r4d_gemm_bf16_nt_m64(int64_t a, int64_t w, int64_t c, int M, int K, int N, int WV, int SK, int MB,
+                          int64_t stream) {
   gemm_bf16_m64_launch(a, w, c, M, K, N, WV, SK, MB, stream, false, K, N, false);
 }
 /* `chain`: the chained form (r4d_rad_gemm_bf16_m64 passes the row's parameter; M <= 64 always). */
 /* `lda` / `ldc`: the rows' pitches in elements (K and N for contiguous planes). A's fragments are
  * 8-byte loads, so its pitch is a multiple of 4; its offsets are 32-bit from each launch's base,
  * so a launch takes at most 2^32 / lda rows (r4d_bf16_gemm_chunk_rows_lda). */
-static void gemm_bf16_m64_launch(long a, long w, long c, int M, int K, int N, int WV, int SK,
-                                 int MB, long stream, bool chain, long long lda, long long ldc,
+static void gemm_bf16_m64_launch(int64_t a, int64_t w, int64_t c, int M, int K, int N, int WV, int SK,
+                                 int MB, int64_t stream, bool chain, long long lda, long long ldc,
                                  bool f32_c) {
   if (M < 1) throw std::runtime_error("r4d gemm_bf16_nt_m64: M out of range");
   if (lda < K || ldc < N || lda % 4 || ldc > INT32_MAX)
@@ -627,12 +627,12 @@ __global__ __launch_bounds__(1024) void r4d_logits_wmma_kernel(
     float* __restrict__ C, int M, int K, int N, int WV, int SK, int GX) {
   r4d_gemm_bf16_nt_m64_body<MT, false, float>(A, W, C, M, K, N, WV, SK, K, N, GX);
 }
-extern "C" int r4d_logits_gemm_bf16_wmma(long a, long w, long c, int M, int K, int N, int a_ld,
-                                         int c_ld, long stream) {
+extern "C" int r4d_logits_gemm_bf16_wmma(int64_t a, int64_t w, int64_t c, int M, int K, int N, int a_ld,
+                                         int c_ld, int64_t stream) {
   if (!a || !w || !c) return -1;
   if (M < 17 || M > 64 || K <= 0 || N <= 0) return -2;
   if (K % 16) return -3;
-  if ((long)N * K > 0xFFFFFFFFL) return -3;      // the weight offset is 32-bit unsigned
+  if ((int64_t)N * K > 0xFFFFFFFFLL) return -3;      // the weight offset is 32-bit unsigned
   if ((a_ld && a_ld != K) || (c_ld && c_ld != N)) return -3;   // dense rows only
   const int WV = 8, SK = 1, MT = (M + 15) / 16;
   const int64_t ntiles = ((int64_t)N + 15) / 16;
@@ -686,7 +686,7 @@ extern "C" int r4d_rad_gemm_bf16_m64(const RadArgs* a, RadStream s) {
     R4D_TRY("gemm_bf16_nt_m64",
         gemm_bf16_m64_launch(r4d_addr(g.a), r4d_addr(g.b), r4d_addr(g.y),
                              (int)g.M, (int)g.K, (int)g.N, c.wv, c.sk, c.mb,
-                             (long)(uintptr_t)s, chain, g.lda, g.ldc, f32_c));
+                             (int64_t)(uintptr_t)s, chain, g.lda, g.ldc, f32_c));
     return RAD_OK;
 }
 
@@ -715,7 +715,7 @@ extern "C" int r4d_rad_logits_gemm_wmma(const RadArgs* a, RadStream s) {
     if (x_ld != n_embd || y_ld != n_vocab) return R4D_NO(RAD_E_STRIDE);
     if (!r4d_aligned(x->data, 16) || !r4d_aligned(w->data, 16)) return R4D_NO(RAD_E_ALIGN);
     return r4d_logits_gemm_bf16_wmma(r4d_addr(x), r4d_addr(w), r4d_addr(y), (int)M, (int)n_embd,
-                                     (int)n_vocab, 0, 0, (long)(uintptr_t)s) == 0 ? RAD_OK
+                                     (int)n_vocab, 0, 0, (int64_t)(uintptr_t)s) == 0 ? RAD_OK
                                                                                   : RAD_E_DEVICE;
 }
 
@@ -743,8 +743,8 @@ __global__ __launch_bounds__(1024) void r4dchain_gemm_bf16_nt_bias_m64(
                                                                 LDC, GX, epi);
 }
 
-static void gemm_bf16_bias_m64_launch(long a, long w, long c, int M, int K, int N, int WV, int SK,
-                                      int MB, long stream, bool chain, long long lda,
+static void gemm_bf16_bias_m64_launch(int64_t a, int64_t w, int64_t c, int M, int K, int N, int WV, int SK,
+                                      int MB, int64_t stream, bool chain, long long lda,
                                       long long ldc, M64Bias epi) {
   if (M < 1) throw std::runtime_error("r4d gemm_bf16_nt_bias_m64: M out of range");
   if (lda < K || ldc < N || lda % 4 || ldc > INT32_MAX || (epi.R && epi.ldr < N))
@@ -871,6 +871,6 @@ extern "C" int r4d_rad_gemm_bf16_nt_bias_m64(const RadArgs* a, RadStream s) {
                        B->dtype == RAD_F32 };
     R4D_TRY("gemm_bf16_nt_bias_m64",
         gemm_bf16_bias_m64_launch(r4d_addr(A), r4d_addr(W), r4d_addr(Y), (int)M, (int)K, (int)N,
-                                  c.wv, c.sk, c.mb, (long)(uintptr_t)s, chain, lda, ldc, epi));
+                                  c.wv, c.sk, c.mb, (int64_t)(uintptr_t)s, chain, lda, ldc, epi));
     return RAD_OK;
 }

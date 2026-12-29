@@ -21,13 +21,13 @@ struct R4dArCodedTs {
   const int4* mine;        // this rank's scratch base
   int off[WS + 1];         // shard s: chunks [off[s], off[s + 1]), whole waves of 32
   int sl;                  // the longest shard: every region is laid out for it
-  long slot16;             // slot stride, 16-byte words; slot (parity, source) of a scratch
+  int64_t slot16;             // slot stride, 16-byte words; slot (parity, source) of a scratch
   int rank, parity, pieces;
 
   __device__ __forceinline__ int len(int s) const { return off[s + 1] - off[s]; }
   __device__ __forceinline__ R4dArcRegion region(const int4* base, int src, bool b) const {
-    const char* p = (const char*)(base + ((long)parity * WS + src) * slot16);
-    return r4d_arc_region(p + (b ? r4d_ar_coded_region_bytes(sl) : 0L), sl);
+    const char* p = (const char*)(base + ((int64_t)parity * WS + src) * slot16);
+    return r4d_arc_region(p + (b ? r4d_ar_coded_region_bytes(sl) : 0LL), sl);
   }
 
   /* Block b of nb owns shard-local chunks [w0, w1), piece j [w0 + j * pw, ...): whole waves, as in

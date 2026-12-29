@@ -1,0 +1,330 @@
+name: Windows ROCm/HIP CI (TheRock Clang + Ninja)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ROCM_WHEEL_VER: "10.2.0"
+  ROCM_WHEEL_NAME: "rocm_sdk_core-10.2.0-py3-none-win_amd64.whl"
+  ROCM_WHEEL_URL: "https://stable.repo.amd.com/rocm/core/whl-next/rocm-sdk-core/rocm_sdk_core-10.2.0-py3-none-win_amd64.whl"
+  ROCM_WHEEL_SHA256: "29bee175603f9fee6824027adf227a994be77e34d398f1700a817cbd17aa722f"
+
+jobs:
+  windows-rocm:
+    name: Windows 11 x64 AMD ROCm/HIP (gfx1201;gfx1151)
+    runs-on: windows-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify HIP LLP64 `long` safety guard
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          python scripts/check_hip_llp64.py .
+
+      - name: Initialize MSVC x64 developer environment (Windows SDK + UCRT + DXGI + binmode.obj)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Cache AMD TheRock ROCm ${{ env.ROCM_WHEEL_VER }} Windows SDK
+        id: cache-rocm
+        uses: actions/cache@v4
+        with:
+          path: C:\rocm-sdk
+          key: therock-rocm-win-${{ env.ROCM_WHEEL_VER }}-${{ env.ROCM_WHEEL_SHA256 }}
+
+      - name: Download & extract AMD TheRock ROCm ${{ env.ROCM_WHEEL_VER }} Windows SDK
+        if: steps.cache-rocm.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $whl = Join-Path $env:RUNNER_TEMP $env:ROCM_WHEEL_NAME
+          Write-Host "Downloading $($env:ROCM_WHEEL_URL)..."
+          curl.exe -fSL --retry 3 --retry-delay 5 -o "$whl" "$($env:ROCM_WHEEL_URL)"
+          $hash = (Get-FileHash -Path "$whl" -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "Downloaded $($env:ROCM_WHEEL_NAME) SHA-256: $hash"
+          if ($hash -ne $env:ROCM_WHEEL_SHA256) {
+            throw "SHA-256 mismatch for $($env:ROCM_WHEEL_NAME): expected $($env:ROCM_WHEEL_SHA256), got $hash"
+          }
+          New-Item -ItemType Directory -Force -Path "C:\rocm-sdk" | Out-Null
+          python -c "import zipfile, sys; z = zipfile.ZipFile(sys.argv[1]); z.extractall(sys.argv[2]); print('Extracted', len(z.namelist()), 'entries')" "$whl" "C:\rocm-sdk"
+          Remove-Item -Force "$whl"
+
+      - name: Verify ROCm Windows toolchain and set ROCM_PATH
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $rocmRoot = "C:\rocm-sdk\_rocm_sdk_core"
+          if (-not (Test-Path (Join-Path $rocmRoot "lib\llvm\bin\clang++.exe"))) {
+            throw "ROCm clang++.exe not found under $rocmRoot"
+          }
+          if (-not (Test-Path (Join-Path $rocmRoot "bin\amdhip64_7.dll"))) {
+            throw "amdhip64_7.dll not found under $rocmRoot\bin"
+          }
+          "ROCM_PATH=$rocmRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "HIP_PATH=$rocmRoot"  | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$rocmRoot\lib\llvm\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "$rocmRoot\bin"          | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "$rocmRoot\lib\llvm\bin\clang++.exe" --version
+          & "$rocmRoot\lib\llvm\bin\lld-link.exe" --version
+          ninja --version
+          cmake --version
+
+      - name: Configure CMake (Windows ROCm/HIP gfx1201;gfx1151, RAD_OMNI_ONLY=ON)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S . -B build -G Ninja `
+            "-DCMAKE_TOOLCHAIN_FILE=win/cmake/windows-rocm.cmake" `
+            "-DROCM_PATH=$env:ROCM_PATH" `
+            "-DRAD_GPU_TARGETS=gfx1201;gfx1151" `
+            "-DRAD_HIP_OFFLOAD_JOBS=2" `
+            "-DCMAKE_BUILD_TYPE=RelWithDebInfo" `
+            "-DRAD_WITH_HIP=ON" `
+            "-DRAD_WITH_CUDA=OFF" `
+            "-DRAD_WITH_FFMPEG=OFF" `
+            "-DRAD_OMNI_ONLY=ON" `
+            "-DRAD_BUILD_TESTS=ON"
+
+      - name: Build radiance.exe, ROCm GPU plugins, arch plugins, and tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake --build build --parallel --target `
+            radiance `
+            libr4d `
+            libhalo `
+            libgeneric `
+            spechub `
+            glm `
+            ktqi `
+            libref `
+            libavx `
+            libquant `
+            qwen35_bf16 `
+            qwen35_fp8 `
+            qwen4exp_fp8 `
+            gemma4_bf16 `
+            llama_fp8 `
+            gemma4_ktq `
+            qwen35_ktq `
+            qwen4_ktq `
+            nemochonk_ktq `
+            museglimmer_ktq `
+            ktqquant `
+            r4d_selftest `
+            halo_selftest `
+            halo_parity `
+            rad-info `
+            rad-schemas `
+            omni-pack `
+            omni-cvec `
+            cos_exec_cli
+
+      - name: Verify staged runtime DLLs beside radiance.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $requiredDlls = @("amdhip64_7.dll", "amd_comgr.dll", "rocm_kpack.dll", "libomp.dll")
+          foreach ($dll in $requiredDlls) {
+            $p = Join-Path "build\bin" $dll
+            if (-not (Test-Path $p)) {
+              throw "Missing staged runtime DLL in build\bin: $dll"
+            }
+            $bad = Join-Path "build\radiance_home\kernels" $dll
+            if (Test-Path $bad) {
+              throw "Runtime DLL must NOT be staged in radiance_home\kernels: $dll"
+            }
+          }
+          Write-Host "All required ROCm + OpenMP runtime DLLs staged cleanly in build\bin!"
+
+      - name: Verify PE exports, /DELAYLOAD import tables, and HIP runtime probe imports
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          @'
+          import re, subprocess, sys
+
+          readobj = "llvm-readobj"
+          exe = "build/bin/radiance.exe"
+          out = subprocess.check_output([readobj, "--coff-exports", exe], text=True)
+          exe_exports = set(re.findall(r"Name:\s+(\S+)", out))
+          print(f"radiance.exe exports {len(exe_exports)} symbols")
+          if len(exe_exports) < 100:
+              sys.exit(f"FAIL: radiance.exe exported too few host ABI symbols ({len(exe_exports)})")
+
+          def parse_coff_imports(path):
+              """Parse llvm-readobj --coff-imports respecting brace nesting (DelayImport wraps nested Import blocks)."""
+              imp_out = subprocess.check_output([readobj, "--coff-imports", path], text=True)
+              direct = {}
+              delay = {}
+              depth = 0
+              top_kind = None
+              cur_dll = None
+              for ln in imp_out.splitlines():
+                  s = ln.strip()
+                  if depth == 0:
+                      if s.startswith("DelayImport {"):
+                          top_kind = "delay"
+                          cur_dll = None
+                      elif s.startswith("Import {"):
+                          top_kind = "direct"
+                          cur_dll = None
+                  elif depth == 1 and s.startswith("Name:"):
+                      cur_dll = s.split(":", 1)[1].strip().lower()
+                      if top_kind == "delay":
+                          delay.setdefault(cur_dll, set())
+                      elif top_kind == "direct":
+                          direct.setdefault(cur_dll, set())
+                  elif cur_dll and s.startswith("Symbol:"):
+                      sym = s.split(":", 1)[1].strip().split(" ", 1)[0]
+                      if top_kind == "delay":
+                          delay[cur_dll].add(sym)
+                      elif top_kind == "direct":
+                          direct[cur_dll].add(sym)
+                  depth += s.count("{") - s.count("}")
+                  if depth <= 0:
+                      depth = 0
+                      top_kind = None
+                      cur_dll = None
+              return direct, delay
+
+          kernel_plugins = [
+              "build/radiance_home/kernels/libr4d.dll",
+              "build/radiance_home/kernels/libhalo.dll",
+              "build/radiance_home/kernels/libgeneric.dll",
+              "build/radiance_home/kernels/spechub.dll",
+              "build/radiance_home/kernels/glm.dll",
+              "build/radiance_home/kernels/ktqi.dll",
+              "build/radiance_home/kernels/libavx.dll",
+              "build/radiance_home/kernels/libref.dll",
+          ]
+          hip_probe_plugins = {
+              "build/radiance_home/kernels/libr4d.dll",
+              "build/radiance_home/kernels/libhalo.dll",
+              "build/radiance_home/kernels/glm.dll",
+              "build/radiance_home/kernels/ktqi.dll",
+          }
+          arch_and_quant_plugins = [
+              "build/radiance_home/architectures/qwen35_bf16.dll",
+              "build/radiance_home/architectures/qwen4exp_fp8.dll",
+              "build/radiance_home/architectures/gemma4_bf16.dll",
+              "build/radiance_home/architectures/gemma4_ktq.dll",
+              "build/radiance_home/quantizers/libquant.dll",
+              "build/radiance_home/quantizers/ktqquant.dll",
+          ]
+          required_kernel_exports = {
+              "rad_plugin_abi_version",
+              "rad_plugin_abi_layout",
+              "rad_plugin_info",
+              "rad_kernel_schema_count",
+              "rad_kernel_schema_at",
+          }
+
+          for p in kernel_plugins + arch_and_quant_plugins:
+              exp_out = subprocess.check_output([readobj, "--coff-exports", p], text=True)
+              exps = set(re.findall(r"Name:\s+(\S+)", exp_out))
+              if p in kernel_plugins:
+                  missing_exp = required_kernel_exports - exps
+                  if missing_exp:
+                      sys.exit(f"FAIL: {p} missing required plugin exports: {sorted(missing_exp)}")
+              elif "rad_plugin_abi_version" not in exps:
+                  sys.exit(f"FAIL: {p} missing rad_plugin_abi_version export")
+
+              direct, delay = parse_coff_imports(p)
+              if "radiance_host.dll" in direct:
+                  sys.exit(f"FAIL: {p} directly imports radiance_host.dll instead of /DELAYLOAD")
+
+              host_syms = delay.get("radiance_host.dll", set())
+              missing_syms = sorted(host_syms - exe_exports)
+              if missing_syms:
+                  sys.exit(f"FAIL: {p} delay-imports unresolved host ABI symbols: {missing_syms}")
+
+              if p in hip_probe_plugins:
+                  hip_syms = set()
+                  for dll_name, syms in direct.items():
+                      if dll_name.startswith("amdhip64"):
+                          hip_syms |= syms
+                  for req in ("hipGetDeviceCount", "hipGetDeviceProperties"):
+                      if not any(s.startswith(req) for s in hip_syms):
+                          sys.exit(f"FAIL: {p} missing required Windows HIP open-probe import `{req}*` (got {sorted(hip_syms)})")
+
+              print(f"  OK {p}: {len(exps)} exports, {len(host_syms)} verified radiance_host.dll delay-imports")
+          '@ | python -
+
+      - name: Verify rad-schemas.exe zero disagreements and smoke-test binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:PATH = (Resolve-Path "build\bin").Path + ";" + $env:PATH
+          $env:RADIANCE_HOME = (Resolve-Path "build\radiance_home").Path
+          .\build\bin\radiance.exe --help
+          .\build\bin\r4d_selftest.exe --help
+          .\build\bin\rad-info.exe --plugins
+          .\build\bin\rad-schemas.exe `
+            .\build\radiance_home\kernels\libr4d.dll `
+            .\build\radiance_home\kernels\libhalo.dll `
+            .\build\radiance_home\kernels\libgeneric.dll `
+            .\build\radiance_home\kernels\spechub.dll `
+            .\build\radiance_home\kernels\glm.dll `
+            .\build\radiance_home\kernels\ktqi.dll `
+            .\build\radiance_home\kernels\libavx.dll `
+            .\build\radiance_home\kernels\libref.dll
+          Write-Host "Zero schema disagreements across all Windows ROCm GPU + CPU plugins!"
+
+      - name: Stage Windows ROCm build artifact for live R9700 VM testing
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $stage = "stage-win64-rocm"
+          New-Item -ItemType Directory -Force -Path "$stage\bin" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$stage\radiance_home" | Out-Null
+          Copy-Item "build\bin\*.exe" "$stage\bin\"
+          Copy-Item "build\bin\*.dll" "$stage\bin\"
+          Copy-Item -Recurse "build\radiance_home\kernels" "$stage\radiance_home\kernels"
+          Copy-Item -Recurse "build\radiance_home\architectures" "$stage\radiance_home\architectures"
+          Copy-Item -Recurse "build\radiance_home\quantizers" "$stage\radiance_home\quantizers"
+          if (Test-Path "build\radiance_home\vectors") {
+            Copy-Item -Recurse "build\radiance_home\vectors" "$stage\radiance_home\vectors"
+          }
+          if (Test-Path "build\radiance_home\coproc_kb") {
+            Copy-Item -Recurse "build\radiance_home\coproc_kb" "$stage\radiance_home\coproc_kb"
+          }
+          Copy-Item "LICENSE", "NOTICE" "$stage\"
+          if (Test-Path "$env:ROCM_PATH\share\doc\amd_comgr\LICENSE.txt") {
+            Copy-Item "$env:ROCM_PATH\share\doc\amd_comgr\LICENSE.txt" "$stage\amd_comgr.LICENSE.txt"
+          }
+          if (Test-Path "$env:ROCM_PATH\share\doc\hipcc\LICENSE.txt") {
+            Copy-Item "$env:ROCM_PATH\share\doc\hipcc\LICENSE.txt" "$stage\rocm_hipcc.LICENSE.txt"
+          }
+
+      - name: Upload Windows ROCm artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: radiance-omni-win64-rocm
+          path: stage-win64-rocm/
+          retention-days: 14

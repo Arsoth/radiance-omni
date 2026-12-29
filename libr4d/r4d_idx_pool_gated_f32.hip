@@ -30,9 +30,9 @@ namespace {
     const float* __restrict__ ape, const void* __restrict__ gain,                              \
     const int32_t* __restrict__ pos, const int32_t* __restrict__ page,                          \
     uint16_t* __restrict__ cache, uint16_t* __restrict__ out, int W, int k_ld, int out_ld,      \
-    long cache_pitch, int pages, int pos_ld, int rd, float eps, double theta, int sec_h,        \
-    int sec_w, int gain_bf16, uint8_t* __restrict__ q8, float* __restrict__ qs, long q_ld,      \
-    long qs_ld, float norm, int i8
+    int64_t cache_pitch, int pages, int pos_ld, int rd, float eps, double theta, int sec_h,        \
+    int sec_w, int gain_bf16, uint8_t* __restrict__ q8, float* __restrict__ qs, int64_t q_ld,      \
+    int64_t qs_ld, float norm, int i8
 /* FP8 (idx_pool_gated_fp8): nothing is rounded to bf16; the f32 key goes through the 128-wide
  * Hadamard (r4d_fwht_wave, a wave a group, four consecutive channels a lane), times `norm`, and into
  * E4M3 codes at a power-of-two scale: dsa_pool's packed page (`cache` as bytes, the scale at byte
@@ -144,14 +144,14 @@ static int pool_entry(const RadArgs* a, RadStream stream, bool fp8, bool i8 = fa
     long long sec_h = 0, sec_w = 0;
     if (imrope) {
         const char* s = r4d_gets(a, "sections");
-        long t = 0, h = 0, w = 0;
+        int64_t t = 0, h = 0, w = 0;
         int n_sec = 0;
-        long vals[3] = { 0, 0, 0 };
+        int64_t vals[3] = { 0, 0, 0 };
         for (const char* p = s; p && *p;) {
             while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',') ++p;
             if (!*p) break;
             char* e = nullptr;
-            const long x = std::strtol(p, &e, 10);
+            const int64_t x = std::strtol(p, &e, 10);
             if (e == p || x < 0 || n_sec >= 3) return R4D_NO(RAD_E_SHAPE);
             vals[n_sec++] = x;
             p = e;
@@ -240,9 +240,9 @@ static int pool_entry(const RadArgs* a, RadStream stream, bool fp8, bool i8 = fa
              (const uint16_t*)r4d_p(k), (const float*)r4d_p(wv), (const float*)r4d_p(wg),       \
              (const float*)r4d_p(ap), r4d_p(gn), (const int32_t*)r4d_p(po),                      \
              (const int32_t*)r4d_p(pg), (uint16_t*)r4d_wp(ca), (uint16_t*)r4d_wp(ou), (int)W,    \
-             (int)kp, (int)op, (long)cache_pitch, (int)pages, (int)pos_ld, (int)rd, eps_f,       \
+             (int)kp, (int)op, (int64_t)cache_pitch, (int)pages, (int)pos_ld, (int)rd, eps_f,       \
              (double)theta_f, (int)sec_h, (int)sec_w, gain_bf16, (uint8_t*)r4d_wp(q8),          \
-             (float*)r4d_wp(qs), (long)q_ld, (long)qs_ld, norm, i8 ? 1 : 0)
+             (float*)r4d_wp(qs), (int64_t)q_ld, (int64_t)qs_ld, norm, i8 ? 1 : 0)
 #define R4D_IPOOL_CH(G_, IM_) (chain ? R4D_IPOOL(G_, IM_, r4dchain) : R4D_IPOOL(G_, IM_, R4dUnchained))
     if (wide) return imrope ? R4D_IPOOL_CH(kWideGroups, true) : R4D_IPOOL_CH(kWideGroups, false);
     return imrope ? R4D_IPOOL_CH(1, true) : R4D_IPOOL_CH(1, false);

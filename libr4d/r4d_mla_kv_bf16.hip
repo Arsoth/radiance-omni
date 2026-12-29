@@ -68,7 +68,7 @@ namespace {
 constexpr int kKd = 192, kVd = 256, kLatent = 512, kRows = kKd + kVd;
 
 struct KvProjectMeta {
-    long xr, xh, wp, yr, yh, gr;
+    int64_t xr, xh, wp, yr, yh, gr;
     int rows;
 };
 
@@ -94,22 +94,22 @@ __device__ __forceinline__ v8s kvp_ld8(const uint16_t* p) {
 /* The weight's fragment for output columns [o0, o0 + 16) at contraction step k0. `wb` is the
  * head's first row of the block read (its key rows for absorb, its value rows for expand). */
 template <bool ABSORB, bool VEC>
-__device__ __forceinline__ v8s kvp_wfrag(const uint16_t* wb, long wp, int o0, int k0, int lane) {
+__device__ __forceinline__ v8s kvp_wfrag(const uint16_t* wb, int64_t wp, int o0, int k0, int lane) {
     if constexpr (ABSORB) {
         /* A[col][c] = Wk[c][col]: lane l names row c = k0 + 8 (l / 16) + l % 8 at columns
          * o0 + 8 ((l / 8) % 2), and receives column o0 + l % 16 across its group's eight rows */
         if constexpr (VEC) {
-            return load_tr_b128(wb + (long)(k0 + 8 * (lane >> 4) + (lane & 7)) * wp + o0 +
+            return load_tr_b128(wb + (int64_t)(k0 + 8 * (lane >> 4) + (lane & 7)) * wp + o0 +
                                 8 * ((lane >> 3) & 1));
         } else {
-            const uint16_t* p = wb + (long)(k0 + 8 * (lane >> 4)) * wp + o0 + (lane & 15);
+            const uint16_t* p = wb + (int64_t)(k0 + 8 * (lane >> 4)) * wp + o0 + (lane & 15);
             v8s v;
 #pragma unroll
-            for (int e = 0; e < 8; ++e) v[e] = (short)p[(long)e * wp];
+            for (int e = 0; e < 8; ++e) v[e] = (short)p[(int64_t)e * wp];
             return v;
         }
     } else {
-        return kvp_ld8<VEC>(wb + (long)(o0 + (lane & 15)) * wp + k0 + 8 * (lane >> 4));
+        return kvp_ld8<VEC>(wb + (int64_t)(o0 + (lane & 15)) * wp + k0 + 8 * (lane >> 4));
     }
 }
 
@@ -147,14 +147,14 @@ __device__ __forceinline__ void kvp_body(const uint16_t* __restrict__ x,
     /* S 1: the NW waves take NW column tiles (of NC each); S 4: one, a quarter of k each */
     const int o0 = (S == 1 ? blockIdx.x * NW + wave : blockIdx.x) * 16 * NC, t0 = blockIdx.z * 16 * MB;
     const int kq = S == 1 ? 0 : wave * K;
-    const uint16_t* const wb = w + ((long)head * kRows + (ABSORB ? 0 : kKd)) * m.wp + (ABSORB ? 0 : kq);
+    const uint16_t* const wb = w + ((int64_t)head * kRows + (ABSORB ? 0 : kKd)) * m.wp + (ABSORB ? 0 : kq);
     /* A token past M reads the last row: its column of the tile is never stored, and no other
      * column reads it (a WMMA output is its own row of A times its own column of B). */
     const uint16_t* xp[MB];
 #pragma unroll
     for (int r = 0; r < MB; ++r) {
         const int t = min(t0 + 16 * r + (lane & 15), m.rows - 1);
-        xp[r] = x + (long)t * m.xr + (long)head * m.xh + kq + 8 * (lane >> 4);
+        xp[r] = x + (int64_t)t * m.xr + (int64_t)head * m.xh + kq + 8 * (lane >> 4);
     }
     v8f acc[NC][MB];
 #pragma unroll
@@ -298,17 +298,17 @@ __device__ __forceinline__ void kvp_body(const uint16_t* __restrict__ x,
 #pragma unroll
     for (int r = 0; r < MB; ++r) {
         if (S > 1 && r % S != wave) continue;
-        const long t = t0 + 16 * r + (lane & 15);
+        const int64_t t = t0 + 16 * r + (lane & 15);
         if (t >= m.rows) continue;
 #pragma unroll
         for (int n = 0; n < NC; ++n) {
             const int c = o0 + 16 * n + 8 * (lane >> 4);
-            uint16_t* const yp = y + t * m.yr + (long)head * m.yh + c;
+            uint16_t* const yp = y + t * m.yr + (int64_t)head * m.yh + c;
             uint16_t o[8];
 #pragma unroll
             for (int e = 0; e < 8; ++e) o[e] = f32_to_bf16(acc[n][r][e]);
             if constexpr (GATE) {
-                const v8s gv = kvp_ld8<VEC>(g + t * m.gr + (long)head * kVd + c);
+                const v8s gv = kvp_ld8<VEC>(g + t * m.gr + (int64_t)head * kVd + c);
 #pragma unroll
                 for (int e = 0; e < 8; ++e)
                     o[e] = f32_to_bf16(bf16_to_f32(o[e]) * kvp_sigmoid(bf16_to_f32((uint16_t)gv[e])));
@@ -364,7 +364,7 @@ __global__ __launch_bounds__(kXsThreads) void kv_expand_staged(
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, head = blockIdx.y;
     const int quarter = wave & 3, ct = wave >> 2;
     const int o0 = ((int)blockIdx.x * kXsCT + ct) * 16, t0 = (int)blockIdx.z * kXsTok, kq = quarter * K;
-    const uint16_t* const wb = w + ((long)head * kRows + kKd) * m.wp + kq;
+    const uint16_t* const wb = w + ((int64_t)head * kRows + kKd) * m.wp + kq;
     v8f acc[kXsMB];
 #pragma unroll
     for (int r = 0; r < kXsMB; ++r)
@@ -396,7 +396,7 @@ __global__ __launch_bounds__(kXsThreads) void kv_expand_staged(
     for (int i = 0; i < 8; ++i) {
         const int idx = (int)threadIdx.x + kXsThreads * i, t = idx >> 6, c = idx & 63;
         const int tg = min(t0 + t, m.rows - 1);
-        xs[c >> 4][t][(c & 15) ^ (t & 15)] = *(const v8s*)(x + (long)tg * m.xr + (long)head * m.xh + 8 * c);
+        xs[c >> 4][t][(c & 15) ^ (t & 15)] = *(const v8s*)(x + (int64_t)tg * m.xr + (int64_t)head * m.xh + 8 * c);
     }
     __syncthreads();
     xload(b0, 0);
@@ -421,7 +421,7 @@ __global__ __launch_bounds__(kXsThreads) void kv_expand_staged(
     __syncthreads();
     /* wave `quarter` adds and stores token tile `quarter` of its column tile, as kvp_body's r % S */
     const int r = quarter;
-    const long t = t0 + 16 * r + (lane & 15);
+    const int64_t t = t0 + 16 * r + (lane & 15);
     if (t >= m.rows) return;
     const int c = o0 + 8 * (lane >> 4);
     uint16_t o[8];
@@ -433,7 +433,7 @@ __global__ __launch_bounds__(kXsThreads) void kv_expand_staged(
         o[e] = f32_to_bf16(v);
     }
     if constexpr (GATE) {
-        const v8s gv = kvp_ld8<true>(g + t * m.gr + (long)head * kVd + c);
+        const v8s gv = kvp_ld8<true>(g + t * m.gr + (int64_t)head * kVd + c);
 #pragma unroll
         for (int e = 0; e < 8; ++e)
             o[e] = f32_to_bf16(bf16_to_f32(o[e]) * kvp_sigmoid(bf16_to_f32((uint16_t)gv[e])));
@@ -443,7 +443,7 @@ __global__ __launch_bounds__(kXsThreads) void kv_expand_staged(
     v.y = (uint32_t)o[2] | (uint32_t)o[3] << 16;
     v.z = (uint32_t)o[4] | (uint32_t)o[5] << 16;
     v.w = (uint32_t)o[6] | (uint32_t)o[7] << 16;
-    *(uint4*)(y + t * m.yr + (long)head * m.yh + c) = v;
+    *(uint4*)(y + t * m.yr + (int64_t)head * m.yh + c) = v;
 }
 
 template <bool GATE>
@@ -469,7 +469,7 @@ int kvp_emit_staged(RadStream s, unsigned heads, const uint16_t* x, const uint16
 // chain's bytes and, like the expansion's, a token's depend on its own row only (not on M, on the
 // token tile or on the grid). `y`, when given, receives the bf16 product (the plane the chain stores).
 struct KvQuantMeta {
-    long xr, wp, gr, qr, sr, yr;
+    int64_t xr, wp, gr, qr, sr, yr;
     int rows;
     int heads;  // the launched head count may be one past this (r4d_cliff_rows)
 };
@@ -493,12 +493,12 @@ __device__ __forceinline__ void kvq_body(const uint16_t* __restrict__ x, const u
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, head = blockIdx.y;
     const int ct = wave % kQTiles, quarter = wave / kQTiles;
     const int o0 = (int)blockIdx.x * kQG + ct * 16, t0 = (int)blockIdx.z * (16 * MB), kq = quarter * K;
-    const uint16_t* const wb = w + ((long)head * kRows + kKd) * m.wp + kq;
+    const uint16_t* const wb = w + ((int64_t)head * kRows + kKd) * m.wp + kq;
     const uint16_t* xp[MB];
 #pragma unroll
     for (int r = 0; r < MB; ++r) {
         const int tl = min(t0 + 16 * r + (lane & 15), m.rows - 1);
-        xp[r] = x + (long)tl * m.xr + (long)head * kLatent + kq + 8 * (lane >> 4);
+        xp[r] = x + (int64_t)tl * m.xr + (int64_t)head * kLatent + kq + 8 * (lane >> 4);
     }
     v8f acc[MB];
 #pragma unroll
@@ -565,10 +565,10 @@ __device__ __forceinline__ void kvq_body(const uint16_t* __restrict__ x, const u
         if (quarter == 0) {
             // lane l holds token tr0 + l % 16 at the group's columns 16 ct + 8 (l / 16) + e
             const int tt = lane & 15;
-            const long t = tr0 + tt;
+            const int64_t t = tr0 + tt;
             const int cg = ct * 16 + 8 * (lane >> 4);
-            const v8s gv = kvp_ld8<true>(g + min(t, (long)m.rows - 1) * m.gr + (long)head * kVd +
-                                         (long)blockIdx.x * kQG + cg);
+            const v8s gv = kvp_ld8<true>(g + min(t, (int64_t)m.rows - 1) * m.gr + (int64_t)head * kVd +
+                                         (int64_t)blockIdx.x * kQG + cg);
             uint16_t o[8];
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
@@ -585,12 +585,12 @@ __device__ __forceinline__ void kvq_body(const uint16_t* __restrict__ x, const u
                 v.y = (uint32_t)o[2] | (uint32_t)o[3] << 16;
                 v.z = (uint32_t)o[4] | (uint32_t)o[5] << 16;
                 v.w = (uint32_t)o[6] | (uint32_t)o[7] << 16;
-                *(uint4*)(y + t * m.yr + (long)head * kVd + (long)blockIdx.x * kQG + cg) = v;
+                *(uint4*)(y + t * m.yr + (int64_t)head * kVd + (int64_t)blockIdx.x * kQG + cg) = v;
             }
         }
         __syncthreads();
         if (wave < 16) {
-            const long t = tr0 + wave;
+            const int64_t t = tr0 + wave;
             if (t < m.rows) {
                 float v[4];
 #pragma unroll
@@ -600,7 +600,7 @@ __device__ __forceinline__ void kvq_body(const uint16_t* __restrict__ x, const u
                 mx = r4d_wave_max(mx);
                 const float s = mx > 0.0f ? mx * (1.0f / q8_top<true>()) : 1.0f;
                 if (lane == 0) sc[t * m.sr + head * 2 + blockIdx.x] = s;
-                *(uint32_t*)(q + t * m.qr + (long)head * kVd + (long)blockIdx.x * kQG + lane * 4) =
+                *(uint32_t*)(q + t * m.qr + (int64_t)head * kVd + (int64_t)blockIdx.x * kQG + lane * 4) =
                     q8_pack4<true>(v[0], v[1], v[2], v[3], 1.0f / s);
             }
         }
@@ -732,11 +732,11 @@ static int kvp_launch(const RadArgs* a, RadStream s, const RadTensor* x, const R
     if (x->dtype != RAD_BF16 || w->dtype != RAD_BF16 || y->dtype != RAD_BF16 ||
         (gt && gt->dtype != RAD_BF16))
         return R4D_NO(RAD_E_DTYPE);
-    const long h = r4d_geti_or(a, "heads", 0);
+    const int64_t h = r4d_geti_or(a, "heads", 0);
     if (h < 1 || h > 64 || r4d_geti_or(a, "k_dim", 0) != kKd || r4d_geti_or(a, "v_dim", 0) != kVd ||
         r4d_geti_or(a, "latent_dim", 0) != kLatent)
         return R4D_NO(RAD_E_SHAPE);
-    const long xw = absorb ? kKd : kLatent, yw = absorb ? kLatent : kVd;
+    const int64_t xw = absorb ? kKd : kLatent, yw = absorb ? kLatent : kVd;
     /* [M, heads * width] or [M, heads, width]: a token's heads are one row, a head a slice. */
     long long M = 0, My = 0, Mg = 0;
     const long long xr = r4d_rows_pitch(x, h * xw, &M), yr = r4d_rows_pitch(y, h * yw, &My);
@@ -746,7 +746,7 @@ static int kvp_launch(const RadArgs* a, RadStream s, const RadTensor* x, const R
     if (w->rank != 2 || w->shape[0] != h * kRows || w->shape[1] != kLatent || w->stride[1] != 1 ||
         w->stride[0] < kLatent)
         return R4D_NO(RAD_E_SHAPE);
-    const KvProjectMeta m{ (long)xr, xw, (long)w->stride[0], (long)yr, yw, (long)gr, (int)M };
+    const KvProjectMeta m{ (int64_t)xr, xw, (int64_t)w->stride[0], (int64_t)yr, yw, (int64_t)gr, (int)M };
     const auto* xp = (const uint16_t*)x->data;
     const auto* wp = (const uint16_t*)w->data;
     const auto* gp = gt ? (const uint16_t*)gt->data : nullptr;
@@ -802,7 +802,7 @@ extern "C" int r4d_rad_mla_expand_gate_had_quant_i8g(const RadArgs* a, RadStream
     if (x->dtype != RAD_BF16 || w->dtype != RAD_BF16 || g->dtype != RAD_BF16 || q->dtype != RAD_I8 ||
         sc->dtype != RAD_F32 || (y && y->dtype != RAD_BF16))
         return R4D_NO(RAD_E_DTYPE);
-    const long h = r4d_geti_or(a, "heads", 0);
+    const int64_t h = r4d_geti_or(a, "heads", 0);
     if (h < 1 || h > 64 || r4d_geti_or(a, "k_dim", 0) != kKd || r4d_geti_or(a, "v_dim", 0) != kVd ||
         r4d_geti_or(a, "latent_dim", 0) != kLatent || r4d_geti_or(a, "group", kQG) != kQG)
         return R4D_NO(RAD_E_SHAPE);
@@ -824,7 +824,7 @@ extern "C" int r4d_rad_mla_expand_gate_had_quant_i8g(const RadArgs* a, RadStream
         !r4d_aligned(wp, 16) || !r4d_aligned(gp, 16) || (yp && !r4d_aligned(yp, 16)) ||
         !r4d_aligned(q->data, 4))
         return R4D_NO(RAD_E_ALIGN);
-    const KvQuantMeta m{ (long)xr, (long)w->stride[0], (long)gr, (long)qr, (long)sr, (long)yr, (int)M,
+    const KvQuantMeta m{ (int64_t)xr, (int64_t)w->stride[0], (int64_t)gr, (int64_t)qr, (int64_t)sr, (int64_t)yr, (int)M,
                          (int)h };
     /* K-50b: at prefill heights (M > 64), MB=4 shares kv_b across 64 tokens per block (4x less
      * weight HBM traffic) while reusing the same 36 KiB LDS across token tiles. */

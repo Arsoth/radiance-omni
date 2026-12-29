@@ -40,17 +40,17 @@ __device__ __forceinline__ uint16_t ws_bf16(float f) {
 
 struct WsArgs {
     const uint16_t* q;
-    long q_rs;                     // query row pitch, elements; heads are kHd apart
+    int64_t q_rs;                     // query row pitch, elements; heads are kHd apart
     const uint16_t* kv;            // [blocks, kv_heads, 16, 2 * kHd]
-    long kv_sb, kv_sh;             // block and head strides, elements
+    int64_t kv_sb, kv_sh;             // block and head strides, elements
     const int32_t* bt;
-    long bt_rs;
+    int64_t bt_rs;
     int max_blocks;
     const int32_t* seqused;
     const int32_t* cu;             // null: every sequence has q_len rows
     const float *kdes, *vdes;      // null: 1
     uint16_t* o;
-    long o_rs;
+    int64_t o_rs;
     int q_len, tps, kv_heads, window, q_vec;   // q_vec: 16-byte query rows
     float scale;
 };
@@ -93,8 +93,8 @@ __device__ __forceinline__ void ws_run(const WsArgs& A) {
     const int khi = min(pos0 + np - 1, jend - 1);
     const int nk = khi >= klo ? khi - klo + 1 : 0;         // <= kKeyMax: the launch checks window
     const int nr = np * G;
-    const float kds = A.kdes ? A.kdes[(long)s * A.kv_heads + kh] : 1.0f;
-    const float vds = A.vdes ? A.vdes[(long)s * A.kv_heads + kh] : 1.0f;
+    const float kds = A.kdes ? A.kdes[(int64_t)s * A.kv_heads + kh] : 1.0f;
+    const float vds = A.vdes ? A.vdes[(int64_t)s * A.kv_heads + kh] : 1.0f;
 
     // The keys: sixteen 16-byte pieces a slot, K the first eight, V the last eight. Every block
     // table entry is read first and every piece issued after, so the window costs two round trips.
@@ -102,7 +102,7 @@ __device__ __forceinline__ void ws_run(const WsArgs& A) {
 #pragma unroll
     for (int u = 0; u < NL; ++u) {
         const int i = tid + u * kThreads;
-        blk[u] = i < nk * 16 ? A.bt[(long)s * A.bt_rs + ((klo + (i >> 4)) >> 4)] : -1;
+        blk[u] = i < nk * 16 ? A.bt[(int64_t)s * A.bt_rs + ((klo + (i >> 4)) >> 4)] : -1;
     }
     uint4 pc[NL];
 #pragma unroll
@@ -110,13 +110,13 @@ __device__ __forceinline__ void ws_run(const WsArgs& A) {
         const int i = tid + u * kThreads, key = klo + (i >> 4);
         pc[u] = make_uint4(0u, 0u, 0u, 0u);
         if (blk[u] >= 0)
-            pc[u] = *(const uint4*)(A.kv + (long)blk[u] * A.kv_sb + (long)kh * A.kv_sh +
-                                    (long)(key & 15) * (2 * kHd) + (i & 15) * 8);
+            pc[u] = *(const uint4*)(A.kv + (int64_t)blk[u] * A.kv_sb + (int64_t)kh * A.kv_sh +
+                                    (int64_t)(key & 15) * (2 * kHd) + (i & 15) * 8);
     }
     // The queries, eight columns a thread: row r is position p0 + r / G, head kh * G + r % G.
     if (tid < nr * (kHd / 8)) {
         const int r = tid >> 3, c = (tid & 7) * 8, p = r / G, g = r - p * G;
-        const uint16_t* src = A.q + (long)(tokb + p0 + p) * A.q_rs + (long)(kh * G + g) * kHd + c;
+        const uint16_t* src = A.q + (int64_t)(tokb + p0 + p) * A.q_rs + (int64_t)(kh * G + g) * kHd + c;
         if (A.q_vec) {
             const uint4 w = *(const uint4*)src;
             const uint32_t ww[4] = { w.x, w.y, w.z, w.w };
@@ -215,7 +215,7 @@ __device__ __forceinline__ void ws_run(const WsArgs& A) {
         const int r = rg + i * RG;
         if (r >= nr) continue;
         const int p = r / G, g = r - p * G;
-        A.o[(long)(tokb + p0 + p) * A.o_rs + (long)(kh * G + g) * kHd + d] = ws_bf16(acc[i] * sinv[r]);
+        A.o[(int64_t)(tokb + p0 + p) * A.o_rs + (int64_t)(kh * G + g) * kHd + d] = ws_bf16(acc[i] * sinv[r]);
     }
 }
 
@@ -290,15 +290,15 @@ int launch_window_small(const RadArgs* a, RadStream stream) {
     if (n_seq * tps > 0x7fffffffll) return R4D_NO(RAD_E_SHAPE);
 
     WsArgs A{};
-    A.q = (const uint16_t*)q->data;           A.q_rs = (long)q_rs;
+    A.q = (const uint16_t*)q->data;           A.q_rs = (int64_t)q_rs;
     A.q_vec = r4d_aligned(q->data, 16) && q_rs % 8 == 0;
-    A.kv = (const uint16_t*)kv->data;         A.kv_sb = (long)kv->stride[0];  A.kv_sh = (long)kv->stride[1];
-    A.bt = (const int32_t*)bt->data;          A.bt_rs = (long)bt_rs;  A.max_blocks = (int)max_blocks;
+    A.kv = (const uint16_t*)kv->data;         A.kv_sb = (int64_t)kv->stride[0];  A.kv_sh = (int64_t)kv->stride[1];
+    A.bt = (const int32_t*)bt->data;          A.bt_rs = (int64_t)bt_rs;  A.max_blocks = (int)max_blocks;
     A.seqused = (const int32_t*)su->data;
     A.cu = cu ? (const int32_t*)cu->data : nullptr;
     A.kdes = kd ? (const float*)kd->data : nullptr;
     A.vdes = vd ? (const float*)vd->data : nullptr;
-    A.o = (uint16_t*)o->data;                 A.o_rs = (long)o_rs;
+    A.o = (uint16_t*)o->data;                 A.o_rs = (int64_t)o_rs;
     A.q_len = (int)qlen;
     A.tps = (int)tps;
     A.kv_heads = (int)kvh;

@@ -52,7 +52,7 @@ __device__ __forceinline__ float pow2_scale(float amax, float floor_amax, float*
     return s;
 }
 
-__device__ __forceinline__ int64_t kv_vldg_slot(const void* sm, long idx, int sm64) {
+__device__ __forceinline__ int64_t kv_vldg_slot(const void* sm, int64_t idx, int sm64) {
     uint32_t zv = 0u;
 #if defined(__HIP_DEVICE_COMPILE__)
     asm("" : "+v"(zv));
@@ -83,19 +83,19 @@ __device__ __forceinline__ uint8_t code1(float a, float inv) {
 
 /* libref's RowsOf: logical row i of a [rows, k * n] tensor read as k rows of n each */
 struct Rows {
-    long per, rs, piece;
-    __host__ __device__ long off(long i) const { return (i / per) * rs + (i % per) * piece; }
+    int64_t per, rs, piece;
+    __host__ __device__ int64_t off(int64_t i) const { return (i / per) * rs + (i % per) * piece; }
 };
 
 /* Rows of n from a rank-2 tensor, as libref's rows_of_n; rows 0 when the shape fits neither. */
-long rows_of_n(const RadTensor* t, long n, Rows* r) {
+int64_t rows_of_n(const RadTensor* t, int64_t n, Rows* r) {
     if (!t || t->rank != 2 || t->shape[0] < 1 || t->shape[1] < n || t->shape[1] % n ||
         t->stride[1] != 1 || t->stride[0] < t->shape[1])
         return 0;
-    r->per = (long)(t->shape[1] / n);
-    r->rs = (long)t->stride[0];
+    r->per = (int64_t)(t->shape[1] / n);
+    r->rs = (int64_t)t->stride[0];
     r->piece = n;
-    return (long)t->shape[0] * r->per;
+    return (int64_t)t->shape[0] * r->per;
 }
 
 /* ====================================================================== dsa_quant */
@@ -164,33 +164,33 @@ __global__ __launch_bounds__(128) void dsa_quant_pow2_kernel(
 
 /* ====================================================================== kv_store_fp8ds */
 
-template <class T> __device__ __forceinline__ float ld_val(const T* p, long i);
-template <> __device__ __forceinline__ float ld_val<uint16_t>(const uint16_t* p, long i) {
+template <class T> __device__ __forceinline__ float ld_val(const T* p, int64_t i);
+template <> __device__ __forceinline__ float ld_val<uint16_t>(const uint16_t* p, int64_t i) {
     return bf16_to_f32(p[i]);
 }
-template <> __device__ __forceinline__ float ld_val<_Float16>(const _Float16* p, long i) {
+template <> __device__ __forceinline__ float ld_val<_Float16>(const _Float16* p, int64_t i) {
     return (float)p[i];
 }
-template <> __device__ __forceinline__ float ld_val<float>(const float* p, long i) { return p[i]; }
+template <> __device__ __forceinline__ float ld_val<float>(const float* p, int64_t i) { return p[i]; }
 
 /* One workgroup a token, a wave a 128-wide group (K's groups, then V's), each lane four values.
  * ALIGNED: the cache row's codes and scales can be written as dwords. */
 template <class T, bool ALIGNED>
 __device__ __forceinline__ void kv_store_fp8ds_body(
     const T* __restrict__ k, const T* __restrict__ v, const void* __restrict__ sm, int sm64,
-    uint8_t* __restrict__ kv, Rows kr, Rows vr, long sm_s, int M, int D, int bs, long slots,
-    long kv_p, long kv_t) {
+    uint8_t* __restrict__ kv, Rows kr, Rows vr, int64_t sm_s, int M, int D, int bs, int64_t slots,
+    int64_t kv_p, int64_t kv_t) {
     const int lane = (int)threadIdx.x & 31, wave = (int)threadIdx.x >> 5;
-    const long t = (long)blockIdx.x;
-    if (t >= (long)M) return;
-    const long sl = (long)kv_vldg_slot(sm, t * sm_s, sm64);
+    const int64_t t = (int64_t)blockIdx.x;
+    if (t >= (int64_t)M) return;
+    const int64_t sl = (int64_t)kv_vldg_slot(sm, t * sm_s, sm64);
     if (sl < 0 || sl >= slots) return;
     uint8_t* dst = kv + (bs == 16 ? (sl >> 4) : (sl / bs)) * kv_p
                       + (bs == 16 ? (sl & 15) : (sl % bs)) * kv_t;
     const int groups = 2 * D / kGroup, half = groups / 2;
     for (int g = wave; g < groups; g += 4) {
         const bool is_v = g >= half;
-        const T* src = (is_v ? v + vr.off(t) : k + kr.off(t)) + (long)(g % half) * kGroup + lane * 4;
+        const T* src = (is_v ? v + vr.off(t) : k + kr.off(t)) + (int64_t)(g % half) * kGroup + lane * 4;
         float a, b, c, d;
         if constexpr (std::is_same<T, uint16_t>::value) {
             if (((uintptr_t)src & 7u) == 0u) {
@@ -229,8 +229,8 @@ __device__ __forceinline__ void kv_store_fp8ds_body(
 template <class T, bool ALIGNED, class CH>
 __global__ __launch_bounds__(128) void kv_store_fp8ds_kernel(
     const T* __restrict__ k, const T* __restrict__ v, const void* __restrict__ sm, int sm64,
-    uint8_t* __restrict__ kv, Rows kr, Rows vr, long sm_s, int M, int D, int bs, long slots,
-    long kv_p, long kv_t) {
+    uint8_t* __restrict__ kv, Rows kr, Rows vr, int64_t sm_s, int M, int D, int bs, int64_t slots,
+    int64_t kv_p, int64_t kv_t) {
     if (CH::on) r4d_chain_wait_vec();
     kv_store_fp8ds_body<T, ALIGNED>(k, v, sm, sm64, kv, kr, vr, sm_s, M, D, bs, slots, kv_p, kv_t);
     if (CH::on) r4d_chain_done();
@@ -243,20 +243,20 @@ extern "C" int r4d_rad_dsa_quant_pow2(const RadArgs* a, RadStream s) {
     const RadTensor* q  = r4d_opt(a, 1);
     const RadTensor* sc = r4d_opt(a, 2);
     if (!x || !q || !sc) return R4D_NO(RAD_E_INVAL);
-    const long n = (long)r4d_geti_or(a, "n", 0);
+    const int64_t n = (int64_t)r4d_geti_or(a, "n", 0);
     const double fl = r4d_getf(a, "floor", 0.0);
     if (n < 1 || n > 4096 || !std::isfinite(fl) || fl < 0.0) return R4D_NO(RAD_E_SHAPE);
     if (x->dtype != RAD_BF16 || q->dtype != RAD_F8E4M3 || sc->dtype != RAD_F32)
         return R4D_NO(RAD_E_DTYPE);
     Rows xr{}, qr{}, sr{};
-    const long xn = rows_of_n(x, n, &xr), qn = rows_of_n(q, n, &qr), sn = rows_of_n(sc, 1, &sr);
+    const int64_t xn = rows_of_n(x, n, &xr), qn = rows_of_n(q, n, &qr), sn = rows_of_n(sc, 1, &sr);
     if (xn < 1 || qn < xn || sn < xn) return R4D_NO(RAD_E_SHAPE);
-    const long M = std::min<long>(xn, (long)r4d_geti_or(a, "M", xn));
-    if (M < 1 || M > (long)INT_MAX - 3) return R4D_NO(RAD_E_SHAPE);
+    const int64_t M = std::min<int64_t>(xn, (int64_t)r4d_geti_or(a, "M", xn));
+    if (M < 1 || M > (int64_t)INT_MAX - 3) return R4D_NO(RAD_E_SHAPE);
     const bool vec = n % 128 == 0 && ((uintptr_t)x->data & 7) == 0 && xr.rs % 4 == 0 &&
                      xr.piece % 4 == 0 && ((uintptr_t)q->data & 3) == 0 && qr.rs % 4 == 0 &&
                      qr.piece % 4 == 0;
-    const long blocks = (M + 3) / 4;
+    const int64_t blocks = (M + 3) / 4;
     const unsigned blk_thr = (M <= 4) ? (unsigned)(M * 32) : 128u;
     const unsigned blk_w = blk_thr / 32u;
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
@@ -286,13 +286,13 @@ extern "C" int r4d_rad_kv_store_fp8ds(const RadArgs* a, RadStream s) {
     const RadTensor* sm = r4d_opt(a, 2);
     const RadTensor* kv = r4d_opt(a, 3);
     if (!k || !v || !sm || !kv) return R4D_NO(RAD_E_INVAL);
-    const long D = (long)r4d_geti_or(a, "head_dim", 0), bs = (long)r4d_geti_or(a, "block_size", 0);
+    const int64_t D = (int64_t)r4d_geti_or(a, "head_dim", 0), bs = (int64_t)r4d_geti_or(a, "block_size", 0);
     if (D < kGroup || D % kGroup || D > 32 * kGroup || bs < 1) return R4D_NO(RAD_E_SHAPE);
     if ((k->dtype != RAD_BF16 && k->dtype != RAD_F16 && k->dtype != RAD_F32) || v->dtype != k->dtype)
         return R4D_NO(RAD_E_DTYPE);
     if (kv->dtype != RAD_U8 || (sm->dtype != RAD_I32 && sm->dtype != RAD_I64))
         return R4D_NO(RAD_E_DTYPE);
-    const long groups = 2 * D / kGroup, row = 2 * D + 4 * groups;
+    const int64_t groups = 2 * D / kGroup, row = 2 * D + 4 * groups;
     if (kv->rank != 4 || kv->shape[0] < 1 || kv->shape[1] != 1 || kv->shape[2] != bs ||
         kv->shape[3] < row || kv->stride[3] != 1 || kv->stride[2] < row ||
         kv->stride[0] < bs * kv->stride[2])
@@ -300,17 +300,17 @@ extern "C" int r4d_rad_kv_store_fp8ds(const RadArgs* a, RadStream s) {
     if (sm->rank < 1) return R4D_NO(RAD_E_SHAPE);
     /* the slot map is read as a vector: libref reads it linearly (offlin), so require rank 1 or a
      * contiguous trailing axis */
-    long M_t = 1;
-    for (uint32_t i = 0; i < sm->rank; ++i) M_t *= (long)sm->shape[i];
+    int64_t M_t = 1;
+    for (uint32_t i = 0; i < sm->rank; ++i) M_t *= (int64_t)sm->shape[i];
     if (sm->rank != 1 && sm->stride[sm->rank - 1] != 1) return R4D_NO(RAD_E_SHAPE);
     for (int i = (int)sm->rank - 2; i >= 0; --i)
         if (sm->stride[i] != sm->stride[i + 1] * sm->shape[i + 1]) return R4D_NO(RAD_E_SHAPE);
-    const long M = std::min<long>(M_t, (long)r4d_geti_or(a, "M", M_t));
+    const int64_t M = std::min<int64_t>(M_t, (int64_t)r4d_geti_or(a, "M", M_t));
     if (M < 1 || M > INT_MAX) return R4D_NO(RAD_E_SHAPE);
     Rows kr{}, vr{};
     if (rows_of_n(k, D, &kr) < M || rows_of_n(v, D, &vr) < M) return R4D_NO(RAD_E_SHAPE);
-    const long sm_s = (long)sm->stride[sm->rank - 1];
-    const long slots = (long)kv->shape[0] * bs;
+    const int64_t sm_s = (int64_t)sm->stride[sm->rank - 1];
+    const int64_t slots = (int64_t)kv->shape[0] * bs;
     const bool al = ((uintptr_t)kv->data & 3) == 0 && kv->stride[0] % 4 == 0 && kv->stride[2] % 4 == 0;
     const int sm64 = sm->dtype == RAD_I64;
     const bool chain = r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
@@ -322,11 +322,11 @@ extern "C" int r4d_rad_kv_store_fp8ds(const RadArgs* a, RadStream s) {
             return R4D_EMIT(s, (kv_store_fp8ds_kernel<T, AL, r4dchain>), grid,
                             dim3(128), 0, (const T*)k->data, (const T*)v->data,
                             (const void*)sm->data, sm64, (uint8_t*)kv->data, kr, vr, sm_s, (int)M,
-                            (int)D, (int)bs, slots, (long)kv->stride[0], (long)kv->stride[2]);
+                            (int)D, (int)bs, slots, (int64_t)kv->stride[0], (int64_t)kv->stride[2]);
         return R4D_EMIT(s, (kv_store_fp8ds_kernel<T, AL, R4dUnchained>), grid,
                         dim3(128), 0, (const T*)k->data, (const T*)v->data, (const void*)sm->data,
                         sm64, (uint8_t*)kv->data, kr, vr, sm_s, (int)M, (int)D, (int)bs, slots,
-                        (long)kv->stride[0], (long)kv->stride[2]);
+                        (int64_t)kv->stride[0], (int64_t)kv->stride[2]);
     };
     using AT = std::true_type;
     using AF = std::false_type;
@@ -367,17 +367,17 @@ template <class T, bool AL>
 __device__ __forceinline__ void kv_store_streamed_fp8ds_body(
     const T* __restrict__ k, const T* __restrict__ v, const int32_t* __restrict__ sm,
     uint8_t* __restrict__ kv, int32_t* __restrict__ res, uint8_t* __restrict__ host,
-    int32_t* __restrict__ sb, Rows kr, Rows vr, int M, int D, int bs, long blocks,
-    long slots, long kv_p, long kv_t, long h_p) {
+    int32_t* __restrict__ sb, Rows kr, Rows vr, int M, int D, int bs, int64_t blocks,
+    int64_t slots, int64_t kv_p, int64_t kv_t, int64_t h_p) {
     const int lane = (int)threadIdx.x & 31, wave = (int)threadIdx.x >> 5;
-    const long t = (long)blockIdx.x;
-    if (t >= (long)M) return;
+    const int64_t t = (int64_t)blockIdx.x;
+    if (t >= (int64_t)M) return;
     const int32_t sl = sm[t];
     if (sl < 0) return;
-    const long blk = (long)((uint32_t)sl / (uint32_t)bs), off = (long)((uint32_t)sl % (uint32_t)bs);
+    const int64_t blk = (int64_t)((uint32_t)sl / (uint32_t)bs), off = (int64_t)((uint32_t)sl % (uint32_t)bs);
     if (blk >= blocks) return;
 
-    uint8_t* const m = host + blk * h_p + off * (long)(2 * D + 4 * (2 * D / kGroup));
+    uint8_t* const m = host + blk * h_p + off * (int64_t)(2 * D + 4 * (2 * D / kGroup));
     __shared__ int32_t s_rs;
     if (threadIdx.x == 0) {
         int32_t rs = res[blk];
@@ -389,12 +389,12 @@ __device__ __forceinline__ void kv_store_streamed_fp8ds_body(
     __syncthreads();
     const int32_t rs = s_rs;
     uint8_t* const c = (rs >= 0 && (uint32_t)rs < (uint32_t)slots)
-                           ? kv + (long)rs * kv_p + off * kv_t : nullptr;
+                           ? kv + (int64_t)rs * kv_p + off * kv_t : nullptr;
 
     const int groups = 2 * D / kGroup, half = groups / 2;
     for (int g = wave; g < groups; g += 4) {
         const bool is_v = g >= half;
-        const T* src = (is_v ? v + vr.off(t) : k + kr.off(t)) + (long)(g % half) * kGroup + lane * 4;
+        const T* src = (is_v ? v + vr.off(t) : k + kr.off(t)) + (int64_t)(g % half) * kGroup + lane * 4;
         float a, b, cval, d;
         if constexpr (std::is_same<T, uint16_t>::value) {
             if (((uintptr_t)src & 7u) == 0u) {
@@ -425,8 +425,8 @@ template <class T, bool AL>
 __global__ __launch_bounds__(128) void kv_store_streamed_fp8ds_kernel(
     const T* __restrict__ k, const T* __restrict__ v, const int32_t* __restrict__ sm,
     uint8_t* __restrict__ kv, int32_t* __restrict__ res, uint8_t* __restrict__ host,
-    int32_t* __restrict__ sb, Rows kr, Rows vr, int M, int D, int bs, long blocks,
-    long slots, long kv_p, long kv_t, long h_p) {
+    int32_t* __restrict__ sb, Rows kr, Rows vr, int M, int D, int bs, int64_t blocks,
+    int64_t slots, int64_t kv_p, int64_t kv_t, int64_t h_p) {
     kv_store_streamed_fp8ds_body<T, AL>(k, v, sm, kv, res, host, sb, kr, vr, M, D, bs, blocks,
                                         slots, kv_p, kv_t, h_p);
 }
@@ -443,9 +443,9 @@ extern "C" int r4d_rad_kv_store_streamed_fp8ds(const RadArgs* a, RadStream s) {
     const RadTensor* sb = r4d_opt(a, 6);
     if (!k || !v || !sm || !kv || !res || !host) return R4D_NO(RAD_E_INVAL);
 
-    const long D = (long)r4d_geti_or(a, "head_dim", 0);
-    const long nkv = (long)r4d_geti_or(a, "n_head_kv", 1);
-    const long bs = (long)r4d_geti_or(a, "block_size", 0);
+    const int64_t D = (int64_t)r4d_geti_or(a, "head_dim", 0);
+    const int64_t nkv = (int64_t)r4d_geti_or(a, "n_head_kv", 1);
+    const int64_t bs = (int64_t)r4d_geti_or(a, "block_size", 0);
     if (D < kGroup || D % kGroup || D > 32 * kGroup || nkv != 1 || bs < 1)
         return R4D_NO(RAD_E_SHAPE);
     if ((k->dtype != RAD_BF16 && k->dtype != RAD_F16 && k->dtype != RAD_F32) ||
@@ -453,8 +453,8 @@ extern "C" int r4d_rad_kv_store_streamed_fp8ds(const RadArgs* a, RadStream s) {
         res->dtype != RAD_I32 || host->dtype != RAD_U8 || (sb && sb->dtype != RAD_I32))
         return R4D_NO(RAD_E_DTYPE);
 
-    const long groups = 2 * D / kGroup, row = 2 * D + 4 * groups;
-    const long h_row = row * bs;
+    const int64_t groups = 2 * D / kGroup, row = 2 * D + 4 * groups;
+    const int64_t h_row = row * bs;
     if (kv->rank != 4 || kv->shape[0] < 1 || kv->shape[1] != 1 || kv->shape[2] != bs ||
         kv->shape[3] < row || kv->stride[3] != 1 || kv->stride[2] < row ||
         kv->stride[0] < bs * kv->stride[2])
@@ -464,13 +464,13 @@ extern "C" int r4d_rad_kv_store_streamed_fp8ds(const RadArgs* a, RadStream s) {
         return R4D_NO(RAD_E_SHAPE);
     if (sm->rank != 1 || !r4d_contig(sm)) return R4D_NO(RAD_E_SHAPE);
 
-    const long M = std::min<long>(r4d_numel(sm), (long)r4d_geti_or(a, "M", r4d_numel(sm)));
+    const int64_t M = std::min<int64_t>(r4d_numel(sm), (int64_t)r4d_geti_or(a, "M", r4d_numel(sm)));
     if (M < 1 || M > INT_MAX) return R4D_NO(RAD_E_SHAPE);
     Rows kr{}, vr{};
     if (rows_of_n(k, (int)D, &kr) < M || rows_of_n(v, (int)D, &vr) < M)
         return R4D_NO(RAD_E_SHAPE);
 
-    const long blocks = (long)host->shape[0], slots = (long)kv->shape[0];
+    const int64_t blocks = (int64_t)host->shape[0], slots = (int64_t)kv->shape[0];
     if (r4d_numel(res) < blocks || (sb && r4d_numel(sb) < slots)) return R4D_NO(RAD_E_SHAPE);
 
     const bool al = ((uintptr_t)kv->data & 3) == 0 && ((uintptr_t)host->data & 3) == 0 &&
@@ -483,7 +483,7 @@ extern "C" int r4d_rad_kv_store_streamed_fp8ds(const RadArgs* a, RadStream s) {
                         (const T*)k->data, (const T*)v->data, (const int32_t*)sm->data,
                         (uint8_t*)kv->data, (int32_t*)res->data, (uint8_t*)host->data,
                         (int32_t*)(sb ? sb->data : nullptr), kr, vr, (int)M, (int)D, (int)bs,
-                        blocks, slots, (long)kv->stride[0], (long)kv->stride[2], h_row);
+                        blocks, slots, (int64_t)kv->stride[0], (int64_t)kv->stride[2], h_row);
     };
     using AT = std::true_type;
     using AF = std::false_type;

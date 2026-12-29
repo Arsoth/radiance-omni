@@ -331,6 +331,40 @@ function(rad_windows_finalize)
     install(FILES "${RAD_WIN_LIBOMP_DLL}" DESTINATION "${CMAKE_INSTALL_BINDIR}")
   endif()
 
+  # Stage AMD ROCm runtime DLLs beside radiance.exe so Windows loads the exact SDK runtime
+  # instead of a stale System32\amdhip64_7.dll from an older Adrenalin driver package.
+  # Never stage into radiance_home/kernels/ (the plugin loader scans that directory).
+  set(_rad_rocm_root "${RAD_ROCM_ROOT}")
+  if(NOT _rad_rocm_root AND DEFINED ROCM_PATH AND ROCM_PATH)
+    set(_rad_rocm_root "${ROCM_PATH}")
+  endif()
+  if(RAD_HIP_FOUND AND _rad_rocm_root AND EXISTS "${_rad_rocm_root}/bin")
+    file(GLOB _rad_rocm_dll_paths
+      "${_rad_rocm_root}/bin/amdhip64*.dll"
+      "${_rad_rocm_root}/bin/amd_comgr*.dll"
+      "${_rad_rocm_root}/bin/rocm_kpack*.dll")
+    list(SORT _rad_rocm_dll_paths)
+    foreach(_src_dll IN LISTS _rad_rocm_dll_paths)
+      get_filename_component(_dll "${_src_dll}" NAME)
+      foreach(_stage_dir "${CMAKE_BINARY_DIR}/bin" "${CMAKE_BINARY_DIR}/tests")
+        file(MAKE_DIRECTORY "${_stage_dir}")
+        file(COPY_FILE "${_src_dll}" "${_stage_dir}/${_dll}" ONLY_IF_DIFFERENT)
+      endforeach()
+      install(FILES "${_src_dll}" DESTINATION "${CMAKE_INSTALL_BINDIR}")
+      message(STATUS "radiance(win): staging ROCm runtime DLL ${_dll}")
+    endforeach()
+    if(EXISTS "${_rad_rocm_root}/share/doc/amd_comgr/LICENSE.txt")
+      install(FILES "${_rad_rocm_root}/share/doc/amd_comgr/LICENSE.txt"
+              DESTINATION "${CMAKE_INSTALL_DOCDIR}/third_party"
+              RENAME amd_comgr.LICENSE.txt)
+    endif()
+    if(EXISTS "${_rad_rocm_root}/share/doc/hipcc/LICENSE.txt")
+      install(FILES "${_rad_rocm_root}/share/doc/hipcc/LICENSE.txt"
+              DESTINATION "${CMAKE_INSTALL_DOCDIR}/third_party"
+              RENAME rocm_hipcc.LICENSE.txt)
+    endif()
+  endif()
+
   # Stage NVIDIA CUDA EULA Attachment A redistributable runtime DLLs beside radiance.exe /
   # bw_selftest.exe (never inside radiance_home/kernels/ so the plugin loader never tries to
   # load them as Radiance plugins).
