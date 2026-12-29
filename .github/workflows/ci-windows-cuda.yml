@@ -11,6 +11,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   windows-cuda:
     name: Windows 11 x64 CUDA 12.8 (sm_89;sm_120, Clang + NVCC + Ninja)
@@ -39,6 +42,8 @@ jobs:
 
       - name: Locate pre-installed VS LLVM Clang, Ninja, MSVC cl.exe, and CUDA 12.8
         shell: pwsh
+        env:
+          CUDA_TOOLKIT_PATH: ${{ steps.cuda-toolkit.outputs.CUDA_PATH }}
         run: |
           $llvmDirs = @()
           if ($env:llvmX64) { $llvmDirs += $env:llvmX64 }
@@ -56,7 +61,7 @@ jobs:
           Write-Host "Using LLVM bin: $llvmBin"
           "$llvmBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-          $cudaPath = "${{ steps.cuda-toolkit.outputs.CUDA_PATH }}"
+          $cudaPath = $env:CUDA_TOOLKIT_PATH
           if (-not $cudaPath) { $cudaPath = $env:CUDA_PATH }
           if (-not $cudaPath -or -not (Test-Path (Join-Path $cudaPath "bin\nvcc.exe"))) {
             throw "Could not find nvcc.exe under CUDA_PATH='$cudaPath'"
@@ -175,26 +180,28 @@ jobs:
               throw "libbw.dll missing required PE export: $sym"
             }
           }
-          if ($exportsOut -match "(\d+)\s+number of names") {
-            $nExports = [int]$Matches[1]
-            Write-Host "libbw.dll PE export count: $nExports"
-            if ($nExports -ge 65535) {
-              throw "libbw.dll hit PE export table limit ($nExports)"
-            }
+          if ($exportsOut -notmatch "([0-9A-Fa-f]+)\s+number of names") {
+            throw "dumpbin /EXPORTS output did not contain 'number of names' header for libbw.dll"
+          }
+          $nExports = [Convert]::ToInt32($Matches[1], 16)
+          Write-Host "libbw.dll PE export count: $nExports (0x$($Matches[1]))"
+          if ($nExports -le 0 -or $nExports -ge 65535) {
+            throw "libbw.dll invalid/overflow PE export count ($nExports)"
           }
 
-          $importsOut = (& dumpbin /IMPORTS $libbw 2>&1 | Out-String)
-          if ($importsOut -match "(?i)radiance_host\.dll") {
+          $libbwDeps = (& dumpbin /DEPENDENTS $libbw 2>&1 | Out-String)
+          $libbwRegDeps = ($libbwDeps -split "(?i)Image has the following delay load dependencies:")[0]
+          if ($libbwRegDeps -match "(?i)radiance_host\.dll") {
             throw "libbw.dll has a non-delayed import on virtual radiance_host.dll!"
           }
-          if ($importsOut -match "(?i)nvcuda\.dll") {
+          if ($libbwDeps -match "(?i)nvcuda\.dll") {
             throw "libbw.dll directly links nvcuda.dll (must stay loadable on driver-free hosts)!"
           }
-          if ($importsOut -notmatch "(?i)cudart64_12\.dll" -or $importsOut -notmatch "(?i)cublasLt64_12\.dll") {
+          if ($libbwRegDeps -notmatch "(?i)cudart64_12\.dll" -or $libbwRegDeps -notmatch "(?i)cublasLt64_12\.dll") {
             throw "libbw.dll missing expected CUDA 12 runtime DLL imports (cudart64_12.dll / cublasLt64_12.dll)"
           }
 
-          # 3. Verify radiance.exe and libquant.dll PE delay-import bindings match loader.cpp.
+          # 3. Verify radiance.exe exports and PE regular vs delay-import separation matching loader.cpp.
           $radExe = (Resolve-Path "build\bin\radiance.exe").Path
           $exeExportsOut = (& dumpbin /EXPORTS $radExe 2>&1 | Out-String)
           foreach ($dllPath in @(
@@ -205,36 +212,50 @@ jobs:
             $depOut = (& dumpbin /DEPENDENTS $dllPath 2>&1 | Out-String)
             Write-Host "=== Dependents of $(Split-Path -Leaf $dllPath) ==="
             Write-Host $depOut
-            $impCheck = (& dumpbin /IMPORTS $dllPath 2>&1 | Out-String)
-            if ($impCheck -match "(?i)radiance_host\.dll") {
+            # Split regular dependencies from delay-load dependencies (dumpbin /IMPORTS prints both!).
+            $regSection = ($depOut -split "(?i)Image has the following delay load dependencies:")[0]
+            if ($regSection -match "(?i)radiance_host\.dll") {
               throw "$dllPath has a non-delayed import on virtual radiance_host.dll!"
             }
+          }
+          $archDepOut = (& dumpbin /DEPENDENTS (Resolve-Path "build\radiance_home\architectures\qwen4exp_fp8.dll").Path 2>&1 | Out-String)
+          $archDelayParts = $archDepOut -split "(?i)Image has the following delay load dependencies:"
+          if ($archDelayParts.Count -lt 2 -or $archDelayParts[1] -notmatch "(?i)radiance_host\.dll") {
+            throw "qwen4exp_fp8.dll missing expected delay-load dependency on radiance_host.dll"
           }
           if ($exeExportsOut -notmatch "\brad_dev_alloc\b") {
             throw "radiance.exe missing expected host ABI export rad_dev_alloc"
           }
           Write-Host "PE export and delay-import verification passed!"
 
-      - name: Verify rad-schemas.exe libbw.dll and radiance.exe --help
+      - name: Verify rad-schemas.exe libbw.dll (0 disagreements vs libref.dll) and radiance.exe --help (CUDA/LLVM stripped from PATH)
         shell: pwsh
         run: |
+          # Strip CUDA Toolkit and LLVM dirs from PATH to prove our staged bin\ DLLs are self-contained.
+          $env:PATH = (($env:PATH -split ';') | Where-Object { $_ -and $_ -notmatch "(?i)(NVIDIA GPU Computing Toolkit|\\Llvm\\)" }) -join ';'
           $env:RADIANCE_HOME = (Resolve-Path "build\radiance_home").Path
           .\build\bin\radiance.exe --help > $null
+          if ($LASTEXITCODE -ne 0) {
+            throw "radiance.exe --help failed with exit code $LASTEXITCODE"
+          }
           $bwSchemas = (& .\build\bin\rad-schemas.exe .\build\radiance_home\kernels\libbw.dll 2>&1)
           if ($LASTEXITCODE -ne 0) {
             $bwSchemas | ForEach-Object { Write-Host $_ }
             throw "rad-schemas.exe libbw.dll failed with exit code $LASTEXITCODE"
           }
-          $refSchemas = (& .\build\bin\rad-schemas.exe .\build\radiance_home\kernels\libref.dll 2>&1)
+          $diffOut = (& .\build\bin\rad-schemas.exe .\build\radiance_home\kernels\libbw.dll .\build\radiance_home\kernels\libref.dll 2>&1)
           if ($LASTEXITCODE -ne 0) {
-            throw "rad-schemas.exe libref.dll failed with exit code $LASTEXITCODE"
+            $diffOut | ForEach-Object { Write-Host $_ }
+            throw "rad-schemas.exe libbw.dll libref.dll reported schema disagreement (exit $LASTEXITCODE)"
           }
           $bwLines = ($bwSchemas | Measure-Object).Count
-          Write-Host "rad-schemas.exe libbw.dll succeeded ($bwLines lines, 0 schema disagreements)!"
+          Write-Host "rad-schemas.exe libbw.dll vs libref.dll succeeded ($bwLines lines, 0 schema disagreements)!"
 
-      - name: Run bw_selftest.exe --catalogue-only and --cpu-dry-run (100% pass gate)
+      - name: Run bw_selftest.exe --catalogue-only and --cpu-dry-run (100% pass gate, CUDA/LLVM stripped from PATH)
         shell: pwsh
         run: |
+          # Strip CUDA Toolkit and LLVM dirs from PATH to prove staged bin\ DLLs load standalone on driver-free hosts.
+          $env:PATH = (($env:PATH -split ';') | Where-Object { $_ -and $_ -notmatch "(?i)(NVIDIA GPU Computing Toolkit|\\Llvm\\)" }) -join ';'
           $catOut = (& .\build\bin\bw_selftest.exe --catalogue-only .\build\radiance_home\kernels\libbw.dll 2>&1)
           $catExit = $LASTEXITCODE
           $catOut | ForEach-Object { Write-Host $_ }

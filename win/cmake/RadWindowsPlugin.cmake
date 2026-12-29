@@ -123,8 +123,8 @@ rad_win_find_openmp()
 rad_win_find_builtins()
 
 # Enable CUDA (nvcc -ccbin cl.exe) without letting CMake's Platform/Windows-MSVC.cmake
-# clobber Clang GNU driver link variables (CMAKE_LINK_LIBRARY_FLAG, CMAKE_LIBRARY_PATH_FLAG,
-# CMAKE_LINK_DEF_FILE_FLAG).
+# clobber Clang GNU driver link variables (CMAKE_LINK_LIBRARY_FLAG, CMAKE_LINK_LIBRARY_SUFFIX,
+# CMAKE_LIBRARY_PATH_FLAG, CMAKE_LINK_DEF_FILE_FLAG).
 macro(rad_win_enable_cuda)
   if(WIN32)
     if(NOT DEFINED CMAKE_CUDA_HOST_COMPILER OR NOT CMAKE_CUDA_HOST_COMPILER)
@@ -135,21 +135,32 @@ macro(rad_win_enable_cuda)
         message(STATUS "radiance(win): using CUDA host compiler ${CMAKE_CUDA_HOST_COMPILER}")
       endif()
     endif()
-    set(_rad_saved_lib_path_flag "${CMAKE_LIBRARY_PATH_FLAG}")
-    set(_rad_saved_link_lib_flag "${CMAKE_LINK_LIBRARY_FLAG}")
-    set(_rad_saved_link_def_flag "${CMAKE_LINK_DEF_FILE_FLAG}")
+    foreach(_rad_var IN ITEMS
+        CMAKE_LIBRARY_PATH_FLAG
+        CMAKE_LINK_LIBRARY_FLAG
+        CMAKE_LINK_LIBRARY_SUFFIX
+        CMAKE_LINK_DEF_FILE_FLAG)
+      if(DEFINED ${_rad_var})
+        set(_rad_had_${_rad_var} TRUE)
+        set(_rad_saved_${_rad_var} "${${_rad_var}}")
+      else()
+        set(_rad_had_${_rad_var} FALSE)
+      endif()
+    endforeach()
   endif()
   enable_language(CUDA)
   if(WIN32)
-    if(NOT "${_rad_saved_lib_path_flag}" STREQUAL "")
-      set(CMAKE_LIBRARY_PATH_FLAG "${_rad_saved_lib_path_flag}")
-    endif()
-    if(NOT "${_rad_saved_link_lib_flag}" STREQUAL "")
-      set(CMAKE_LINK_LIBRARY_FLAG "${_rad_saved_link_lib_flag}")
-    endif()
-    if(NOT "${_rad_saved_link_def_flag}" STREQUAL "")
-      set(CMAKE_LINK_DEF_FILE_FLAG "${_rad_saved_link_def_flag}")
-    endif()
+    foreach(_rad_var IN ITEMS
+        CMAKE_LIBRARY_PATH_FLAG
+        CMAKE_LINK_LIBRARY_FLAG
+        CMAKE_LINK_LIBRARY_SUFFIX
+        CMAKE_LINK_DEF_FILE_FLAG)
+      if(_rad_had_${_rad_var})
+        set(${_rad_var} "${_rad_saved_${_rad_var}}")
+      else()
+        unset(${_rad_var})
+      endif()
+    endforeach()
   endif()
 endmacro()
 

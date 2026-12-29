@@ -834,7 +834,7 @@ int d_memcpy_2d_cvt_async(void* dst, int64_t dpitch, int dst_dtype, const void* 
     const size_t sb_u = static_cast<size_t>(sb);
     const size_t db_u = static_cast<size_t>(db);
     const size_t h_u  = static_cast<size_t>(height);
-    if (h_u > SIZE_MAX / sb_u || h_u > SIZE_MAX / db_u) {
+    if (sb_u == 0 || db_u == 0 || h_u > SIZE_MAX / sb_u || h_u > SIZE_MAX / db_u) {
         device_set_error("rad_memcpy_2d_cvt_async: byte size overflow");
         return RAD_E_INVAL;
     }
@@ -921,6 +921,25 @@ struct CudaVmmApi {
     CUresult (CUDAAPI *func_get_param_info)(CUfunction, size_t, size_t*, size_t*) = nullptr;
     CUresult (CUDAAPI *kernel_get_function)(CUfunction*, CUkernel) = nullptr;
     std::atomic<bool> ready { false };
+
+    void clear_ptrs() noexcept {
+        init = nullptr;
+        device_get = nullptr;
+        device_get_attr = nullptr;
+        mem_get_granularity = nullptr;
+        mem_addr_reserve = nullptr;
+        mem_addr_free = nullptr;
+        mem_create = nullptr;
+        mem_map = nullptr;
+        mem_unmap = nullptr;
+        mem_release = nullptr;
+        mem_set_access = nullptr;
+        primary_ctx_retain = nullptr;
+        get_error_string = nullptr;
+        graph_kernel_node_get_params = nullptr;
+        func_get_param_info = nullptr;
+        kernel_get_function = nullptr;
+    }
 };
 
 CudaVmmApi     g_vmm;
@@ -1000,6 +1019,7 @@ bool ensure_cuda_vmm() {
         (void)load(g_vmm.func_get_param_info,          "cuFuncGetParamInfo");
         (void)load(g_vmm.kernel_get_function,          "cuKernelGetFunction");
         if (!ok || g_vmm.init(0) != CUDA_SUCCESS) {
+            g_vmm.clear_ptrs();
             close_lib();
             return;
         }
