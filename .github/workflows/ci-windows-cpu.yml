@@ -154,12 +154,17 @@ jobs:
             throw "win\bin\radiance-omni.cmd swallowed non-zero exit code on invalid flag!"
           }
           $docOut = cmd.exe /c "win\bin\radiance-omni.cmd doctor --json"
-          if ($LASTEXITCODE -ne 0) {
-            throw "win\bin\radiance-omni.cmd doctor --json failed with exit $LASTEXITCODE"
+          $docRc = $LASTEXITCODE
+          if ($docRc -ne 0 -and $docRc -ne 1) {
+            throw "win\bin\radiance-omni.cmd doctor --json failed with unexpected exit $docRc"
           }
           $docJson = ($docOut -join "`n") | ConvertFrom-Json
-          if (-not $docJson.cli_version) {
-            throw "radiance-omni.cmd doctor --json missing cli_version"
+          if (-not $docJson.cli_version -or $docJson.ram_gib -le 0) {
+            throw "radiance-omni.cmd doctor --json missing cli_version or valid ram_gib"
+          }
+          $expectedRc = if ($docJson.overall -eq "FIX") { 1 } else { 0 }
+          if ($docRc -ne $expectedRc) {
+            throw "radiance-omni.cmd doctor --json exit $docRc did not match overall='$($docJson.overall)'"
           }
           cmd.exe /c "win\bin\radiance-omni-proxy.cmd --help" > $null
           if ($LASTEXITCODE -ne 0) {
@@ -183,6 +188,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Extracted zip bin\radiance.exe --help failed (exit $LASTEXITCODE)" }
           cmd.exe /c "`"$pkgRoot\bin\radiance-omni.cmd`" --help" > $null
           if ($LASTEXITCODE -ne 0) { throw "Extracted zip bin\radiance-omni.cmd --help failed (exit $LASTEXITCODE)" }
+          $pkgDocOut = cmd.exe /c "`"$pkgRoot\bin\radiance-omni.cmd`" doctor --json"
+          if ($LASTEXITCODE -ne 0) { throw "Extracted zip bin\radiance-omni.cmd doctor --json failed (exit $LASTEXITCODE)" }
+          $pkgDocJson = ($pkgDocOut -join "`n") | ConvertFrom-Json
+          if (-not $pkgDocJson.native_engine -or $pkgDocJson.native_engine.backend -ne "cpu") {
+            throw "Extracted zip doctor --json did not detect native cpu runtime"
+          }
           Remove-Item -LiteralPath $testZip, "$testZip.sha256", $extractDir -Recurse -Force -ErrorAction SilentlyContinue
           Write-Host "Windows PowerShell / .cmd helpers and extracted CPU zip verified!"
 
