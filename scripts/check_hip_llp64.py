@@ -95,8 +95,11 @@ def check_file(path: str, rel: str) -> list[str]:
                     f"{rel}:{line}: struct `{m.group(1)}` contains bare `long` field (use int64_t/uint64_t)"
                 )
 
-    # 3. Check pointer/stream truncations via `long` in .hip and GPU plugin headers.
-    if rel.endswith(".hip") or is_gpu_hdr:
+    # 3. Check pointer/stream truncations via `long` in .hip, GPU plugin headers, and plugin .cpp files.
+    is_gpu_cpp = rel.endswith(".cpp") and rel.startswith(
+        ("libr4d/", "libhalo/", "libr3d/", "libgeneric/", "plugin/glm/", "plugin/spechub/", "plugin/ktqi/")
+    )
+    if rel.endswith(".hip") or is_gpu_hdr or is_gpu_cpp:
         for idx, ln in enumerate(clean.splitlines(), 1):
             masked = mask_safe_long(ln)
             if re.search(r"\blong\s+stream\b", masked):
@@ -105,6 +108,8 @@ def check_file(path: str, rel: str) -> list[str]:
                 errors.append(f"{rel}:{idx}: `(long)(uintptr_t)` truncates 64-bit pointer on Windows LLP64")
             if re.search(r"\blong\s+(r4d|halo|r3d|gen)_addr\s*\(", masked):
                 errors.append(f"{rel}:{idx}: `*_addr()` returns bare `long` (use int64_t)")
+            if is_gpu_cpp and re.search(r'\bextern\s+"C"\s+(?:unsigned\s+)?long\b', masked):
+                errors.append(f"{rel}:{idx}: extern \"C\" declaration uses bare `long` (use int64_t/uint64_t)")
 
     return errors
 
@@ -123,11 +128,15 @@ def main() -> int:
             if rel_dp.endswith("/isa") or "/tests" in rel_dp:
                 continue
             for fn in sorted(fns):
-                if not fn.endswith((".hip", ".h")):
+                if not fn.endswith((".hip", ".h", ".cpp")):
                     continue
                 p = os.path.join(dp, fn)
                 rel = os.path.relpath(p, root).replace("\\", "/")
                 if rel in SKIP_FILES:
+                    continue
+                if fn.endswith(".cpp") and not rel.startswith(
+                    ("libr4d/", "libhalo/", "libr3d/", "libgeneric/", "plugin/glm/", "plugin/spechub/", "plugin/ktqi/")
+                ):
                     continue
                 checked += 1
                 all_errors.extend(check_file(p, rel))

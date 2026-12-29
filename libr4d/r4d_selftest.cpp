@@ -36429,8 +36429,8 @@ static void attn_prefill_h256_gqa1_chain_check(const Plugin& pl) {
         a.head_dim = HD;
         a.block_size = BS;
         a.max_blocks = s.nblk;
-        a.kv_block_stride = (long)QH * BS * (long)slot; /* the cache is [blk][head] */
-        a.kv_head_stride = BS * (long)slot;
+        a.kv_block_stride = (int64_t)QH * BS * (int64_t)slot; /* the cache is [blk][head] */
+        a.kv_head_stride = BS * (int64_t)slot;
         a.scale = (float)scale;
         a.splits = 1;
         a.max_ctx = s.ctx;

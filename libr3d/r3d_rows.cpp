@@ -696,8 +696,8 @@ extern "C" void halo_cfg_ar(const RadArgs* a, R3dhArCfg* out) {
 extern "C" int halo_cfg_ar_tail(const RadArgs* a) {
     return TUNE(a, tHaloArQ84, "tail");
 }
-extern "C" long halo_cfg_ar_ts_min(const RadArgs* a) {
-    return (long)tune_i(a, tHaloAr, NELEM(tHaloAr), "ts_min");
+extern "C" int64_t halo_cfg_ar_ts_min(const RadArgs* a) {
+    return (int64_t)tune_i(a, tHaloAr, NELEM(tHaloAr), "ts_min");
 }
 
 /* rmsnorm_quant_i8 at decode heights: the fused all-reduce + junction (r3dh_rmsnorm_quant_i8.hip)

@@ -48,6 +48,7 @@
 #include <cstring>
 #include <malloc.h>
 #include <mutex>
+#include <new>
 #include <unordered_set>
 #include <vector>
 
@@ -208,19 +209,20 @@ static DxgiVramInfo query_dxgi_vram(int hip_device, const hipDeviceProp_t& prop)
 /* ------------------------------------------------------------------ pinned range tracking */
 
 struct PinnedRange {
-    uintptr_t lo = 0;
-    uintptr_t hi = 0;
+    uintptr_t lo     = 0;
+    uintptr_t hi     = 0;
+    uintptr_t dev_lo = 0;
 };
 
 std::mutex               g_pinned_mu;
 std::vector<PinnedRange> g_pinned_ranges;
 
-void pinned_add(void* p, int64_t bytes) {
-    if (!p || bytes <= 0) return;
+void pinned_add(void* p, int64_t bytes, void* dev_p) {
+    if (!p || bytes <= 0 || !dev_p) return;
     const uintptr_t lo = (uintptr_t)p;
     const uintptr_t hi = lo + (uintptr_t)bytes;
     std::lock_guard<std::mutex> lk(g_pinned_mu);
-    g_pinned_ranges.push_back({ lo, hi });
+    g_pinned_ranges.push_back({ lo, hi, (uintptr_t)dev_p });
 }
 
 void pinned_drop(void* p) {
@@ -236,23 +238,27 @@ void pinned_drop(void* p) {
     }
 }
 
-bool is_tracked_pinned(const void* p, int64_t bytes) {
+bool pinned_lookup_dev(const void* p, int64_t bytes, const void** dev_out) {
     if (!p || bytes < 0) return false;
     const uintptr_t a = (uintptr_t)p;
     const uintptr_t b = a + (uintptr_t)bytes;
     if (b < a) return false;
     std::lock_guard<std::mutex> lk(g_pinned_mu);
     for (const auto& r : g_pinned_ranges) {
-        if (a >= r.lo && b <= r.hi) return true;
+        if (a >= r.lo && (bytes == 0 ? a < r.hi : b <= r.hi)) {
+            if (dev_out) *dev_out = (const void*)(r.dev_lo + (a - r.lo));
+            return true;
+        }
     }
     return false;
 }
 
 enum class PtrLoc : uint8_t { Device = 0, PinnedHost = 1, PageableHost = 2 };
 
-PtrLoc classify_ptr(const void* p, int64_t bytes) {
+PtrLoc classify_ptr_dev(const void* p, int64_t bytes, const void** dev_out) {
+    if (dev_out) *dev_out = nullptr;
     if (!p) return PtrLoc::PageableHost;
-    if (is_tracked_pinned(p, bytes)) return PtrLoc::PinnedHost;
+    if (pinned_lookup_dev(p, bytes, dev_out)) return PtrLoc::PinnedHost;
     hipPointerAttribute_t attr{};
     const hipError_t e = hipPointerGetAttributes(&attr, p);
     if (e != hipSuccess) {
@@ -262,9 +268,14 @@ PtrLoc classify_ptr(const void* p, int64_t bytes) {
     switch (attr.type) {
         case hipMemoryTypeDevice:
         case hipMemoryTypeManaged:
+            if (dev_out) *dev_out = attr.devicePointer ? attr.devicePointer : p;
             return PtrLoc::Device;
         case hipMemoryTypeHost:
-            return attr.devicePointer ? PtrLoc::PinnedHost : PtrLoc::PageableHost;
+            if (attr.devicePointer) {
+                if (dev_out) *dev_out = attr.devicePointer;
+                return PtrLoc::PinnedHost;
+            }
+            return PtrLoc::PageableHost;
         default:
             return PtrLoc::PageableHost;
     }
@@ -352,12 +363,20 @@ struct HipWin32TapeOps {
     }
 
     int record_event_external(EventT ev, StreamT s) const {
+#ifdef hipEventRecordExternal
+        HIP_TRY(hipEventRecordWithFlags(ev, s, hipEventRecordExternal));
+#else
         HIP_TRY(hipEventRecord(ev, s));
+#endif
         return RAD_OK;
     }
 
     int wait_event_external(StreamT s, EventT ev) const {
+#ifdef hipEventWaitExternal
+        HIP_TRY(hipStreamWaitEvent(s, ev, hipEventWaitExternal));
+#else
         HIP_TRY(hipStreamWaitEvent(s, ev, 0));
+#endif
         return RAD_OK;
     }
 
@@ -707,7 +726,16 @@ void* d_alloc(int64_t bytes, int kind) {
         case RAD_MEM_HOST_PINNED:
         case RAD_MEM_HOST_MAPPED:
             e = hipHostMalloc(&p, (size_t)bytes, hipHostMallocMapped);
-            if (e == hipSuccess && p) pinned_add(p, bytes);
+            if (e == hipSuccess && p) {
+                void* dp = nullptr;
+                if (hipHostGetDevicePointer(&dp, p, 0) != hipSuccess || !dp) {
+                    (void)hipGetLastError();
+                    hipPointerAttribute_t attr{};
+                    if (hipPointerGetAttributes(&attr, p) == hipSuccess) dp = attr.devicePointer;
+                    else (void)hipGetLastError();
+                }
+                pinned_add(p, bytes, dp);
+            }
             break;
         case RAD_MEM_HOST: {
             const size_t aligned = (size_t)(((uint64_t)bytes + 4095ull) & ~4095ull);
@@ -811,21 +839,35 @@ int d_stream_sync(RadStream s) {
     return RAD_OK;
 }
 
+struct HipWin32Event {
+    hipEvent_t ev    = nullptr;
+    unsigned   flags = 0;
+};
+
 int d_event_create(RadEvent* out, unsigned flags) {
     if (!out) return RAD_E_INVAL;
-    (void)flags;
-    /* Keep timing enabled on all user events so rad_event_elapsed_ms works uniformly. */
+    /* Keep timing enabled so rad_event_elapsed_ms works uniformly; use blocking sync when
+     * RAD_EVENT_HOST_WAIT is requested so host waits do not busy-spin a CPU core. */
+    const unsigned hflags = (flags & RAD_EVENT_HOST_WAIT) ? hipEventBlockingSync : hipEventDefault;
     hipEvent_t ev = nullptr;
-    HIP_TRY(hipEventCreateWithFlags(&ev, hipEventDefault));
-    *out = (RadEvent)ev;
+    HIP_TRY(hipEventCreateWithFlags(&ev, hflags));
+    auto* wrap = new (std::nothrow) HipWin32Event{ ev, flags };
+    if (!wrap) {
+        HIP_NOTE(hipEventDestroy(ev));
+        return RAD_E_NOMEM;
+    }
+    *out = static_cast<RadEvent>(wrap);
     return RAD_OK;
 }
 
 void d_event_destroy(RadEvent e) {
     if (!e) return;
-    const hipEvent_t he = (hipEvent_t)e;
-    if (hipgraph_enabled()) hip_tape_engine().forget_event(he);
-    HIP_NOTE(hipEventDestroy(he));
+    auto* wrap = static_cast<HipWin32Event*>(e);
+    if (wrap->ev) {
+        if (hipgraph_enabled()) hip_tape_engine().forget_event(wrap->ev);
+        HIP_NOTE(hipEventDestroy(wrap->ev));
+    }
+    delete wrap;
 }
 
 int d_event_record(RadEvent e, RadStream s) {
@@ -833,10 +875,25 @@ int d_event_record(RadEvent e, RadStream s) {
         device_set_error("rad_event_record: null event or stream");
         return RAD_E_INVAL;
     }
-    const hipEvent_t he = (hipEvent_t)e;
+    auto* wrap = static_cast<HipWin32Event*>(e);
     const hipStream_t hs = (hipStream_t)s;
-    HIP_TRY(hipEventRecord(he, hs));
-    if (hipgraph_enabled()) hip_tape_engine().note_event_record(he, hs);
+    const bool capturing = hipgraph_enabled() && hip_tape_engine().is_capturing_stream(hs);
+    if (capturing && (wrap->flags & RAD_EVENT_HOST_WAIT)) {
+        /* Host-waited events recorded inside graph capture must emit an external record node
+         * so every replay re-signals the event for host rad_event_sync(). */
+#ifdef hipEventRecordExternal
+        HIP_TRY(hipEventRecordWithFlags(wrap->ev, hs, hipEventRecordExternal));
+#else
+        HIP_TRY(hipEventRecord(wrap->ev, hs));
+#endif
+        hip_tape_engine().forget_event(wrap->ev);
+    } else {
+        HIP_TRY(hipEventRecord(wrap->ev, hs));
+        if (hipgraph_enabled()) {
+            if (capturing) hip_tape_engine().note_event_record(wrap->ev, hs);
+            else           hip_tape_engine().forget_event(wrap->ev);
+        }
+    }
     return RAD_OK;
 }
 
@@ -845,16 +902,26 @@ int d_event_wait(RadStream s, RadEvent e) {
         device_set_error("rad_event_wait: null stream or event");
         return RAD_E_INVAL;
     }
+    auto* wrap = static_cast<HipWin32Event*>(e);
     const hipStream_t hs = (hipStream_t)s;
-    const hipEvent_t he = (hipEvent_t)e;
-    HIP_TRY(hipStreamWaitEvent(hs, he, 0));
-    if (hipgraph_enabled()) hip_tape_engine().note_event_wait(hs, he);
+    const bool capturing = hipgraph_enabled() && hip_tape_engine().is_capturing_stream(hs);
+#ifdef hipEventWaitExternal
+    const unsigned wait_flags =
+        (capturing && !hip_tape_engine().is_event_captured(wrap->ev))
+            ? static_cast<unsigned>(hipEventWaitExternal)
+            : 0u;
+#else
+    const unsigned wait_flags = 0u;
+#endif
+    HIP_TRY(hipStreamWaitEvent(hs, wrap->ev, wait_flags));
+    if (hipgraph_enabled()) hip_tape_engine().note_event_wait(hs, wrap->ev);
     return RAD_OK;
 }
 
 int d_event_query(RadEvent e) {
     if (!e) return RAD_E_INVAL;
-    const hipError_t st = hipEventQuery((hipEvent_t)e);
+    auto* wrap = static_cast<HipWin32Event*>(e);
+    const hipError_t st = hipEventQuery(wrap->ev);
     if (st == hipSuccess) return 1;
     if (st == hipErrorNotReady) {
         (void)hipGetLastError();
@@ -865,18 +932,26 @@ int d_event_query(RadEvent e) {
 
 int d_event_sync(RadEvent e) {
     if (!e) return RAD_E_INVAL;
-    const hipEvent_t he = (hipEvent_t)e;
-    if (hipgraph_enabled() && hip_tape_engine().is_event_captured(he)) {
+    auto* wrap = static_cast<HipWin32Event*>(e);
+    /* Contract (device.h:32-33, host.cpp, aql.cpp, cuda_device.cpp): refuse host sync on
+     * events created without RAD_EVENT_HOST_WAIT. */
+    if (!(wrap->flags & RAD_EVENT_HOST_WAIT)) {
+        device_set_error("rad_event_sync: event was created without RAD_EVENT_HOST_WAIT");
+        return RAD_E_INVAL;
+    }
+    if (hipgraph_enabled() && hip_tape_engine().is_event_captured(wrap->ev)) {
         RAD_TRY(hip_tape_note_uncapturable(nullptr, "rad_event_sync on captured event"));
     }
-    HIP_TRY(hipEventSynchronize(he));
+    HIP_TRY(hipEventSynchronize(wrap->ev));
     return RAD_OK;
 }
 
 int d_event_elapsed_ms(RadEvent a, RadEvent b, float* out) {
     if (!a || !b || !out) return RAD_E_INVAL;
+    auto* wa = static_cast<HipWin32Event*>(a);
+    auto* wb = static_cast<HipWin32Event*>(b);
     float ms = 0.0f;
-    HIP_TRY(hipEventElapsedTime(&ms, (hipEvent_t)a, (hipEvent_t)b));
+    HIP_TRY(hipEventElapsedTime(&ms, wa->ev, wb->ev));
     *out = ms;
     return RAD_OK;
 }
@@ -900,14 +975,16 @@ int d_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream s) {
     if (!dst || !src) return RAD_E_INVAL;
 
     const hipStream_t hs = (hipStream_t)s;
-    const PtrLoc dl = classify_ptr(dst, bytes);
-    const PtrLoc sl = classify_ptr(src, bytes);
-    const bool both_gpu = (dl != PtrLoc::PageableHost && sl != PtrLoc::PageableHost);
+    const void* gd = nullptr;
+    const void* gs = nullptr;
+    const PtrLoc dl = classify_ptr_dev(dst, bytes, &gd);
+    const PtrLoc sl = classify_ptr_dev(src, bytes, &gs);
+    const bool both_gpu = (dl != PtrLoc::PageableHost && sl != PtrLoc::PageableHost && gd && gs);
     const bool capturing = hipgraph_enabled() && hip_tape_engine().is_capturing_stream(hs);
 
     if (both_gpu && (sdma_disabled() || capturing)) {
         const bool link = (dl == PtrLoc::PinnedHost || sl == PtrLoc::PinnedHost);
-        if (rad_win_hip_copy(dst, src, (uint64_t)bytes, s, link) != 0) {
+        if (rad_win_hip_copy(const_cast<void*>(gd), gs, (uint64_t)bytes, s, link) != 0) {
             device_set_error("rad_memcpy_async: compute blit kernel launch failed");
             return RAD_E_DEVICE;
         }
@@ -937,13 +1014,15 @@ int d_memcpy_2d_async(void* dst, int64_t dpitch, const void* src, int64_t spitch
     const hipStream_t hs = (hipStream_t)s;
     const int64_t dspan = (height - 1) * dpitch + width;
     const int64_t sspan = (height - 1) * spitch + width;
-    const PtrLoc dl = classify_ptr(dst, dspan);
-    const PtrLoc sl = classify_ptr(src, sspan);
-    const bool both_gpu = (dl != PtrLoc::PageableHost && sl != PtrLoc::PageableHost);
+    const void* gd = nullptr;
+    const void* gs = nullptr;
+    const PtrLoc dl = classify_ptr_dev(dst, dspan, &gd);
+    const PtrLoc sl = classify_ptr_dev(src, sspan, &gs);
+    const bool both_gpu = (dl != PtrLoc::PageableHost && sl != PtrLoc::PageableHost && gd && gs);
     const bool capturing = hipgraph_enabled() && hip_tape_engine().is_capturing_stream(hs);
 
     if (both_gpu && (sdma_disabled() || capturing)) {
-        if (rad_win_hip_copy2d(dst, (uint64_t)dpitch, src, (uint64_t)spitch,
+        if (rad_win_hip_copy2d(const_cast<void*>(gd), (uint64_t)dpitch, gs, (uint64_t)spitch,
                                (uint64_t)width, (uint64_t)height, s) != 0) {
             device_set_error("rad_memcpy_2d_async: compute 2D blit kernel launch failed");
             return RAD_E_DEVICE;
@@ -971,12 +1050,13 @@ int d_memset_async(void* dst, int value, int64_t bytes, RadStream s) {
     if (bytes == 0) return RAD_OK;
     if (!dst) return RAD_E_INVAL;
 
-    const PtrLoc dl = classify_ptr(dst, bytes);
-    if (dl == PtrLoc::PageableHost) {
+    const void* gd = nullptr;
+    const PtrLoc dl = classify_ptr_dev(dst, bytes, &gd);
+    if (dl == PtrLoc::PageableHost || !gd) {
         device_set_error("rad_memset_async: destination must be device or pinned/mapped host memory");
         return RAD_E_INVAL;
     }
-    if (rad_win_hip_fill(dst, value, (uint64_t)bytes, s) != 0) {
+    if (rad_win_hip_fill(const_cast<void*>(gd), value, (uint64_t)bytes, s) != 0) {
         device_set_error("rad_memset_async: compute fill kernel launch failed");
         return RAD_E_DEVICE;
     }
@@ -999,9 +1079,49 @@ int d_memcpy_ranges_async(void* dst, const void* src, int64_t prefix,
         device_set_error("rad_memcpy_ranges_async: bases must be 16-byte aligned");
         return RAD_E_INVAL;
     }
-    if (rad_win_hip_ranges(dst, src, (uint64_t)prefix, ranges, n, s) != 0) {
-        device_set_error("rad_memcpy_ranges_async: compute range-copy kernel launch failed");
-        return RAD_E_DEVICE;
+    const void* gd = nullptr;
+    const void* gs = nullptr;
+    const void* gr = nullptr;
+    const PtrLoc dl = classify_ptr_dev(dst, prefix, &gd);
+    const PtrLoc sl = classify_ptr_dev(src, prefix, &gs);
+    const PtrLoc rl = n > 0 ? classify_ptr_dev(ranges, (int64_t)n * (int64_t)sizeof(RadCopyRange), &gr)
+                            : PtrLoc::Device;
+
+    /* Validate range descriptors when host-readable (either pinned/mapped or pageable host). */
+    if (n > 0 && rl != PtrLoc::Device) {
+        for (int i = 0; i < n; ++i) {
+            if (ranges[i].src < 0 || ranges[i].dst < 0 || ranges[i].bytes < 0 ||
+                (ranges[i].src & 3) || (ranges[i].dst & 3) || (ranges[i].bytes & 3)) {
+                device_set_error("rad_memcpy_ranges_async: unaligned/negative range %d", i);
+                return RAD_E_INVAL;
+            }
+        }
+    }
+
+    if (dl != PtrLoc::PageableHost && sl != PtrLoc::PageableHost && gd && gs &&
+        (n == 0 || (rl != PtrLoc::PageableHost && gr)) &&
+        (((uintptr_t)gd | (uintptr_t)gs) & 15u) == 0u) {
+        if (rad_win_hip_ranges(const_cast<void*>(gd), gs, (uint64_t)prefix,
+                               (const RadCopyRange*)gr, n, s) != 0) {
+            device_set_error("rad_memcpy_ranges_async: compute range-copy kernel launch failed");
+            return RAD_E_DEVICE;
+        }
+        return RAD_OK;
+    }
+
+    /* Fallback when `ranges` is host-only or either endpoint is pageable: decompose into
+     * per-range copies (still compute-queue blits when dst/src are GPU-accessible!). */
+    if (n > 0 && rl == PtrLoc::Device) {
+        device_set_error("rad_memcpy_ranges_async: device-only ranges require GPU-accessible src/dst");
+        return RAD_E_UNSUPPORTED;
+    }
+    if (prefix > 0) RAD_TRY(d_memcpy_async(dst, src, prefix, s));
+    auto* db = static_cast<uint8_t*>(dst);
+    const auto* sb = static_cast<const uint8_t*>(src);
+    for (int i = 0; i < n; ++i) {
+        if (ranges[i].bytes > 0) {
+            RAD_TRY(d_memcpy_async(db + ranges[i].dst, sb + ranges[i].src, ranges[i].bytes, s));
+        }
     }
     return RAD_OK;
 }
@@ -1033,12 +1153,14 @@ int d_memcpy_2d_cvt_async(void* dst, int64_t dpitch, int dst_dtype, const void* 
 
     const int64_t sspan = (height - 1) * spitch + sw;
     const int64_t dspan = (height - 1) * dpitch + dw;
-    const PtrLoc dl = classify_ptr(dst, dspan);
-    const PtrLoc sl = classify_ptr(src, sspan);
+    const void* gd = nullptr;
+    const void* gs = nullptr;
+    const PtrLoc dl = classify_ptr_dev(dst, dspan, &gd);
+    const PtrLoc sl = classify_ptr_dev(src, sspan, &gs);
 
-    if (dl != PtrLoc::PageableHost && sl != PtrLoc::PageableHost) {
-        if (rad_win_hip_cvt2d(dst, (uint64_t)dpitch, dst_dtype, src, (uint64_t)spitch,
-                              src_dtype, (uint64_t)n, (uint64_t)height, s) != 0) {
+    if (dl != PtrLoc::PageableHost && sl != PtrLoc::PageableHost && gd && gs) {
+        if (rad_win_hip_cvt2d(const_cast<void*>(gd), (uint64_t)dpitch, dst_dtype, gs,
+                              (uint64_t)spitch, src_dtype, (uint64_t)n, (uint64_t)height, s) != 0) {
             device_set_error("rad_memcpy_2d_cvt_async: compute convert kernel launch failed");
             return RAD_E_DEVICE;
         }

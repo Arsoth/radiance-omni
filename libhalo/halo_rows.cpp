@@ -5624,8 +5624,8 @@ extern "C" int halo_cfg_ar_tail(const RadArgs* a) {
 extern "C" int halo_cfg_prefetch_nb(const RadArgs* a) {
     return TUNE(a, tPrefetch, "nb");
 }
-extern "C" long halo_cfg_ar_ts_min(const RadArgs* a) {
-    return (long)tune_i(a, tAr, NELEM(tAr), "ts_min");
+extern "C" int64_t halo_cfg_ar_ts_min(const RadArgs* a) {
+    return (int64_t)tune_i(a, tAr, NELEM(tAr), "ts_min");
 }
 extern "C" void halo_cfg_topk(const RadArgs* a, HaloTopkCfg* out) {
     out->rc  = 0;                      /* derived from pt1 at issue; see the note at tTopk */
