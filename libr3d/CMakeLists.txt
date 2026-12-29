@@ -325,6 +325,9 @@ target_compile_definitions(libr3d PRIVATE R3D_DENSE_IQR R3D_EXPERT_IQR HALO_QUAN
 add_executable(r3d_selftest ${CMAKE_CURRENT_SOURCE_DIR}/r3d_selftest.cpp)
 # Links the HIP runtime to allocate the device buffers it feeds the kernels.
 target_link_libraries(r3d_selftest PRIVATE radiance::abi ${CMAKE_DL_LIBS} ${RAD_HIP_RUNTIME})
+if(WIN32 AND TARGET radiance::win_compat)
+  target_link_libraries(r3d_selftest PRIVATE radiance::win_compat)
+endif()
 target_include_directories(r3d_selftest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 # The by-value cases mirror libref's arithmetic on the host and compare bit for bit, so the mirrors
 # must round where libref rounds: no fused multiply-add from this compiler either.

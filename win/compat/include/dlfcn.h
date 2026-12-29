@@ -1,6 +1,7 @@
 /* dlfcn.h -- Win32 dlopen/dlsym/dlclose/dlerror/dladdr shim (strictly #ifdef _WIN32). */
 #pragma once
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(__HIP_DEVICE_COMPILE__)
+#include "rad_win_prelude.h"
 
 #define RTLD_LAZY   0x0001
 #define RTLD_NOW    0x0002

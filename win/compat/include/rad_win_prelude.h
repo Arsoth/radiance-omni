@@ -47,6 +47,7 @@
 #include <time.h>
 #include <errno.h>
 #include <malloc.h>
+#include <math.h>
 #endif
 
 /* 64-bit off_t defined before UCRT <sys/types.h> so large >4 GiB .rad/.omni files work cleanly,
@@ -243,6 +244,12 @@ static inline int strcasecmp(const char* a, const char* b) { return _stricmp(a, 
 static inline int strncasecmp(const char* a, const char* b, size_t n) { return _strnicmp(a, b, n); }
 static inline int stricmp(const char* a, const char* b) { return _stricmp(a, b); }
 static inline int strnicmp(const char* a, const char* b, size_t n) { return _strnicmp(a, b, n); }
+
+/* GNU libm sincosf/sincos missing from Windows UCRT (host C/C++ only; HIP/CUDA provide their own). */
+#if !defined(__HIP__) && !defined(__CUDACC__)
+static inline void sincosf(float x, float* s, float* c) { *s = sinf(x); *c = cosf(x); }
+static inline void sincos(double x, double* s, double* c) { *s = sin(x); *c = cos(x); }
+#endif
 
 #endif /* !__HIP_DEVICE_COMPILE__ */
 

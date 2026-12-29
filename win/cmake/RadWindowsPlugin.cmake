@@ -63,11 +63,26 @@ function(rad_win_find_openmp)
     endif()
   endif()
 
+  # Stage ONLY omp.h (and omp-tools.h if present) into a clean build-local directory.
+  # Never expose another Clang toolchain's `lib/clang/<N>/include` resource directory directly
+  # as `-isystem` (e.g., VS/system LLVM Clang 20 headers would shadow ROCm Clang 24's built-in
+  # stdarg.h/stdint.h/vadefs.h and break UCRT/vcruntime.h!).
+  set(_rad_omp_inc_safe "")
+  if(_rad_omp_inc AND EXISTS "${_rad_omp_inc}/omp.h")
+    set(_rad_omp_stage "${CMAKE_BINARY_DIR}/rad_win_omp_include")
+    file(MAKE_DIRECTORY "${_rad_omp_stage}")
+    file(COPY_FILE "${_rad_omp_inc}/omp.h" "${_rad_omp_stage}/omp.h" ONLY_IF_DIFFERENT)
+    if(EXISTS "${_rad_omp_inc}/omp-tools.h")
+      file(COPY_FILE "${_rad_omp_inc}/omp-tools.h" "${_rad_omp_stage}/omp-tools.h" ONLY_IF_DIFFERENT)
+    endif()
+    set(_rad_omp_inc_safe "${_rad_omp_stage}")
+  endif()
+
   if(TARGET OpenMP::OpenMP_CXX)
-    # Strip any MSVC OpenMP 2.0 include dir that FindOpenMP may have attached, and use LLVM's.
-    if(_rad_omp_inc)
+    # Strip any MSVC OpenMP 2.0 include dir that FindOpenMP may have attached, and use staged LLVM omp.h.
+    if(_rad_omp_inc_safe)
       set_target_properties(OpenMP::OpenMP_CXX PROPERTIES
-        INTERFACE_INCLUDE_DIRECTORIES "${_rad_omp_inc}")
+        INTERFACE_INCLUDE_DIRECTORIES "${_rad_omp_inc_safe}")
     endif()
     # Try to find libomp.dll beside the found libomp.lib for runtime staging.
     if(NOT RAD_WIN_LIBOMP_DLL)
@@ -112,10 +127,10 @@ function(rad_win_find_openmp)
     add_library(OpenMP::OpenMP_CXX UNKNOWN IMPORTED GLOBAL)
     set_target_properties(OpenMP::OpenMP_CXX PROPERTIES
       IMPORTED_LOCATION "${_rad_omp_lib}"
-      INTERFACE_COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CXX>:-fopenmp>")
-    if(_rad_omp_inc)
+      INTERFACE_COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CXX>:-fopenmp=libomp>")
+    if(_rad_omp_inc_safe)
       set_target_properties(OpenMP::OpenMP_CXX PROPERTIES
-        INTERFACE_INCLUDE_DIRECTORIES "${_rad_omp_inc}")
+        INTERFACE_INCLUDE_DIRECTORIES "${_rad_omp_inc_safe}")
     endif()
     set(OpenMP_CXX_FOUND TRUE CACHE BOOL "Found VS LLVM OpenMP" FORCE)
     if(_rad_omp_dll)
