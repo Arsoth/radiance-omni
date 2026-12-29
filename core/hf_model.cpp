@@ -82,16 +82,45 @@ bool repo_part(const std::string& p) {
     return true;
 }
 
-/* <exe>/../libexec/radiance/hfget.sh, which is where the install puts it and where the build
+/* <exe>/../libexec/radiance/hfget.{ps1,sh}, which is where the install puts it and where the build
  * copies it. */
 std::string hfget_path() {
+#ifdef _WIN32
+    std::wstring buf(32768, L'\0');
+    const DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+    if (n == 0 || n >= buf.size()) return std::string();
+    buf.resize(n);
+    const fs::path base = fs::path(buf).parent_path() / L".." / L"libexec" / L"radiance";
+    auto to_utf8 = [](const std::wstring& w) -> std::string {
+        const int need = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()),
+                                             nullptr, 0, nullptr, nullptr);
+        if (need <= 0) return {};
+        std::string out(static_cast<size_t>(need), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()),
+                            out.data(), need, nullptr, nullptr);
+        return out;
+    };
+    const fs::path ps1 = (base / L"hfget.ps1").lexically_normal();
+    const DWORD pa = GetFileAttributesW(ps1.c_str());
+    if (pa != INVALID_FILE_ATTRIBUTES && (pa & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        return to_utf8(ps1.wstring());
+    }
+    const fs::path sh = (base / L"hfget.sh").lexically_normal();
+    const DWORD sa = GetFileAttributesW(sh.c_str());
+    if (sa != INVALID_FILE_ATTRIBUTES && (sa & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        return to_utf8(sh.wstring());
+    }
+    return std::string();
+#else
     char buf[4096];
     const ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
     if (n <= 0) return std::string();
     buf[n] = '\0';
-    const fs::path p = fs::path(buf).parent_path() / ".." / "libexec" / "radiance" / "hfget.sh";
+    const fs::path base = fs::path(buf).parent_path() / ".." / "libexec" / "radiance";
     std::error_code ec;
-    return fs::is_regular_file(p, ec) ? p.lexically_normal().string() : std::string();
+    const fs::path sh = base / "hfget.sh";
+    return fs::is_regular_file(sh, ec) ? sh.lexically_normal().string() : std::string();
+#endif
 }
 
 /* The script's exit status, or -1 when it could not be run. `rev` empty leaves the script's own
@@ -101,7 +130,26 @@ int run_hfget(const std::string& script, const std::string& repo, const std::str
 #ifdef _WIN32
     std::vector<std::string> args;
     if (script.size() > 4 && _stricmp(script.c_str() + script.size() - 4, ".ps1") == 0) {
-        args = { "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+        /* Resolve Windows PowerShell from GetWindowsDirectoryW (never bare powershell.exe / CWD). */
+        std::string ps_bin = "powershell.exe";
+        wchar_t win_dir[MAX_PATH + 1] = {};
+        const UINT wn = GetWindowsDirectoryW(win_dir, MAX_PATH);
+        if (wn > 0 && wn < MAX_PATH) {
+            const fs::path p = fs::path(std::wstring(win_dir, wn)) /
+                               L"System32" / L"WindowsPowerShell" / L"v1.0" / L"powershell.exe";
+            const DWORD attrs = GetFileAttributesW(p.c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                const std::wstring pw = p.wstring();
+                const int need = WideCharToMultiByte(CP_UTF8, 0, pw.c_str(), static_cast<int>(pw.size()),
+                                                     nullptr, 0, nullptr, nullptr);
+                if (need > 0) {
+                    ps_bin.assign(static_cast<size_t>(need), '\0');
+                    WideCharToMultiByte(CP_UTF8, 0, pw.c_str(), static_cast<int>(pw.size()),
+                                        ps_bin.data(), need, nullptr, nullptr);
+                }
+            }
+        }
+        args = { ps_bin, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                  script, repo, dest };
         if (!rev.empty()) args.push_back(rev);
     } else {

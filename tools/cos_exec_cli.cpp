@@ -35,7 +35,22 @@
 #include <string_view>
 #include <vector>
 
-#if defined(__linux__)
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <fcntl.h>
+#include <io.h>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#elif defined(__linux__)
 #include <dirent.h>
 #include <errno.h>
 #include <grp.h>
@@ -281,9 +296,111 @@ void arm_exec_timer(int timeout_ms) {
     }
     (void)::setitimer(ITIMER_REAL, &it, nullptr);
 }
+void stop_exec_watchdog() {}
+#elif defined(_WIN32)
+class WinExecWatchdog {
+public:
+    static WinExecWatchdog& instance() {
+        static WinExecWatchdog inst;
+        return inst;
+    }
+
+    ~WinExecWatchdog() {
+        stop();
+    }
+
+    void start() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (started_) return;
+        stop_ = false;
+        started_ = true;
+        th_ = std::thread([this] { run(); });
+    }
+
+    void arm(int timeout_ms) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!started_) return;
+        ++gen_;
+        if (timeout_ms > 0) {
+            armed_ = true;
+            deadline_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        } else {
+            armed_ = false;
+        }
+        cv_.notify_one();
+    }
+
+    void stop() {
+        std::thread to_join;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!started_) return;
+            stop_ = true;
+            armed_ = false;
+            ++gen_;
+            cv_.notify_one();
+            to_join = std::move(th_);
+            started_ = false;
+        }
+        if (to_join.joinable()) to_join.join();
+    }
+
+private:
+    void run() {
+        std::unique_lock<std::mutex> lk(mu_);
+        for (;;) {
+            cv_.wait(lk, [&] { return stop_ || armed_; });
+            if (stop_) break;
+            const auto dl = deadline_;
+            const uint64_t g = gen_;
+            cv_.wait_until(lk, dl, [&] { return stop_ || !armed_ || gen_ != g; });
+            if (stop_) break;
+            if (armed_ && gen_ == g && std::chrono::steady_clock::now() >= dl) {
+                /* Hard wall-clock kill matching POSIX SIGALRM/ITIMER_REAL (cannot be caught by Lua
+                 * pcall or blocked by pathological C regex/pattern backtracking). */
+                TerminateProcess(GetCurrentProcess(), 124);
+            }
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool started_ = false;
+    bool stop_ = false;
+    bool armed_ = false;
+    uint64_t gen_ = 0;
+    std::chrono::steady_clock::time_point deadline_{};
+    std::thread th_;
+};
+
+void apply_sandbox_worker_hardening(long long /*expected_ppid*/) {
+    /* 1. Suppress Windows crash / WerFault / media-missing dialogs so worker faults exit immediately. */
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    DWORD prev_mode = 0;
+    (void)SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX,
+                             &prev_mode);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+    /* 2. Force binary stdin/stdout so CRLF / Ctrl-Z bytes never corrupt the JSON wire protocol. */
+    (void)_setmode(_fileno(stdin), _O_BINARY);
+    (void)_setmode(_fileno(stdout), _O_BINARY);
+    /* 3. Detach from host working directory (Job Object enforces 512 MiB cap, active_process=1,
+     *    UI limits, and KILL_ON_JOB_CLOSE on parent death). */
+    (void)SetCurrentDirectoryW(L"\\");
+    /* 4. Start the persistent hard-timeout watchdog thread. */
+    WinExecWatchdog::instance().start();
+}
+
+void arm_exec_timer(int timeout_ms) {
+    WinExecWatchdog::instance().arm(timeout_ms);
+}
+
+void stop_exec_watchdog() {
+    WinExecWatchdog::instance().stop();
+}
 #else
-void apply_sandbox_worker_hardening(int) {}
+void apply_sandbox_worker_hardening(long long) {}
 void arm_exec_timer(int) {}
+void stop_exec_watchdog() {}
 #endif
 #endif /* RAD_OMNI_ONLY */
 
@@ -306,13 +423,19 @@ std::string first_nonempty_env(const char* a, const char* b) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#if defined(_WIN32)
+    /* Always force binary stdio on Windows (both sandbox and normal coprocessor modes) so
+     * Ctrl-Z (0x1A) never triggers bogus EOF and '\n' is never rewritten to '\r\n'. */
+    (void)_setmode(_fileno(stdin), _O_BINARY);
+    (void)_setmode(_fileno(stdout), _O_BINARY);
+#endif
     std::string kb_path;
     std::string skillpacks_dir;
     bool no_kb = env_is_falsy("COS_KB_ENABLED") || env_is_falsy("RADIANCE_KB_ENABLED");
 #ifdef RAD_OMNI_ONLY
     bool sandbox_worker = false;
     int exec_timeout_ms = 12000;
-    long expected_ppid = 0;
+    long long expected_ppid = 0;
 #else
     constexpr bool sandbox_worker = false;
 #endif
@@ -350,9 +473,9 @@ int main(int argc, char** argv) {
                 return 1;
             }
             char* endp = nullptr;
-            const long v = std::strtol(argv[++i], &endp, 10);
-            if (!endp || *endp != '\0' || v < 1) {
-                std::cerr << "cos_exec_cli: --expected-ppid must be >= 1\n";
+            const long long v = std::strtoll(argv[++i], &endp, 10);
+            if (!endp || *endp != '\0' || v < 1 || v > 4294967295LL) {
+                std::cerr << "cos_exec_cli: --expected-ppid must be in [1, 4294967295]\n";
                 return 1;
             }
             expected_ppid = v;
@@ -393,8 +516,17 @@ int main(int argc, char** argv) {
     (void)disable_packs_set;
 
 #ifdef RAD_OMNI_ONLY
+    struct WatchdogGuard {
+        bool active = false;
+        ~WatchdogGuard() { if (active) stop_exec_watchdog(); }
+    } watchdog_guard;
     if (sandbox_worker) {
+#if defined(__linux__)
         apply_sandbox_worker_hardening(static_cast<pid_t>(expected_ppid));
+#else
+        apply_sandbox_worker_hardening(expected_ppid);
+#endif
+        watchdog_guard.active = true;
     }
 #endif
 
@@ -482,6 +614,9 @@ int main(int argc, char** argv) {
         if (line.empty()) continue;
         if (sandbox_worker && line.size() > 262144) {
             std::cout << "{\"error\":\"line too large\"}\n" << std::flush;
+#ifdef RAD_OMNI_ONLY
+            stop_exec_watchdog();
+#endif
             return 1;
         }
         if (line == "RESET") {
@@ -566,5 +701,8 @@ int main(int argc, char** argv) {
         }
         std::cout << "{\"error\":\"unknown command\"}\n" << std::flush;
     }
+#ifdef RAD_OMNI_ONLY
+    if (sandbox_worker) stop_exec_watchdog();
+#endif
     return 0;
 }

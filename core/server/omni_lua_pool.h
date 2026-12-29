@@ -97,16 +97,17 @@ public:
     int max_workers() const noexcept { return cfg_.max_workers; }
 
     /* Execute a Lua 5.4 script (with prelude/postlude + REPL fallback + line-shift + cap).
-     * Thread-safe; respects `cancel` flag, `wake_eventfd` (>= 0), and `timeout_ms` (<= 0 uses default). */
+     * Thread-safe; respects `cancel` flag, `wake_eventfd` (Linux eventfd >= 0 or Win32 Event HANDLE
+     * as intptr_t), and `timeout_ms` (<= 0 uses default). */
     OmniLuaResult execute(std::string_view code,
                           std::atomic<bool>* cancel = nullptr,
-                          int wake_eventfd = -1,
+                          intptr_t wake_eventfd = -1,
                           int timeout_ms = 0);
 
     /* Execute raw command line (e.g. `EXEC lua\t...`) directly for adversarial unit tests. */
     OmniLuaResult execute_raw_lua(std::string_view raw_lua_code,
                                   std::atomic<bool>* cancel = nullptr,
-                                  int wake_eventfd = -1,
+                                  intptr_t wake_eventfd = -1,
                                   int timeout_ms = 0);
 
     /* Kill and reap all live worker children cleanly (called automatically by ~OmniLuaPool). */
@@ -116,50 +117,83 @@ public:
     int64_t worker_pid_for_test(size_t idx) const;
 
 private:
+    struct SpawnHandles {
+        int64_t pid         = -1;
+        int     pidfd       = -1;
+        int     in_fd       = -1;
+        int     out_fd      = -1;
+#ifdef _WIN32
+        void*   job_handle  = nullptr; /* Win32 Job Object HANDLE (KILL_ON_JOB_CLOSE + 512 MiB + active=1) */
+        void*   proc_handle = nullptr; /* Win32 worker process HANDLE */
+        void*   in_pipe     = nullptr; /* parent write OVERLAPPED named pipe HANDLE */
+        void*   out_pipe    = nullptr; /* parent read OVERLAPPED named pipe HANDLE */
+#endif
+        bool valid() const noexcept {
+#ifdef _WIN32
+            return pid > 0 && job_handle != nullptr && proc_handle != nullptr &&
+                   in_pipe != nullptr && out_pipe != nullptr;
+#else
+            return pid > 0 && in_fd >= 0 && out_fd >= 0;
+#endif
+        }
+    };
+
     struct WorkerSlot {
         mutable std::mutex mu;
-        int64_t            pid    = -1;
-        int                pidfd  = -1; /* Linux pidfd when available (PID-reuse proof) */
-        int                in_fd  = -1; /* parent write end (O_NONBLOCK | O_CLOEXEC) */
-        int                out_fd = -1; /* parent read end  (O_NONBLOCK | O_CLOEXEC) */
+        int64_t            pid         = -1;
+        int                pidfd       = -1; /* Linux pidfd when available (PID-reuse proof) */
+        int                in_fd       = -1; /* parent write end (O_NONBLOCK | O_CLOEXEC) */
+        int                out_fd      = -1; /* parent read end  (O_NONBLOCK | O_CLOEXEC) */
+#ifdef _WIN32
+        void*              job_handle  = nullptr;
+        void*              proc_handle = nullptr;
+        void*              in_pipe     = nullptr;
+        void*              out_pipe    = nullptr;
+        void*              rd_event    = nullptr; /* reusable manual-reset Event for overlapped ReadFile */
+        void*              wr_event    = nullptr; /* reusable manual-reset Event for overlapped WriteFile */
+#endif
         std::string        read_buf;
+
+        bool is_alive() const noexcept {
+#ifdef _WIN32
+            return pid > 0 && job_handle != nullptr && proc_handle != nullptr &&
+                   in_pipe != nullptr && out_pipe != nullptr;
+#else
+            return pid > 0 && in_fd >= 0 && out_fd >= 0;
+#endif
+        }
     };
 
     struct SpawnReq {
-        int         exec_timeout_ms = 12000;
-        bool        done            = false;
-        bool        abandoned       = false; /* caller timed out / cancelled before spawn finished */
-        int64_t     pid             = -1;
-        int         pidfd           = -1;
-        int         in_fd           = -1;
-        int         out_fd          = -1;
-        std::string err;
+        int          exec_timeout_ms = 12000;
+        bool         done            = false;
+        bool         abandoned       = false; /* caller timed out / cancelled before spawn finished */
+        SpawnHandles handles;
+        std::string  err;
         std::mutex              mu;
         std::condition_variable cv;
     };
 
     void manager_loop();
-    bool spawn_child_on_manager(int exec_timeout_ms, int64_t* out_pid, int* out_pidfd,
-                                int* out_in_fd, int* out_out_fd, std::string* out_err);
+    bool spawn_child_on_manager(int exec_timeout_ms, SpawnHandles* out_handles, std::string* out_err);
     bool request_spawn(int exec_timeout_ms,
                        std::atomic<bool>* cancel,
                        std::chrono::steady_clock::time_point deadline,
-                       int64_t* out_pid, int* out_pidfd,
-                       int* out_in_fd, int* out_out_fd, std::string* out_err);
+                       SpawnHandles* out_handles, std::string* out_err);
     static void kill_and_reap_locked(WorkerSlot& slot);
 
-    int  acquire_slot(std::atomic<bool>* cancel, int wake_eventfd,
+    int  acquire_slot(std::atomic<bool>* cancel, intptr_t wake_eventfd,
                       std::chrono::steady_clock::time_point deadline);
     void release_slot(int idx);
 
     enum class IoStatus { Ok, EofBeforeWrite, EofAfterWrite, Timeout, Cancelled, WireLimit, Error };
     IoStatus roundtrip_locked(WorkerSlot& slot, const std::string& wire_line,
-                              std::atomic<bool>* cancel, int wake_eventfd,
+                              std::atomic<bool>* cancel, intptr_t wake_eventfd,
                               std::chrono::steady_clock::time_point deadline,
                               std::string* out_line, std::string* out_err);
 
     OmniLuaResult exec_once(std::string_view lua_source,
-                            std::atomic<bool>* cancel, int wake_eventfd,
+                            std::atomic<bool>* cancel, intptr_t wake_eventfd,
                             std::chrono::steady_clock::time_point deadline,
                             int timeout_ms);
 

@@ -20,10 +20,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import resource
 import sys
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, Optional, Tuple
+
+if sys.platform != "win32":
+    import resource
+else:
+    resource = None  # type: ignore[assignment]
 
 # Support direct script execution (`python3 .../mcp_server.py`) and package import.
 if __package__ in (None, ""):
@@ -373,7 +377,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    if os.name == "posix":
+    if os.name == "posix" and resource is not None:
         try:
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         except Exception:

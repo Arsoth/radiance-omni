@@ -126,7 +126,7 @@ public:
     OmniToolCallResult execute(std::string_view tool_name,
                                std::string_view arguments_json,
                                std::atomic<bool>* cancel = nullptr,
-                               int wake_eventfd = -1,
+                               intptr_t wake_eventfd = -1,
                                int timeout_ms = 0,
                                const std::unordered_set<std::string>* active_filter = nullptr) const;
 
@@ -262,6 +262,7 @@ struct OmniStreamControl {
     std::atomic<bool>     peer_closed{false};
     std::atomic<bool>     coproc_cancel{false};
     int                   wake_eventfd = -1;
+    void*                 wake_handle  = nullptr; /* Win32 manual-reset Event HANDLE */
     std::mutex            sched_mu;
     IScheduler*           sched = nullptr;
     std::vector<uint64_t> active_seq_ids;
@@ -271,6 +272,14 @@ struct OmniStreamControl {
 
     OmniStreamControl(const OmniStreamControl&) = delete;
     OmniStreamControl& operator=(const OmniStreamControl&) = delete;
+
+    intptr_t wake_token() const noexcept {
+#ifdef _WIN32
+        return reinterpret_cast<intptr_t>(wake_handle);
+#else
+        return static_cast<intptr_t>(wake_eventfd);
+#endif
+    }
 
     void register_active_ids(IScheduler* s, const std::vector<uint64_t>& ids);
     void clear_active_ids();

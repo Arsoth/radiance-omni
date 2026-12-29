@@ -24,7 +24,15 @@
 #include <sstream>
 #include <thread>
 
-#if defined(__linux__)
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__linux__)
 #include <sys/eventfd.h>
 #include <unistd.h>
 #endif
@@ -50,6 +58,52 @@ std::string trim_copy(std::string_view s) {
     return std::string(s.substr(a, b - a));
 }
 
+#if defined(_WIN32)
+std::wstring win_utf8_to_wide_tools(std::string_view s) {
+    if (s.empty()) return {};
+    const int need = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (need <= 0) return {};
+    std::wstring out(static_cast<size_t>(need), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), need);
+    return out;
+}
+
+std::string win_wide_to_utf8_tools(std::wstring_view w) {
+    if (w.empty()) return {};
+    const int need = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                                         nullptr, 0, nullptr, nullptr);
+    if (need <= 0) return {};
+    std::string out(static_cast<size_t>(need), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                        out.data(), need, nullptr, nullptr);
+    return out;
+}
+
+std::wstring win_get_env_wide_tools(const wchar_t* name) {
+    const DWORD need = GetEnvironmentVariableW(name, nullptr, 0);
+    if (need == 0 || need > 32768) return {};
+    std::wstring out(need, L'\0');
+    const DWORD got = GetEnvironmentVariableW(name, out.data(), need);
+    if (got == 0 || got >= need) return {};
+    out.resize(got);
+    return out;
+}
+
+bool dir_exists(const std::string& p) {
+    if (p.empty()) return false;
+    const std::wstring w = win_utf8_to_wide_tools(p);
+    if (w.empty()) return false;
+    const DWORD attrs = GetFileAttributesW(w.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+bool file_or_dir_exists(const std::string& p) {
+    if (p.empty()) return false;
+    const std::wstring w = win_utf8_to_wide_tools(p);
+    if (w.empty()) return false;
+    return GetFileAttributesW(w.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+#else
 bool dir_exists(const std::string& p) {
     if (p.empty()) return false;
     std::error_code ec;
@@ -61,9 +115,17 @@ bool file_or_dir_exists(const std::string& p) {
     std::error_code ec;
     return std::filesystem::exists(p, ec);
 }
+#endif
 
 std::string self_exe_dir() {
-#if defined(__linux__)
+#if defined(_WIN32)
+    std::wstring buf(32768, L'\0');
+    const DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+    if (n > 0 && n < buf.size()) {
+        buf.resize(n);
+        return win_wide_to_utf8_tools(std::filesystem::path(buf).parent_path().wstring());
+    }
+#elif defined(__linux__)
     char buf[4096];
     const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
     if (n > 0) {
@@ -751,6 +813,40 @@ std::string discover_omni_kb_path(const std::string& explicit_path) {
     if (!explicit_path.empty()) {
         return file_or_dir_exists(explicit_path) ? explicit_path : std::string{};
     }
+#if defined(_WIN32)
+    auto is_dir_w = [](const std::filesystem::path& p) -> bool {
+        const std::wstring ws = p.wstring();
+        if (ws.empty()) return false;
+        const DWORD attrs = GetFileAttributesW(ws.c_str());
+        return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    };
+    if (const std::wstring env_kb = win_get_env_wide_tools(L"RADIANCE_KB_PATH"); !env_kb.empty()) {
+        if (GetFileAttributesW(env_kb.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            return win_wide_to_utf8_tools(env_kb);
+        }
+    }
+    if (const std::wstring env_home = win_get_env_wide_tools(L"RADIANCE_HOME"); !env_home.empty()) {
+        const std::filesystem::path cand = std::filesystem::path(env_home) / L"coproc_kb";
+        if (is_dir_w(cand)) return win_wide_to_utf8_tools(cand.wstring());
+    }
+    {
+        std::wstring buf(32768, L'\0');
+        const DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (n > 0 && n < buf.size()) {
+            buf.resize(n);
+            const std::filesystem::path ed = std::filesystem::path(buf).parent_path();
+            const std::filesystem::path cands[] = {
+                (ed / L".." / L"share" / L"radiance" / L"coproc_kb").lexically_normal(),
+                (ed / L".." / L"radiance_home" / L"coproc_kb").lexically_normal(),
+                ed / L"coproc_kb",
+            };
+            for (const auto& c : cands) {
+                if (is_dir_w(c)) return win_wide_to_utf8_tools(c.wstring());
+            }
+        }
+    }
+    return {};
+#else
     if (const char* env_kb = std::getenv("RADIANCE_KB_PATH"); env_kb && *env_kb) {
         if (file_or_dir_exists(env_kb)) return std::string(env_kb);
     }
@@ -779,12 +875,46 @@ std::string discover_omni_kb_path(const std::string& explicit_path) {
         if (dir_exists(p)) return std::string(p);
     }
     return {};
+#endif
 }
 
 std::string discover_omni_skillpacks_dir(const std::string& explicit_path) {
     if (!explicit_path.empty()) {
         return dir_exists(explicit_path) ? explicit_path : std::string{};
     }
+#if defined(_WIN32)
+    auto is_dir_w = [](const std::filesystem::path& p) -> bool {
+        const std::wstring ws = p.wstring();
+        if (ws.empty()) return false;
+        const DWORD attrs = GetFileAttributesW(ws.c_str());
+        return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    };
+    if (const std::wstring env_sp = win_get_env_wide_tools(L"RADIANCE_SKILLPACKS_DIR"); !env_sp.empty()) {
+        const std::filesystem::path p(env_sp);
+        if (is_dir_w(p)) return win_wide_to_utf8_tools(p.wstring());
+    }
+    if (const std::wstring env_home = win_get_env_wide_tools(L"RADIANCE_HOME"); !env_home.empty()) {
+        const std::filesystem::path cand = std::filesystem::path(env_home) / L"skillpacks";
+        if (is_dir_w(cand)) return win_wide_to_utf8_tools(cand.wstring());
+    }
+    {
+        std::wstring buf(32768, L'\0');
+        const DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (n > 0 && n < buf.size()) {
+            buf.resize(n);
+            const std::filesystem::path ed = std::filesystem::path(buf).parent_path();
+            const std::filesystem::path cands[] = {
+                (ed / L".." / L"share" / L"radiance" / L"skillpacks").lexically_normal(),
+                (ed / L".." / L"radiance_home" / L"skillpacks").lexically_normal(),
+                ed / L"skillpacks",
+            };
+            for (const auto& c : cands) {
+                if (is_dir_w(c)) return win_wide_to_utf8_tools(c.wstring());
+            }
+        }
+    }
+    return {};
+#else
     if (const char* env_sp = std::getenv("RADIANCE_SKILLPACKS_DIR"); env_sp && *env_sp) {
         if (dir_exists(env_sp)) return std::string(env_sp);
     }
@@ -813,6 +943,7 @@ std::string discover_omni_skillpacks_dir(const std::string& explicit_path) {
         if (dir_exists(p)) return std::string(p);
     }
     return {};
+#endif
 }
 
 std::future<std::shared_ptr<coproc::KbCoprocessor>> start_async_kb_load(const OmniToolsConfig& cfg) {
@@ -1511,7 +1642,7 @@ OmniToolCallResult OmniToolRuntime::exec_math_or_sym(std::string_view tool_name,
 OmniToolCallResult OmniToolRuntime::execute(std::string_view tool_name,
                                             std::string_view arguments_json,
                                             std::atomic<bool>* cancel,
-                                            int wake_eventfd,
+                                            intptr_t wake_eventfd,
                                             int timeout_ms,
                                             const std::unordered_set<std::string>* active_filter) const {
     OmniToolCallResult res;
@@ -2226,13 +2357,20 @@ std::string canonical_tool_memo_key(std::string_view tool_name, std::string_view
 /* ================================================================== OmniStreamControl */
 
 OmniStreamControl::OmniStreamControl() {
-#if defined(__linux__)
+#if defined(_WIN32)
+    wake_handle = static_cast<void*>(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+#elif defined(__linux__)
     wake_eventfd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 #endif
 }
 
 OmniStreamControl::~OmniStreamControl() {
-#if defined(__linux__)
+#if defined(_WIN32)
+    if (wake_handle != nullptr) {
+        CloseHandle(static_cast<HANDLE>(wake_handle));
+        wake_handle = nullptr;
+    }
+#elif defined(__linux__)
     if (wake_eventfd >= 0) {
         ::close(wake_eventfd);
         wake_eventfd = -1;
@@ -2264,7 +2402,11 @@ void OmniStreamControl::clear_active_ids() {
 void OmniStreamControl::signal_cancel() noexcept {
     peer_closed.store(true, std::memory_order_release);
     coproc_cancel.store(true, std::memory_order_release);
-#if defined(__linux__)
+#if defined(_WIN32)
+    if (wake_handle != nullptr) {
+        (void)SetEvent(static_cast<HANDLE>(wake_handle));
+    }
+#elif defined(__linux__)
     if (wake_eventfd >= 0) {
         const uint64_t one = 1;
         const ssize_t r = ::write(wake_eventfd, &one, sizeof(one));
